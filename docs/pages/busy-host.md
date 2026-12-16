@@ -8,7 +8,7 @@ Before starting new work, packmule measures the host:
 
 - **Memory.** Free memory must stay above `host.reserve_memory`. On macOS, memory pressure must be normal.
 - **CPU.** CPU use *outside* packmule VMs must stay below `host.max_cpu_percent`. Your running CI and build box jobs do not count against this limit.
-- **Owner idle (macOS).** When `host.idle_seconds` is greater than `0`, nobody may have touched the keyboard or mouse for that long.
+- **Owner idle (macOS).** When `host.idle_seconds` is greater than `0`, nobody may have touched the keyboard or mouse for that long. An app that keeps the display awake, for example a video or a call, also counts as use: the host takes no new work while it does, and the idle time starts again when it stops.
 
 While the host refuses new work:
 

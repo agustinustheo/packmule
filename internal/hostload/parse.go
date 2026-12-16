@@ -12,10 +12,12 @@ import (
 type cpuTimes struct{ busy, total uint64 }
 
 var (
-	topCPU   = regexp.MustCompile(`CPU usage:\s*([0-9.]+)% user,\s*([0-9.]+)% sys`)
-	hidIdle  = regexp.MustCompile(`"HIDIdleTime"\s*=\s*([0-9]+)`)
-	pageSize = regexp.MustCompile(`page size of ([0-9]+) bytes`)
-	vmLine   = regexp.MustCompile(`^(Pages free|Pages inactive|Pages speculative|Pages purgeable):\s+([0-9]+)`)
+	topCPU  = regexp.MustCompile(`CPU usage:\s*([0-9.]+)% user,\s*([0-9.]+)% sys`)
+	hidIdle = regexp.MustCompile(`"HIDIdleTime"\s*=\s*([0-9]+)`)
+	// The system-wide count in `pmset -g assertions`.
+	displayAssert = regexp.MustCompile(`(?m)^\s*PreventUserIdleDisplaySleep\s+([0-9]+)\s*$`)
+	pageSize      = regexp.MustCompile(`page size of ([0-9]+) bytes`)
+	vmLine        = regexp.MustCompile(`^(Pages free|Pages inactive|Pages speculative|Pages purgeable):\s+([0-9]+)`)
 )
 
 func parseTop(out string) (float64, error) {
@@ -140,4 +142,11 @@ func parseMeminfo(sc *bufio.Scanner) (int64, error) {
 		}
 	}
 	return 0, fmt.Errorf("/proc/meminfo has no MemAvailable line")
+}
+
+// parseDisplayAwake reads `pmset -g assertions`: true when an app holds
+// PreventUserIdleDisplaySleep.
+func parseDisplayAwake(out string) bool {
+	m := displayAssert.FindStringSubmatch(out)
+	return m != nil && m[1] != "0"
 }

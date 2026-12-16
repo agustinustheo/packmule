@@ -23,6 +23,10 @@ type Load struct {
 	// UserIdle is the time since the last keyboard or mouse input.
 	UserIdle  time.Duration
 	IdleKnown bool
+	// DisplayAwake is set when an app keeps the display awake, for example a
+	// video or a call (macOS PreventUserIdleDisplaySleep). The owner then
+	// counts as active, even without keyboard or mouse input.
+	DisplayAwake bool
 }
 
 // OtherCPUPercent is the CPU use outside VMs.
@@ -60,6 +64,9 @@ func Decide(l Load, h config.Host) Verdict {
 		return Verdict{Reason: fmt.Sprintf("CPU use outside packmule VMs is %.0f%%, at or above the %.0f%% limit", other, h.MaxCPUPercent)}
 	}
 	if h.IdleSeconds > 0 {
+		if l.DisplayAwake {
+			return Verdict{Reason: "an app keeps the display awake, for example a video or a call", UserActive: true}
+		}
 		if !l.IdleKnown {
 			return Verdict{Reason: "cannot read how long the keyboard and mouse were idle"}
 		}

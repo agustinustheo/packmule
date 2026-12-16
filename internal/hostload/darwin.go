@@ -46,5 +46,8 @@ func (System) Sample(ctx context.Context, _ []int) (Load, error) {
 	if io, err := output(ctx, "ioreg", "-c", "IOHIDSystem", "-d", "4"); err == nil {
 		l.UserIdle, l.IdleKnown = parseIdle(io)
 	}
+	if as, err := output(ctx, "pmset", "-g", "assertions"); err == nil {
+		l.DisplayAwake = parseDisplayAwake(as)
+	}
 	return l, nil
 }

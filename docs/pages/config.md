@@ -12,7 +12,7 @@ host:
   name: host1                 # goes into runner names. Default: the short host name
   reserve_memory: 3GiB       # no new work while less memory than this is free. Default 2GiB
   max_cpu_percent: 75        # no new work while CPU use outside packmule VMs is this high. Default 75
-  idle_seconds: 0            # macOS only: no new work until nobody touched the Mac for this long
+  idle_seconds: 0            # macOS only: no new work until nobody used the Mac (input, video or call) for this long
   stop_vms_when_busy: false  # stop VMs that run no job while the host takes no work
   awdl_off_while_busy: false # macOS only: AirDrop (awdl0) off while a job runs; needs a sudoers rule
   interval: 15s              # time between agent passes
