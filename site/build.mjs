@@ -99,13 +99,15 @@ const llms = readFileSync(join(root, "docs/llms.txt"), "utf8")
   .replace("{{reference}}", list(NAV[2][1]));
 writeFileSync(join(docsOut, "llms.txt"), llms);
 cpSync(join(root, "docs/_headers"), join(docsOut, "_headers"));
+cpSync(join(root, "site/404.html"), join(docsOut, "404.html"));
 
 mkdirSync(homeOut, { recursive: true });
 cpSync(join(root, "site/home"), homeOut, { recursive: true });
 cpSync(join(root, "assets"), join(homeOut, "assets"), { recursive: true });
 writeFileSync(join(homeOut, "llms.txt"), llms);
+cpSync(join(root, "site/404.html"), join(homeOut, "404.html"));
 
 cpSync(join(root, "site/redirect"), join(out, "redirect"), { recursive: true });
-cpSync(join(root, "assets/tired-boss.png"), join(out, "redirect/tired-boss.png"));
+cpSync(join(root, "assets/dragging-boss.png"), join(out, "redirect/dragging-boss.png"));
 
 console.log(`built ${pages.length} docs pages and the home page into site/public`);

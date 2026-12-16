@@ -7,6 +7,6 @@ export default defineConfig({
     compatibilityDate: "2026-12-01",
     domains: ["docs.packmule.run"],
     workersDev: false,
-    assets: { htmlHandling: "drop-trailing-slash" },
+    assets: { htmlHandling: "drop-trailing-slash", notFoundHandling: "404-page" },
   },
 });

@@ -42,9 +42,14 @@
     .pager small { display: block; font: .75rem monospace; }
     .pager .next { text-align: right; margin-left: auto; }
     #loading { position: fixed; inset: 0; background: var(--paper); display: grid; place-items: center; z-index: 9; transition: opacity .35s; }
-    #loading img { width: min(82vw, 28rem); }
+    #loading div { text-align: center; }
+    #loading img { width: min(60vw, 16rem); animation: trot .45s ease-in-out infinite alternate; }
+    #loading p { font: bold 1rem monospace; margin: .6rem 0 0; }
+    #loading .dots::after { content: ""; animation: dots 1.2s steps(4) infinite; }
+    @keyframes trot { from { transform: translateY(0) rotate(-1deg); } to { transform: translateY(-10px) rotate(1deg); } }
+    @keyframes dots { 0% { content: ""; } 25% { content: "."; } 50% { content: ".."; } 75% { content: "..."; } }
     #loading.done { opacity: 0; pointer-events: none; visibility: hidden; transition: opacity .35s, visibility 0s .35s; }
-    @media (prefers-reduced-motion: reduce) { #loading, #loading.done { transition: none; } }
+    @media (prefers-reduced-motion: reduce) { #loading, #loading.done { transition: none; } #loading img, #loading .dots::after { animation: none; } }
     @media (max-width: 760px) {
       .wrap { display: block; }
       aside { position: static; max-height: none; border-right: 0; border-bottom: 1px solid #ccc; }
@@ -53,14 +58,17 @@
 </head>
 <body>
   <div id="loading" role="status" hidden>
-    <img src="/assets/tired-boss.png" alt="I'm tired boss: an exhausted mule crawls under a pack of servers.">
+    <div>
+      <img src="/assets/loading-mule.png" alt="">
+      <p>Loading the docs<span class="dots"></span></p>
+    </div>
   </div>
   <script>
-    // The joke shows once per browser session, for about a second.
+    // The loading mule shows once per browser session, for about a second.
     (() => {
       const el = document.getElementById("loading");
-      if (sessionStorage.getItem("tired-boss")) return;
-      sessionStorage.setItem("tired-boss", "1");
+      if (sessionStorage.getItem("loading-mule")) return;
+      sessionStorage.setItem("loading-mule", "1");
       el.hidden = false;
       const start = Date.now();
       addEventListener("load", () => setTimeout(() => el.classList.add("done"), Math.max(0, 1100 - (Date.now() - start))));

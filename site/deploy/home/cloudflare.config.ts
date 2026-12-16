@@ -8,5 +8,6 @@ export default defineConfig({
     compatibilityDate: "2026-12-01",
     domains: ["packmule.run", "www.packmule.run"],
     workersDev: false,
+    assets: { notFoundHandling: "404-page" },
   },
 });

@@ -6,33 +6,34 @@
   <title>Redirecting to packmule.run</title>
   <meta name="robots" content="noindex">
   <link rel="canonical" href="https://packmule.run/">
-  <meta http-equiv="refresh" content="4; url=https://packmule.run/">
-  <link rel="preload" href="/fonts/kalam-700-latin.woff2" as="font" type="font/woff2" crossorigin>
+  <noscript><meta http-equiv="refresh" content="4; url=https://packmule.run/"></noscript>
   <style>
-    @font-face { font-family: "Kalam"; font-weight: 700; font-display: swap; src: url("/fonts/kalam-700-latin.woff2") format("woff2"); }
     html, body { height: 100%; margin: 0; }
-    body { display: grid; place-items: center; background: #fff; color: #111; font-family: "Kalam", "Comic Sans MS", cursive; font-weight: 700; text-align: center; }
+    body { display: grid; place-items: center; background: #fff; color: #111; text-align: center; }
     main { padding: 1.5rem; }
-    img { width: min(86vw, 30rem); height: auto; display: block; margin: 0 auto 1.2rem; }
-    p { font-size: clamp(1.4rem, 4.5vw, 2.1rem); line-height: 1.25; margin: 0; }
-    .dots::after { content: ""; animation: dots 1.2s steps(4) infinite; }
-    @keyframes dots { 0% { content: ""; } 25% { content: "."; } 50% { content: ".."; } 75% { content: "..."; } }
+    img { width: min(90vw, 36rem); height: auto; display: block; margin: 0 auto 1.2rem; }
     small { display: block; margin-top: 1rem; font: 1rem/1.4 system-ui, sans-serif; }
+    small[hidden] { display: none; }
     a { color: inherit; text-underline-offset: .18em; }
-    @media (prefers-reduced-motion: reduce) { .dots::after { animation: none; content: "..."; } }
   </style>
 </head>
 <body>
   <main>
-    <img src="/tired-boss.png" alt="I'm tired boss: an exhausted mule crawls under a pack of servers.">
-    <p>Hang on, boss. Dragging you to the real site<span class="dots"></span></p>
-    <small>Not moving? Go to <a id="go" href="https://packmule.run/">packmule.run</a>.</small>
+    <img src="/dragging-boss.png" alt="Hang on, boss. Dragging you to the real site. A sweating mule pulls a cart with a packmule.run sign.">
+    <small id="stuck" hidden>Not moving? Go to <a id="go" href="https://packmule.run/">packmule.run</a>.</small>
   </main>
   <script>
     // Keep the path and query, so packmule.sh/x goes to packmule.run/x.
     const target = "https://packmule.run" + location.pathname + location.search + location.hash;
     document.getElementById("go").href = target;
-    setTimeout(() => location.replace(target), 1800);
+    // Leave the picture up for a moment once it has loaded, but never wait more than 5 seconds.
+    const go = () => location.replace(target);
+    const img = document.querySelector("img");
+    if (img.complete) setTimeout(go, 1800);
+    else img.addEventListener("load", () => setTimeout(go, 1800), { once: true });
+    setTimeout(go, 5000);
+    // Only if the move did not happen, offer the link by hand.
+    setTimeout(() => { document.getElementById("stuck").hidden = false; }, 12000);
   </script>
 </body>
 </html>
