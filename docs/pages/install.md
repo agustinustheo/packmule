@@ -17,14 +17,29 @@ This step checks the requirements, builds the `packmule` binary, and checks that
 
 ## Actions
 
-1. Build the binary from the packmule checkout and add it to `PATH`:
+1. Install the binary. Pick one way:
 
-   ```sh
-   make build
-   export PATH="$PWD/bin:$PATH"
-   ```
+   - **With Go**, from the latest release:
 
-   For a persistent install, run `go install ./cmd/packmule` and add your Go bin directory to `PATH`. Install ShellCheck if you also plan to run `make lint`.
+     ```sh
+     go install github.com/agustinustheo/packmule/cmd/packmule@latest
+     ```
+
+     Add your Go bin directory (`$(go env GOPATH)/bin`) to `PATH`.
+
+   - **Prebuilt**, for macOS or Linux on amd64 or arm64: download the archive for
+     your platform from the
+     [latest release](https://github.com/agustinustheo/packmule/releases/latest),
+     check it against `checksums.txt`, unpack it, and put `packmule` on `PATH`.
+
+   - **From a checkout**, to work on packmule itself:
+
+     ```sh
+     make build
+     export PATH="$PWD/bin:$PATH"
+     ```
+
+     Install ShellCheck if you also plan to run `make lint`.
 
 2. Verify the binary:
 

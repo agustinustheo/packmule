@@ -11,6 +11,7 @@ import (
 	"log"
 	"os"
 	"os/signal"
+	"runtime/debug"
 	"strings"
 	"syscall"
 
@@ -23,7 +24,17 @@ import (
 )
 
 // version is set at build time with -ldflags "-X main.version=...".
+// Without it, a binary from `go install ...@vX.Y.Z` reports its module version.
 var version = "dev"
+
+func init() {
+	if version != "dev" {
+		return
+	}
+	if info, ok := debug.ReadBuildInfo(); ok && info.Main.Version != "" && info.Main.Version != "(devel)" {
+		version = info.Main.Version
+	}
+}
 
 const usage = `packmule runs GitHub Actions runners and build boxes in Lima VMs.
 

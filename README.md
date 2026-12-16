@@ -11,6 +11,7 @@
 <p>
   <a href="https://github.com/agustinustheo/packmule/actions/workflows/ci.yml"><img src="https://github.com/agustinustheo/packmule/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI status"></a>
   <a href="https://pkg.go.dev/github.com/agustinustheo/packmule"><img src="https://pkg.go.dev/badge/github.com/agustinustheo/packmule.svg" alt="Go Reference"></a>
+  <a href="https://github.com/agustinustheo/packmule/releases/latest"><img src="https://img.shields.io/github/v/release/agustinustheo/packmule" alt="Latest release"></a>
   <img src="https://img.shields.io/github/go-mod/go-version/agustinustheo/packmule" alt="Go version">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache%202.0-blue" alt="License: Apache 2.0"></a>
   <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Linux-black" alt="macOS and Linux">
@@ -36,10 +37,11 @@ runners (Blacksmith or GitHub-hosted) when your fleet is full, busy or offline.
 
 ## Quick start
 
-You need Lima 2.0 or newer and Go 1.27.5 or newer.
+You need Lima 2.0 or newer. Install packmule with Go 1.27.5 or newer, or take a
+binary from the [latest release](https://github.com/agustinustheo/packmule/releases/latest).
 
 ```sh
-make build && export PATH="$PWD/bin:$PATH"
+go install github.com/agustinustheo/packmule/cmd/packmule@latest
 packmule init        # write ~/.config/packmule/packmule.yaml
 packmule doctor      # check Lima, keys, ports and GitHub access
 packmule up          # build the base image and start the VMs
