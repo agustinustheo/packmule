@@ -1,10 +1,13 @@
-<h1 align="center">packmule</h1>
-
 <p align="center">
   <img src="assets/packmule-hero.png" width="600" alt="A mule is lifted off the ground by a cart overloaded with CI, build and VM servers.">
 </p>
 
+<h1 align="center">packmule</h1>
+
 <p align="center">
+  <a href="https://github.com/agustinustheo/packmule/actions/workflows/ci.yml"><img src="https://github.com/agustinustheo/packmule/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI status"></a>
+  <a href="https://pkg.go.dev/github.com/agustinustheo/packmule"><img src="https://pkg.go.dev/badge/github.com/agustinustheo/packmule.svg" alt="Go Reference"></a>
+  <img src="https://img.shields.io/github/go-mod/go-version/agustinustheo/packmule" alt="Go version">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache%202.0-blue" alt="License: Apache 2.0"></a>
   <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Linux-black" alt="macOS and Linux">
   <img src="https://img.shields.io/badge/powered%20by-Lima%202.0%2B-00ADD8" alt="Powered by Lima 2.0+">
@@ -13,14 +16,16 @@
 <p align="center"><b>Put your spare machines to work.</b><br>
 <a href="https://packmule.run">packmule.run</a> · <a href="https://docs.packmule.run">Docs</a> · AI agents: <a href="https://docs.packmule.run/llms.txt">llms.txt</a></p>
 
-packmule turns a spare Mac or Linux box into a small fleet of [Lima](https://lima-vm.io)
-VMs for two jobs:
+packmule is a Go CLI that turns spare Macs and Linux machines into [Lima](https://lima-vm.io)
+VM pools for two jobs:
 
-- **GitHub Actions runners.** Single-use runners that start when jobs wait and go away after one job.
-- **Build boxes.** `packmule run -- make test` runs a command in a VM on a snapshot of your checkout, on this machine or another one.
+- **GitHub Actions runners.** Single-use JIT runners start when jobs wait and exit after one job.
+- **Build boxes.** `packmule run -- make test` runs a command in a VM on a snapshot of your Git checkout, on this machine or another host.
 
-Both pause when the machine is busy, so your laptop stays usable. No
-Kubernetes, no public IP, no webhooks.
+packmule pauses new work when the host is busy, so your machine stays usable.
+Standalone runner pools need no Kubernetes, no public IP and no webhooks. An
+optional coordinator routes CI jobs to free machines and overflows to cloud
+runners (Blacksmith or GitHub-hosted) when your fleet is full, busy or offline.
 
 > [!CAUTION]
 > Jobs run code on your hardware. Use packmule only for people and private
