@@ -69,7 +69,8 @@ type Driver interface {
 	Version(ctx context.Context) (string, error)
 	// TrustHostKey makes Lima's own SSH connections to the VM accept the
 	// public host key pub, next to the key Lima pinned at the first boot.
-	TrustHostKey(name, pub string) error
+	// With pin, pub becomes the key that Lima checks when it starts the VM.
+	TrustHostKey(name, pub string, pin bool) error
 }
 
 // Limactl runs the real limactl binary.
@@ -266,9 +267,14 @@ func (l *Limactl) Shell(ctx context.Context, name string, stdin io.Reader, args 
 // TrustHostKey adds pub to the known_hosts file in which Lima 2.3 and later
 // pin the host key that the VM showed on its first boot. A build box replaces
 // that key with its own, so clients can pin a stable key; without this, Lima
-// refuses every later connection. Older Lima has no such file and needs
-// nothing.
-func (l *Limactl) TrustHostKey(name, pub string) error {
+// refuses every later connection.
+//
+// Lima pins the first key of the file: when it starts the VM, it rewrites the
+// file with that key only and refuses a VM that shows another one. So once the
+// VM holds pub, pin moves pub to the first line. Without pin, pub is added at
+// the end, which ssh accepts but Lima ignores. Older Lima has no such file and
+// needs nothing.
+func (l *Limactl) TrustHostKey(name, pub string, pin bool) error {
 	fields := strings.Fields(pub)
 	if len(fields) < 2 {
 		return fmt.Errorf("host key %q is not valid", pub)
@@ -281,18 +287,36 @@ func (l *Limactl) TrustHostKey(name, pub string) error {
 	if err != nil {
 		return err
 	}
+	ours := fmt.Sprintf("lima-%s %s %s", name, fields[0], fields[1])
+	var others []string
+	first, present := -1, false
 	for _, line := range strings.Split(string(data), "\n") {
 		f := strings.Fields(line)
-		if len(f) >= 3 && f[1] == fields[0] && f[2] == fields[1] {
-			return nil
+		if len(f) == 0 {
+			continue
 		}
+		if len(f) >= 3 && f[1] == fields[0] && f[2] == fields[1] {
+			present = true
+			if first < 0 {
+				first = len(others)
+			}
+			continue
+		}
+		others = append(others, line)
 	}
-	if len(data) > 0 && !bytes.HasSuffix(data, []byte("\n")) {
-		data = append(data, '\n')
+	var lines []string
+	switch {
+	case pin && present && first == 0:
+		return nil
+	case pin:
+		lines = append([]string{ours}, others...)
+	case present:
+		return nil
+	default:
+		lines = append(others, ours)
 	}
-	data = append(data, fmt.Sprintf("lima-%s %s %s\n", name, fields[0], fields[1])...)
 	tmp := path + ".packmule"
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+	if err := os.WriteFile(tmp, []byte(strings.Join(lines, "\n")+"\n"), 0o600); err != nil {
 		return err
 	}
 	return os.Rename(tmp, path)

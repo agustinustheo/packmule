@@ -289,14 +289,11 @@ func (m *Manager) observe(ctx context.Context, pool *config.Pool, insts []lima.I
 		_, v.InFlight = m.inflight[in.Name]
 		m.mu.Unlock()
 		if !v.InFlight && in.Status == lima.StatusRunning {
-			if pool.Kind == config.KindBuildbox {
-				if _, pub, err := m.Store.HostKey(pool.Name); err == nil {
-					if err := m.Lima.TrustHostKey(in.Name, pub); err != nil {
-						m.Log.Printf("%s: cannot add its host key to Lima's known_hosts: %v", in.Name, err)
-					}
-				}
-			}
+			m.trustHostKey(pool, in.Name, false)
 			st, err := m.guestStatus(ctx, in.Name)
+			if err == nil && st.Settings == m.settingsHash(pool, verdict) {
+				m.trustHostKey(pool, in.Name, true)
+			}
 			if mutate && (err != nil || st.Version != guest.Version || st.Settings != m.settingsHash(pool, verdict)) {
 				if serr := m.syncGuest(ctx, pool, in.Name, verdict); serr != nil {
 					m.Log.Printf("%s: %v", in.Name, serr)
@@ -394,8 +391,24 @@ func (m *Manager) authorizedKeys(pool *config.Pool) (string, error) {
 	return strings.Join(lines, "\n"), nil
 }
 
+// trustHostKey tells Lima about the host key that packmule installs in a build
+// box. pin is for a VM that already holds the key; see lima.Limactl.TrustHostKey.
+func (m *Manager) trustHostKey(pool *config.Pool, vm string, pin bool) {
+	if pool.Kind != config.KindBuildbox {
+		return
+	}
+	_, pub, err := m.Store.HostKey(pool.Name)
+	if err == nil {
+		err = m.Lima.TrustHostKey(vm, pub, pin)
+	}
+	if err != nil {
+		m.Log.Printf("%s: cannot add its host key to Lima's known_hosts: %v", vm, err)
+	}
+}
+
 // syncGuest installs the guest scripts if they are old and writes the settings.
 func (m *Manager) syncGuest(ctx context.Context, pool *config.Pool, vm string, verdict hostload.Verdict) error {
+	m.trustHostKey(pool, vm, false)
 	out, err := m.Lima.Shell(ctx, vm, nil, "sudo", guest.GuestPath, "version")
 	if err != nil || strings.TrimSpace(string(out)) != guest.Version {
 		if _, err := m.Lima.Shell(ctx, vm, strings.NewReader(guest.InstallScript()), "sudo", "bash", "-s"); err != nil {
@@ -410,6 +423,9 @@ func (m *Manager) syncGuest(ctx context.Context, pool *config.Pool, vm string, v
 	if _, err := m.Lima.Shell(ctx, vm, bytes.NewReader(input), "sudo", guest.GuestPath, "configure", hash); err != nil {
 		return fmt.Errorf("cannot write the VM settings: %w", err)
 	}
+	// The VM now shows the build box host key, so Lima must check that key
+	// when it starts the VM again.
+	m.trustHostKey(pool, vm, true)
 	return nil
 }
 
@@ -617,6 +633,9 @@ func (m *Manager) apply(ctx context.Context, pool *config.Pool, plan Plan, views
 	for _, name := range plan.Start {
 		m.long(ctx, name, "start", func(ctx context.Context) error {
 			m.Log.Printf("%s: starting", name)
+			// A stopped build box was configured before, so it shows the
+			// build box host key.
+			m.trustHostKey(pool, name, true)
 			if err := m.Lima.Start(ctx, name); err != nil {
 				return err
 			}

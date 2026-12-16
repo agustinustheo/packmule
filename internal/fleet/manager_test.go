@@ -125,8 +125,8 @@ func (f *fakeLima) Delete(ctx context.Context, name string) error {
 
 func (f *fakeLima) Version(ctx context.Context) (string, error) { return "2.3.1", nil }
 
-func (f *fakeLima) TrustHostKey(name, pub string) error {
-	f.record("trust " + name)
+func (f *fakeLima) TrustHostKey(name, pub string, pin bool) error {
+	f.record(fmt.Sprintf("trust %s %v", name, pin))
 	return nil
 }
 
