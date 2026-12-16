@@ -75,6 +75,12 @@ type Host struct {
 	// StopVMsWhenBusy stops VMs that run no job while the host refuses work,
 	// so the owner gets the memory back.
 	StopVMsWhenBusy bool `yaml:"stop_vms_when_busy"`
+	// AWDLOffWhileBusy turns the AirDrop interface awdl0 off while a job runs
+	// on this host and on again afterwards, because AWDL makes Wi-Fi latency
+	// jump. macOS only. It needs a sudoers rule that allows
+	// `/sbin/ifconfig awdl0 down` and `/sbin/ifconfig awdl0 up` without a
+	// password.
+	AWDLOffWhileBusy bool `yaml:"awdl_off_while_busy"`
 	// Interval is the time between two agent passes.
 	Interval Duration `yaml:"interval"`
 	// StateDir holds keys, overrides and logs.
@@ -124,10 +130,14 @@ type Pool struct {
 	Kind string  `yaml:"kind"`
 	VMs  VMRange `yaml:"vms"`
 	// Slots is the number of jobs one VM runs at the same time.
-	Slots  int  `yaml:"slots"`
-	CPUs   int  `yaml:"cpus"`
-	Memory Size `yaml:"memory"`
-	Disk   Size `yaml:"disk"`
+	Slots int `yaml:"slots"`
+	// SlotsWhenActive lets a buildbox pool keep taking jobs while the owner
+	// uses the host (see host.idle_seconds), with at most this many jobs per
+	// VM. 0, the default, takes no new jobs then.
+	SlotsWhenActive int  `yaml:"slots_when_active"`
+	CPUs            int  `yaml:"cpus"`
+	Memory          Size `yaml:"memory"`
+	Disk            Size `yaml:"disk"`
 	// Template overrides lima.template for this pool.
 	Template string `yaml:"template"`
 	// Egress is "internet" (the default: the VM reaches the internet but not
@@ -469,6 +479,9 @@ func (c *Config) Validate() error {
 	if c.Host.IdleSeconds > 0 && runtime.GOOS != "darwin" {
 		add("host.idle_seconds works only on macOS; set it to 0 on %s", runtime.GOOS)
 	}
+	if c.Host.AWDLOffWhileBusy && runtime.GOOS != "darwin" {
+		add("host.awdl_off_while_busy works only on macOS; remove it on %s", runtime.GOOS)
+	}
 	if c.Host.Interval.D() < 5*time.Second {
 		add("host.interval must be at least 5s")
 	}
@@ -514,6 +527,12 @@ func (c *Config) Validate() error {
 		}
 		if p.Slots < 1 || p.Slots > 32 {
 			add("%s: slots must be between 1 and 32", where)
+		}
+		if p.SlotsWhenActive < 0 || p.SlotsWhenActive > p.Slots {
+			add("%s: slots_when_active must be between 0 and slots", where)
+		}
+		if p.SlotsWhenActive > 0 && p.Kind != KindBuildbox {
+			add("%s: slots_when_active works only for buildbox pools", where)
 		}
 		if p.CPUs < 1 {
 			add("%s: cpus must be at least 1", where)

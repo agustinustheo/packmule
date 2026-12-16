@@ -36,6 +36,7 @@ type fakeVM struct {
 	kind     string
 	nslots   int
 	scripts  bool
+	jobs     int
 }
 
 type fakeLima struct {
@@ -167,7 +168,7 @@ func (f *fakeLima) Shell(ctx context.Context, name string, stdin io.Reader, args
 		var b strings.Builder
 		fmt.Fprintf(&b, "kind=%s slots=%d paused=%s ready=1 runner_version=2.330.0 version=%s settings=%s\n", vm.kind, vm.nslots, b01(vm.paused), guest.Version, vm.settings)
 		if vm.kind == "buildbox" {
-			b.WriteString("jobs=0\n")
+			fmt.Fprintf(&b, "jobs=%d\n", vm.jobs)
 		} else {
 			for i := 1; i <= vm.nslots; i++ {
 				s := vm.slots[i]
@@ -468,3 +469,103 @@ func TestManagerPrunesOfflineRunners(t *testing.T) {
 }
 
 func base64Decode(s string) ([]byte, error) { return base64.StdEncoding.DecodeString(s) }
+
+func TestManagerBuildboxSlotsWhenActive(t *testing.T) {
+	m, fl, _, logs := newManager(t, `
+host: {name: host1, stop_vms_when_busy: true}
+pools:
+  - name: build
+    kind: buildbox
+    vms: {min: 1, max: 1}
+    slots: 2
+    slots_when_active: 1
+  - name: other
+    kind: buildbox
+    vms: {min: 1, max: 1}
+    slots: 2
+    buildbox: {port: 2400}
+`)
+	// idle_seconds is macOS only in the config check; the logic is the same.
+	m.Cfg.Host.IdleSeconds = 600
+	idle := hostload.Load{CPUPercent: 5, MemAvailable: int64(32 * config.GiB), UserIdle: time.Hour, IdleKnown: true}
+	active := idle
+	active.UserIdle = time.Second
+	m.Sampler = fixedLoad{idle}
+	pass(t, m)
+	b, o := fl.vms["packmule-build-1"], fl.vms["packmule-other-1"]
+	if b.paused || b.nslots != 2 {
+		t.Fatalf("idle host: paused %v slots %d", b.paused, b.nslots)
+	}
+	m.Sampler = fixedLoad{active}
+	pass(t, m)
+	if b.paused || b.nslots != 1 || b.inst.Status != lima.StatusRunning {
+		t.Fatalf("owner active: build must keep 1 slot running, paused %v slots %d status %s\n%s", b.paused, b.nslots, b.inst.Status, logs)
+	}
+	if o.inst.Status == lima.StatusRunning && !o.paused {
+		t.Fatalf("owner active: a pool without slots_when_active takes no new jobs")
+	}
+	m.Sampler = fixedLoad{hostload.Load{CPUPercent: 99, MemAvailable: int64(32 * config.GiB), UserIdle: time.Second, IdleKnown: true}}
+	pass(t, m)
+	if b.inst.Status == lima.StatusRunning && !b.paused {
+		t.Fatal("a CPU limit must still stop new jobs, even with slots_when_active")
+	}
+	m.Sampler = fixedLoad{idle}
+	pass(t, m)
+	pass(t, m)
+	b = fl.vms["packmule-build-1"]
+	if b.paused || b.nslots != 2 {
+		t.Fatalf("idle again: paused %v slots %d\n%s", b.paused, b.nslots, logs)
+	}
+}
+
+func TestManagerAWDLOffWhileBusy(t *testing.T) {
+	m, fl, _, logs := newManager(t, `
+host: {name: host1}
+pools:
+  - name: build
+    kind: buildbox
+    vms: {min: 1, max: 1}
+`)
+	// awdl_off_while_busy is macOS only in the config check.
+	m.Cfg.Host.AWDLOffWhileBusy = true
+	var calls []bool
+	fail := false
+	m.AWDL = func(ctx context.Context, up bool) error {
+		if fail {
+			return fmt.Errorf("sudo: a password is required")
+		}
+		calls = append(calls, up)
+		return nil
+	}
+	pass(t, m)
+	if len(calls) != 0 {
+		t.Fatalf("no job runs, so awdl0 stays as it is: %v", calls)
+	}
+	fl.vms["packmule-build-1"].jobs = 1
+	pass(t, m)
+	pass(t, m)
+	if fmt.Sprint(calls) != "[false]" {
+		t.Fatalf("a job runs: want awdl0 down once, got %v\n%s", calls, logs)
+	}
+	fl.vms["packmule-build-1"].jobs = 0
+	pass(t, m)
+	if fmt.Sprint(calls) != "[false true]" {
+		t.Fatalf("no job runs: want awdl0 up again, got %v", calls)
+	}
+	m.RestoreAWDL(context.Background())
+	if len(calls) != 2 {
+		t.Fatal("RestoreAWDL must do nothing when awdl0 is already on")
+	}
+	fl.vms["packmule-build-1"].jobs = 1
+	pass(t, m)
+	m.RestoreAWDL(context.Background())
+	if fmt.Sprint(calls) != "[false true false true]" {
+		t.Fatalf("RestoreAWDL must turn awdl0 on again when the agent stops: %v", calls)
+	}
+	fail = true
+	pass(t, m)
+	pass(t, m)
+	if n := strings.Count(logs.String(), "cannot turn AirDrop"); n != 1 {
+		t.Fatalf("a missing sudoers rule must be logged once, got %d\n%s", n, logs)
+	}
+}

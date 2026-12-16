@@ -136,6 +136,9 @@ func (a *app) cmdAgent(ctx context.Context, args []string) (int, error) {
 			logger.Printf("agent stopping; waiting for VM actions in progress")
 			m.DrainCoordinator()
 			m.WaitIdle()
+			restoreCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			m.RestoreAWDL(restoreCtx)
+			cancel()
 			return 0, nil
 		}
 		// Background operations still use this config and Lima driver.
@@ -237,7 +240,15 @@ func (a *app) cmdStatus(ctx context.Context, args []string) (int, error) {
 	if rep.Verdict.Allow {
 		fmt.Fprintf(a.stdout, "Host %s takes new work. Agent: %s.\n\n", rep.Host, agent)
 	} else {
-		fmt.Fprintf(a.stdout, "Host %s takes no new work: %s. Agent: %s.\n\n", rep.Host, rep.Verdict.Reason, agent)
+		fmt.Fprintf(a.stdout, "Host %s takes no new work: %s. Agent: %s.\n", rep.Host, rep.Verdict.Reason, agent)
+		if rep.Verdict.UserActive {
+			for _, p := range rep.Pools {
+				if p.SlotsWhenActive > 0 {
+					fmt.Fprintf(a.stdout, "Pool %s still takes jobs on %d of %d slots per VM while the owner is active.\n", p.Name, p.SlotsWhenActive, p.Slots)
+				}
+			}
+		}
+		fmt.Fprintln(a.stdout)
 	}
 	w := tabwriter.NewWriter(a.stdout, 0, 2, 2, ' ', 0)
 	fmt.Fprintln(w, "POOL\tKIND\tVMS\tSLOTS/VM\tBUSY\tSCALE\tBASE IMAGE")

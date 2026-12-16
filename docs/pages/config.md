@@ -14,6 +14,7 @@ host:
   max_cpu_percent: 75        # no new work while CPU use outside packmule VMs is this high. Default 75
   idle_seconds: 0            # macOS only: no new work until nobody touched the Mac for this long
   stop_vms_when_busy: false  # stop VMs that run no job while the host takes no work
+  awdl_off_while_busy: false # macOS only: AirDrop (awdl0) off while a job runs; needs a sudoers rule
   interval: 15s              # time between agent passes
   state_dir: ~/.local/state/packmule  # root for per-config state
 
@@ -66,6 +67,7 @@ pools:
     kind: buildbox
     vms: {min: 1, max: 2}
     slots: 3
+    slots_when_active: 1     # jobs per VM while the owner uses the host (idle_seconds). Default 0: none
     cpus: 6
     memory: 12GiB
     disk: 80GiB

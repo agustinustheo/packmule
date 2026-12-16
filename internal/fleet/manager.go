@@ -7,7 +7,9 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -70,9 +72,14 @@ type Manager struct {
 	updating       map[string]bool
 	wg             sync.WaitGroup
 	lastVerdict    *hostload.Verdict
-	reservations   map[string]*localReservation
-	lastReports    map[string]coordinator.PoolReport
-	wakeCh         chan struct{}
+	vmBusy         map[string]bool
+	awdlDown       bool
+	awdlFailed     bool
+	// AWDL turns the awdl0 interface off (up false) or on. Tests replace it.
+	AWDL         func(ctx context.Context, up bool) error
+	reservations map[string]*localReservation
+	lastReports  map[string]coordinator.PoolReport
+	wakeCh       chan struct{}
 }
 
 type repoCheck struct {
@@ -95,6 +102,7 @@ func (m *Manager) init() {
 	m.lastNotes = map[string]string{}
 	m.lastPrune = map[string]time.Time{}
 	m.updating = map[string]bool{}
+	m.vmBusy = map[string]bool{}
 	m.reservations = map[string]*localReservation{}
 	m.lastReports = map[string]coordinator.PoolReport{}
 	m.wakeCh = make(chan struct{}, 1)
@@ -178,6 +186,7 @@ func (m *Manager) Pass(ctx context.Context) (*PassResult, error) {
 	if len(coordPools) > 0 {
 		m.passCoordinatedPools(ctx, coordPools, insts, verdict, res)
 	}
+	m.syncAWDL(ctx)
 	if m.Wait {
 		m.wg.Wait()
 	}
@@ -212,7 +221,19 @@ func (m *Manager) verdict(ctx context.Context, insts []lima.Instance) hostload.V
 	return v
 }
 
+// poolVerdict lets a buildbox pool with slots_when_active keep taking jobs
+// when the only reason the host refuses work is that the owner uses it. The
+// verdict then allows work and keeps UserActive set, and settings caps the
+// slots.
+func poolVerdict(pool *config.Pool, v hostload.Verdict) hostload.Verdict {
+	if !v.Allow && v.UserActive && pool.Kind == config.KindBuildbox && pool.SlotsWhenActive > 0 {
+		return hostload.Verdict{Allow: true, UserActive: true, Reason: v.Reason}
+	}
+	return v
+}
+
 func (m *Manager) passPool(ctx context.Context, pool *config.Pool, pinned bool, insts []lima.Instance, verdict hostload.Verdict) (Plan, error) {
+	verdict = poolVerdict(pool, verdict)
 	_, spec, err := vmspec.Base(m.Cfg, pool)
 	if err != nil {
 		return Plan{}, err
@@ -288,6 +309,11 @@ func (m *Manager) observe(ctx context.Context, pool *config.Pool, insts []lima.I
 		m.mu.Lock()
 		_, v.InFlight = m.inflight[in.Name]
 		m.mu.Unlock()
+		if mutate && in.Status != lima.StatusRunning {
+			m.mu.Lock()
+			m.vmBusy[in.Name] = false
+			m.mu.Unlock()
+		}
 		if !v.InFlight && in.Status == lima.StatusRunning {
 			m.trustHostKey(pool, in.Name, false)
 			st, err := m.guestStatus(ctx, in.Name)
@@ -303,6 +329,11 @@ func (m *Manager) observe(ctx context.Context, pool *config.Pool, insts []lima.I
 			}
 			if err == nil {
 				v.Guest = &st
+				if mutate {
+					m.mu.Lock()
+					m.vmBusy[in.Name] = st.Busy() > 0
+					m.mu.Unlock()
+				}
 			} else if mutate {
 				m.Log.Printf("%s: cannot read its state: %v", in.Name, err)
 			}
@@ -339,6 +370,9 @@ func (m *Manager) settings(pool *config.Pool, verdict hostload.Verdict) (guest.S
 	}
 	if pool.Kind == config.KindBuildbox {
 		s.Paused = !verdict.Allow
+		if verdict.Allow && verdict.UserActive && pool.SlotsWhenActive > 0 {
+			s.Slots = min(pool.SlotsWhenActive, pool.Slots)
+		}
 		keys, err := m.authorizedKeys(pool)
 		if err != nil {
 			return s, err
@@ -913,4 +947,78 @@ func (m *Manager) startRunnerWithLabels(ctx context.Context, pool *config.Pool, 
 	}
 	m.Log.Printf("%s: slot %d: runner %s is waiting for a job", ref.VM, ref.Slot, name)
 	return jit.Runner.ID, name, nil
+}
+
+// syncAWDL turns awdl0 off while a job runs in any VM of this host and on
+// again when none does, if host.awdl_off_while_busy is set. It turns the
+// interface on only if it turned it off.
+func (m *Manager) syncAWDL(ctx context.Context) {
+	if !m.Cfg.Host.AWDLOffWhileBusy || runtime.GOOS != "darwin" && m.AWDL == nil {
+		return
+	}
+	m.mu.Lock()
+	busy := false
+	for _, b := range m.vmBusy {
+		busy = busy || b
+	}
+	down := m.awdlDown
+	m.mu.Unlock()
+	if busy == down {
+		return
+	}
+	if err := m.setAWDL(ctx, !busy); err != nil {
+		m.mu.Lock()
+		failed := m.awdlFailed
+		m.awdlFailed = true
+		m.mu.Unlock()
+		if !failed {
+			m.Log.Printf("cannot turn AirDrop (awdl0) %s: %v. host.awdl_off_while_busy needs a sudoers rule for /sbin/ifconfig awdl0 down and up", onOff(!busy), err)
+		}
+		return
+	}
+	m.mu.Lock()
+	m.awdlDown, m.awdlFailed = busy, false
+	m.mu.Unlock()
+	if busy {
+		m.Log.Printf("a job runs: turned AirDrop (awdl0) off")
+	} else {
+		m.Log.Printf("no job runs: turned AirDrop (awdl0) on again")
+	}
+}
+
+// RestoreAWDL turns awdl0 on again if the agent turned it off. The agent calls
+// it when it stops.
+func (m *Manager) RestoreAWDL(ctx context.Context) {
+	m.mu.Lock()
+	down := m.awdlDown
+	m.mu.Unlock()
+	if !down {
+		return
+	}
+	if err := m.setAWDL(ctx, true); err != nil {
+		m.Log.Printf("cannot turn AirDrop (awdl0) on again: %v", err)
+		return
+	}
+	m.mu.Lock()
+	m.awdlDown = false
+	m.mu.Unlock()
+	m.Log.Printf("agent stopping: turned AirDrop (awdl0) on again")
+}
+
+func (m *Manager) setAWDL(ctx context.Context, up bool) error {
+	if m.AWDL != nil {
+		return m.AWDL(ctx, up)
+	}
+	out, err := exec.CommandContext(ctx, "sudo", "-n", "/sbin/ifconfig", "awdl0", map[bool]string{true: "up", false: "down"}[up]).CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("%v: %s", err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+func onOff(up bool) string {
+	if up {
+		return "on"
+	}
+	return "off"
 }

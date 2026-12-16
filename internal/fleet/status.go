@@ -21,18 +21,20 @@ type VMReport struct {
 
 // PoolReport is one pool in `packmule status`.
 type PoolReport struct {
-	Name        string     `json:"name"`
-	Kind        string     `json:"kind"`
-	Coordinated bool       `json:"coordinated,omitempty"`
-	Min         int        `json:"min"`
-	Max         int        `json:"max"`
-	Slots       int        `json:"slots"`
-	Pinned      bool       `json:"pinned"`
-	Base        string     `json:"base"`
-	VMs         []VMReport `json:"vms"`
-	Running     int        `json:"running"`
-	Busy        int        `json:"busy"`
-	Capacity    int        `json:"capacity"`
+	Name        string `json:"name"`
+	Kind        string `json:"kind"`
+	Coordinated bool   `json:"coordinated,omitempty"`
+	Min         int    `json:"min"`
+	Max         int    `json:"max"`
+	Slots       int    `json:"slots"`
+	// SlotsWhenActive is the slot cap while the owner uses the host.
+	SlotsWhenActive int        `json:"slots_when_active,omitempty"`
+	Pinned          bool       `json:"pinned"`
+	Base            string     `json:"base"`
+	VMs             []VMReport `json:"vms"`
+	Running         int        `json:"running"`
+	Busy            int        `json:"busy"`
+	Capacity        int        `json:"capacity"`
 }
 
 // Report is the whole `packmule status` output.
@@ -75,7 +77,7 @@ func (m *Manager) Status(ctx context.Context) (*Report, error) {
 		if err != nil {
 			return nil, err
 		}
-		pr := PoolReport{Name: pool.Name, Kind: pool.Kind, Coordinated: pool.IsCoordinatedRunner(), Min: pool.VMs.Min, Max: pool.VMs.Max, Slots: pool.Slots, Pinned: pinned, Base: "none"}
+		pr := PoolReport{Name: pool.Name, Kind: pool.Kind, Coordinated: pool.IsCoordinatedRunner(), Min: pool.VMs.Min, Max: pool.VMs.Max, Slots: pool.Slots, SlotsWhenActive: pool.SlotsWhenActive, Pinned: pinned, Base: "none"}
 		vms, base := poolInstances(pool.Name, insts)
 		if base != nil {
 			pr.Base = "ready"
@@ -83,7 +85,7 @@ func (m *Manager) Status(ctx context.Context) (*Report, error) {
 				pr.Base = "old (rebuilt on next scale-up)"
 			}
 		}
-		for _, v := range m.observe(ctx, &pool, insts, spec, rep.Verdict, false) {
+		for _, v := range m.observe(ctx, &pool, insts, spec, poolVerdict(&pool, rep.Verdict), false) {
 			in := vms[v.N]
 			r := VMReport{VMView: v, CPUs: in.CPUs, Memory: in.Memory}
 			if pool.Kind == config.KindBuildbox {
