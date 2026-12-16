@@ -1,13 +1,12 @@
 import { defineConfig } from "cf/config";
 
-// Static docs for docs.packmule.run. The files come from site/public,
-// which scripts/build-docs.sh builds from docs/ and README.md.
+// docs.packmule.run. `npm run build` writes the files to site/public/docs.
 export default defineConfig({
   worker: {
     name: "packmule-docs",
     compatibilityDate: "2026-12-01",
     domains: ["docs.packmule.run"],
     workersDev: false,
-    assets: { htmlHandling: "auto-trailing-slash" },
+    assets: { htmlHandling: "drop-trailing-slash" },
   },
 });

@@ -3,10 +3,11 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "build": "bash ../scripts/build-docs.sh",
-    "deploy": "bash ../scripts/build-docs.sh && cf deploy public"
+    "build": "node build.mjs",
+    "deploy": "node build.mjs && (cd deploy/docs && cf deploy ../../public/docs) && (cd deploy/home && cf deploy ../../public/home)"
   },
   "devDependencies": {
-    "cf": "1.1.0"
+    "cf": "1.1.0",
+    "marked": "^18.4.2"
   }
 }

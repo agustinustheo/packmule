@@ -1,0 +1,147 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>packmule: put your spare machines to work</title>
+  <meta name="description" content="packmule turns spare Macs and Linux machines into Lima VMs for GitHub Actions runners and remote build boxes. No Kubernetes, no public IP.">
+  <link rel="describedby" type="text/plain" href="/llms.txt">
+  <style>
+    :root { --ink: #111; --paper: #fff; --soft: #eee; }
+    * { box-sizing: border-box; }
+    body { margin: 0; color: var(--ink); background: var(--paper); font: 1.05rem/1.6 system-ui, sans-serif; }
+    a { color: inherit; text-underline-offset: .18em; }
+    .bar { display: flex; align-items: center; gap: 1.5rem; max-width: 68rem; margin: auto; padding: 1rem 1.5rem; }
+    .bar .brand { font: bold 1.4rem monospace; text-decoration: none; margin-right: auto; }
+    section { max-width: 68rem; margin: auto; padding: 3.5rem 1.5rem; }
+    section + section { border-top: 2px solid; }
+    h1 { font-size: clamp(2.3rem, 6vw, 4rem); line-height: 1.05; letter-spacing: -.04em; margin: 0 0 1rem; }
+    h2 { font-size: 2rem; letter-spacing: -.03em; margin: 0 0 1.5rem; }
+    h3 { margin: 0 0 .4rem; }
+    .lede { font-size: 1.25rem; max-width: 40rem; }
+    .hero img { width: 100%; max-width: 54rem; display: block; margin: 0 auto 2.5rem; }
+    .hero { text-align: center; }
+    .hero .lede { margin: 0 auto 2rem; }
+    .btn { display: inline-block; border: 2px solid; padding: .7rem 1.3rem; font-weight: bold; text-decoration: none; margin: .3rem; }
+    .btn.solid, .btn:hover { background: var(--ink); color: var(--paper); }
+    .btn.solid:hover { background: var(--paper); color: var(--ink); }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(16rem, 1fr)); gap: 1.5rem; }
+    .card { border: 2px solid; padding: 1.4rem; }
+    .card p { margin: 0; }
+    .steps { counter-reset: s; list-style: none; padding: 0; display: grid; gap: 1.5rem; grid-template-columns: repeat(auto-fit, minmax(18rem, 1fr)); }
+    .steps li { border-top: 6px solid; padding-top: .8rem; }
+    .steps li::before { counter-increment: s; content: "0" counter(s); font: bold 1rem monospace; display: block; }
+    code { background: var(--soft); padding: .1em .3em; font-size: .9em; }
+    pre { background: var(--ink); color: var(--paper); padding: 1.2rem; overflow: auto; font-size: .92rem; line-height: 1.5; }
+    pre code { background: none; padding: 0; }
+    .split { display: grid; grid-template-columns: 1fr 1fr; gap: 2.5rem; align-items: center; }
+    .split img { width: 100%; }
+    ul.ticks { padding-left: 1.2rem; }
+    ul.ticks li { margin: .4rem 0; }
+    .note { border: 2px dashed; padding: 1rem 1.2rem; }
+    footer { border-top: 2px solid; }
+    footer .bar { font-size: .9rem; flex-wrap: wrap; }
+    @media (max-width: 760px) { .split { grid-template-columns: 1fr; } }
+  </style>
+</head>
+<body>
+  <nav class="bar">
+    <a class="brand" href="/">packmule</a>
+    <a href="https://docs.packmule.run">Docs</a>
+    <a href="https://github.com/agustinustheo/packmule">GitHub</a>
+  </nav>
+
+  <section class="hero">
+    <img src="/assets/packmule-hero.png" alt="A mule is lifted off the ground by a cart overloaded with CI, build and VM servers.">
+    <h1>Your spare machines<br>can carry the load.</h1>
+    <p class="lede">packmule turns a spare Mac or Linux box into a small fleet of virtual machines for your <b>GitHub Actions jobs</b> and your <b>builds</b>. No Kubernetes, no public IP, no webhooks.</p>
+    <a class="btn solid" href="https://docs.packmule.run/install">Get started</a>
+    <a class="btn" href="https://github.com/agustinustheo/packmule">View on GitHub</a>
+  </section>
+
+  <section>
+    <h2>Why packmule?</h2>
+    <div class="grid">
+      <div class="card"><h3>CI minutes cost money</h3><p>Every push runs tests on rented machines. The bill grows with the team and the test suite.</p></div>
+      <div class="card"><h3>Your hardware sits idle</h3><p>The Mac mini in the corner, the old laptop, the machine you keep on for AI agents: they wait most of the day.</p></div>
+      <div class="card"><h3>packmule puts them to work</h3><p>It runs jobs in throwaway VMs on those machines, and it steps aside when you need the machine back.</p></div>
+    </div>
+  </section>
+
+  <section>
+    <h2>One tool, two jobs</h2>
+    <div class="grid">
+      <div class="card">
+        <h3>GitHub Actions runners</h3>
+        <p>Single-use runners start when jobs wait and go away after one job. Use them with <code>runs-on: [self-hosted, packmule]</code>. When your machines are full or asleep, jobs can overflow to cloud runners.</p>
+      </div>
+      <div class="card">
+        <h3>Remote build boxes</h3>
+        <p><code>packmule run -- make test</code> takes a snapshot of your checkout, with your uncommitted files, runs it in a free VM on this or another machine, and streams the output back.</p>
+      </div>
+    </div>
+  </section>
+
+  <section>
+    <h2>How it works</h2>
+    <ol class="steps">
+      <li><h3>Install</h3><p>Install <a href="https://lima-vm.io">Lima</a> and the packmule binary. <code>packmule init</code> writes a config, and <code>packmule doctor</code> checks the machine.</p></li>
+      <li><h3>Start the pools</h3><p><code>packmule up</code> builds one base VM image. Every new VM is a copy of it. The agent keeps the pools the right size.</p></li>
+      <li><h3>Send work</h3><p>Push code and GitHub sends jobs to your runners. Or run <code>packmule run</code> from any checkout to use a build box.</p></li>
+    </ol>
+<pre><code>$ packmule init && packmule up
+$ cd ~/src/app
+$ packmule run -- make test
+packmule: sending the job to packmule-build-1
+packmule: running on lima-packmule-build-1, slot 1.</code></pre>
+  </section>
+
+  <section>
+    <div class="split">
+      <div>
+        <h2>It knows when you are busy</h2>
+        <p>Before packmule starts new work, it checks the machine:</p>
+        <ul class="ticks">
+          <li><b>Memory:</b> enough must stay free for you.</li>
+          <li><b>CPU:</b> your own programs must not be busy.</li>
+          <li><b>You (macOS):</b> nobody touched the keyboard or mouse for a while.</li>
+        </ul>
+        <p>When the machine is busy, new work waits or goes to another machine. Running jobs finish. Idle VMs can stop to give the memory back.</p>
+      </div>
+      <img src="/assets/tired-boss.png" alt="I'm tired boss: an exhausted mule crawls under a pack of servers.">
+    </div>
+  </section>
+
+  <section>
+    <h2>Local first, cloud when full</h2>
+    <p class="lede">With several machines, an optional coordinator gives each CI job a free slot on one of them. When every machine is full or offline, the job goes straight to a cloud runner such as Blacksmith or GitHub-hosted runners. CI never waits for your fleet.</p>
+    <a class="btn" href="https://docs.packmule.run/coordinator">Read about routing</a>
+  </section>
+
+  <section>
+    <h2>Safe by default</h2>
+    <div class="grid">
+      <div class="card"><p><b>No host files.</b> VMs mount nothing from your machine.</p></div>
+      <div class="card"><p><b>No home network.</b> VMs reach the internet, not your LAN, Tailscale or the host.</p></div>
+      <div class="card"><p><b>No stored secrets.</b> Your GitHub token stays on the host. A VM gets only a single-use runner registration.</p></div>
+      <div class="card"><p><b>No public repositories.</b> packmule refuses them unless you opt in.</p></div>
+    </div>
+    <p class="note">Jobs still run code on your hardware. Use packmule only for people and repositories you trust. <a href="https://docs.packmule.run/security">Security details</a></p>
+  </section>
+
+  <section class="hero">
+    <h2>Give your mule some work</h2>
+    <p class="lede">Follow five short steps, from install to CI routing across machines.</p>
+    <a class="btn solid" href="https://docs.packmule.run">Read the docs</a>
+  </section>
+
+  <footer>
+    <div class="bar">
+      <span>packmule · Apache 2.0</span>
+      <a href="https://docs.packmule.run">Docs</a>
+      <a href="https://github.com/agustinustheo/packmule">GitHub</a>
+      <a href="/llms.txt">llms.txt for AI agents</a>
+    </div>
+  </footer>
+</body>
+</html>
