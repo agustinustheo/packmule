@@ -289,6 +289,13 @@ func (m *Manager) observe(ctx context.Context, pool *config.Pool, insts []lima.I
 		_, v.InFlight = m.inflight[in.Name]
 		m.mu.Unlock()
 		if !v.InFlight && in.Status == lima.StatusRunning {
+			if pool.Kind == config.KindBuildbox {
+				if _, pub, err := m.Store.HostKey(pool.Name); err == nil {
+					if err := m.Lima.TrustHostKey(in.Name, pub); err != nil {
+						m.Log.Printf("%s: cannot add its host key to Lima's known_hosts: %v", in.Name, err)
+					}
+				}
+			}
 			st, err := m.guestStatus(ctx, in.Name)
 			if mutate && (err != nil || st.Version != guest.Version || st.Settings != m.settingsHash(pool, verdict)) {
 				if serr := m.syncGuest(ctx, pool, in.Name, verdict); serr != nil {

@@ -125,6 +125,11 @@ func (f *fakeLima) Delete(ctx context.Context, name string) error {
 
 func (f *fakeLima) Version(ctx context.Context) (string, error) { return "2.3.1", nil }
 
+func (f *fakeLima) TrustHostKey(name, pub string) error {
+	f.record("trust " + name)
+	return nil
+}
+
 func (f *fakeLima) Shell(ctx context.Context, name string, stdin io.Reader, args ...string) ([]byte, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()

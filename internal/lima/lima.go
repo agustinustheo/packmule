@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -66,6 +67,9 @@ type Driver interface {
 	// its standard output.
 	Shell(ctx context.Context, name string, stdin io.Reader, args ...string) ([]byte, error)
 	Version(ctx context.Context) (string, error)
+	// TrustHostKey makes Lima's own SSH connections to the VM accept the
+	// public host key pub, next to the key Lima pinned at the first boot.
+	TrustHostKey(name, pub string) error
 }
 
 // Limactl runs the real limactl binary.
@@ -257,6 +261,41 @@ func (l *Limactl) Shell(ctx context.Context, name string, stdin io.Reader, args 
 		return stdout.Bytes(), &ShellError{VM: name, Err: err, Stderr: msg, Code: exitCode(err)}
 	}
 	return stdout.Bytes(), nil
+}
+
+// TrustHostKey adds pub to the known_hosts file in which Lima 2.3 and later
+// pin the host key that the VM showed on its first boot. A build box replaces
+// that key with its own, so clients can pin a stable key; without this, Lima
+// refuses every later connection. Older Lima has no such file and needs
+// nothing.
+func (l *Limactl) TrustHostKey(name, pub string) error {
+	fields := strings.Fields(pub)
+	if len(fields) < 2 {
+		return fmt.Errorf("host key %q is not valid", pub)
+	}
+	path := filepath.Join(l.Home, name, "ssh.known_hosts")
+	data, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		f := strings.Fields(line)
+		if len(f) >= 3 && f[1] == fields[0] && f[2] == fields[1] {
+			return nil
+		}
+	}
+	if len(data) > 0 && !bytes.HasSuffix(data, []byte("\n")) {
+		data = append(data, '\n')
+	}
+	data = append(data, fmt.Sprintf("lima-%s %s %s\n", name, fields[0], fields[1])...)
+	tmp := path + ".packmule"
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
 }
 
 // ShellError is a command in a VM that failed.
