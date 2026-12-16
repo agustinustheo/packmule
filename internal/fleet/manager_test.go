@@ -504,6 +504,13 @@ pools:
 	if o.inst.Status == lima.StatusRunning && !o.paused {
 		t.Fatalf("owner active: a pool without slots_when_active takes no new jobs")
 	}
+	rep, err := m.Status(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p := rep.Pools[0]; p.Name != "build" || p.Running != 1 || p.Capacity != 1 {
+		t.Fatalf("owner active: status must count the 1 slot the VM takes: %+v", p)
+	}
 	m.Sampler = fixedLoad{hostload.Load{CPUPercent: 99, MemAvailable: int64(32 * config.GiB), UserIdle: time.Second, IdleKnown: true}}
 	pass(t, m)
 	if b.inst.Status == lima.StatusRunning && !b.paused {
@@ -567,5 +574,36 @@ pools:
 	pass(t, m)
 	if n := strings.Count(logs.String(), "cannot turn AirDrop"); n != 1 {
 		t.Fatalf("a missing sudoers rule must be logged once, got %d\n%s", n, logs)
+	}
+}
+
+func TestStatusShowsStartingVM(t *testing.T) {
+	m, fl, _, _ := newManager(t, `
+host: {name: host1}
+pools:
+  - name: build
+    kind: buildbox
+    vms: {min: 1, max: 1}
+`)
+	pass(t, m)
+	vm := fl.vms["packmule-build-1"]
+	vm.inst.Status = lima.StatusBroken
+	status := func() string {
+		rep, err := m.Status(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return rep.Pools[0].VMs[0].Status
+	}
+	if got := status(); got != lima.StatusBroken {
+		t.Fatalf("a broken VM that nobody starts: %s", got)
+	}
+	lock, ok, err := m.Store.TryLock(lima.StartLock("packmule-build-1"))
+	if err != nil || !ok {
+		t.Fatal(err)
+	}
+	defer lock.Release()
+	if got := status(); got != StatusStarting {
+		t.Fatalf("a VM that limactl start boots: %s", got)
 	}
 }

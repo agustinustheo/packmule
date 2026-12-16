@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/agustinustheo/packmule/internal/config"
+	"github.com/agustinustheo/packmule/internal/remoterun"
 )
 
 func TestFleetIdentity(t *testing.T) {
@@ -148,7 +149,36 @@ func TestTargetsIPv6RoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(cfg.Remote.Targets) == 0 || cfg.Remote.Targets[0].Address != "[2001:db8::1]:2222" {
+	if len(cfg.Remote.Targets) == 0 || cfg.Remote.Targets[0].Address != "[2001:db8::1]:2222" || cfg.Remote.Targets[0].Host != "server" {
 		t.Fatal(out.String())
+	}
+}
+
+func TestPickTargets(t *testing.T) {
+	targets := []remoterun.Target{
+		{Name: "packmule-mbp-packmule-build-1"},
+		{Name: "packmule-mbp-max-packmule-build-1"},
+		{Name: "packmule-mbp-max-packmule-build-2"},
+		{Name: "other-1"},
+	}
+	hosts := []string{"mbp", "mbp-max", "mbp-max", ""}
+	names := func(ts []remoterun.Target) string {
+		var out []string
+		for _, t := range ts {
+			out = append(out, t.Name)
+		}
+		return strings.Join(out, ",")
+	}
+	for name, want := range map[string]string{
+		"mbp":                               "packmule-mbp-packmule-build-1",
+		"mbp-max":                           "packmule-mbp-max-packmule-build-1,packmule-mbp-max-packmule-build-2",
+		"packmule-mbp-max-packmule-build-2": "packmule-mbp-max-packmule-build-2",
+		"other-1":                           "other-1",
+		"":                                  "",
+		"nosuch":                            "",
+	} {
+		if got := names(pickTargets(targets, hosts, name)); got != want {
+			t.Errorf("%q: got %q, want %q", name, got, want)
+		}
 	}
 }

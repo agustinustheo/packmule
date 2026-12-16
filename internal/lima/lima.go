@@ -225,6 +225,22 @@ func (l *Limactl) Clone(ctx context.Context, from, to string, sets []string) err
 
 // Start boots the instance and waits until its readiness probes pass.
 func (l *Limactl) Start(ctx context.Context, name string) error {
+	if l.StateDir != "" {
+		store, err := state.Open(l.StateDir)
+		if err != nil {
+			return err
+		}
+		// `packmule status` reads this lock to show the VM as starting:
+		// Lima reports a VM that is still booting as Broken.
+		lock, ok, err := store.TryLock(StartLock(name))
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return fmt.Errorf("already starting %s", name)
+		}
+		defer lock.Release()
+	}
 	args := []string{"start", "--tty=false"}
 	if l.StartTimeout != "" {
 		args = append(args, "--timeout", l.StartTimeout)
@@ -234,6 +250,9 @@ func (l *Limactl) Start(ctx context.Context, name string) error {
 	go l.watchProbes(wctx, name)
 	return l.run(ctx, "starting VM "+name, append(args, name)...)
 }
+
+// StartLock is the name of the state lock that Start holds.
+func StartLock(name string) string { return "start-" + name }
 
 // Stop shuts the instance down.
 func (l *Limactl) Stop(ctx context.Context, name string) error {

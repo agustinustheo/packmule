@@ -89,6 +89,7 @@ remote:
     - "!secrets/README.md"   # "!" sends matching files after all
   targets:                   # build boxes of other machines, from `packmule targets` there
     - name: host2-packmule-build-1
+      host: host2              # optional short name; `packmule run --target host2` accepts it
       address: 192.0.2.20:2222
       # key: ~/.ssh/custom_key   # defaults to this config's packmule key
       host_key: ssh-ed25519 AAAA... packmule build

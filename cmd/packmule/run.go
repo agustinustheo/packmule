@@ -85,9 +85,21 @@ func localTargets(ctx context.Context, cfg *config.Config, st *state.Store) ([]r
 	return out, nil
 }
 
+// pickTargets keeps the targets with this name, or on the host with this name.
+// hosts[i] is the host name of targets[i].
+func pickTargets(targets []remoterun.Target, hosts []string, name string) []remoterun.Target {
+	var only []remoterun.Target
+	for i, t := range targets {
+		if t.Name == name || hosts[i] != "" && hosts[i] == name {
+			only = append(only, t)
+		}
+	}
+	return only
+}
+
 func (a *app) cmdRun(ctx context.Context, args []string) (int, error) {
 	fs := newFlags("run", "run [--target NAME] [--fallback local|fail] [--timeout 10m] [--staged] [--no-setup] [--] COMMAND...")
-	target := fs.String("target", "", "use only the build box with this name")
+	target := fs.String("target", "", "use only the build box with this name, or the build boxes of the host with this name (remote.targets[].host)")
 	fallback := fs.String("fallback", "", "local runs the command here when no build box takes it; fail does not")
 	timeout := fs.Duration("timeout", 0, "how long to wait for a free build box")
 	staged := fs.Bool("staged", false, "send the staged changes (the Git index) instead of the working tree, for a pre-commit hook")
@@ -109,12 +121,17 @@ func (a *app) cmdRun(ctx context.Context, args []string) (int, error) {
 		return 1, err
 	}
 	var targets []remoterun.Target
+	// hosts holds the host name of each target, which --target also accepts.
+	var hosts []string
 	if *cfg.Remote.Local {
 		local, err := localTargets(ctx, cfg, st)
 		if err != nil {
 			return 1, err
 		}
 		targets = append(targets, local...)
+		for range local {
+			hosts = append(hosts, cfg.Host.Name)
+		}
 	}
 	for _, t := range cfg.Remote.Targets {
 		if t.Key == "" {
@@ -129,16 +146,12 @@ func (a *app) cmdRun(ctx context.Context, args []string) (int, error) {
 			Name: t.Name, Host: host, Port: port, User: t.User,
 			Key: config.ExpandHome(t.Key), HostKey: t.HostKey,
 		})
+		hosts = append(hosts, t.Host)
 	}
 	if *target != "" {
-		var only []remoterun.Target
-		for _, t := range targets {
-			if t.Name == *target {
-				only = append(only, t)
-			}
-		}
+		only := pickTargets(targets, hosts, *target)
 		if len(only) == 0 {
-			return 2, fmt.Errorf("no running build box is named %q. See `packmule status` and remote.targets", *target)
+			return 2, fmt.Errorf("no running build box is named %q or is on a host with that name. See `packmule status` and remote.targets", *target)
 		}
 		targets = only
 	}
@@ -213,8 +226,8 @@ func (a *app) cmdTargets(ctx context.Context, args []string) (int, error) {
 			fmt.Fprintf(a.stderr, "packmule: pool %s listens on %s, so other machines cannot reach it. Set buildbox.listen to a LAN or Tailscale address, or pass --address after you forward the ports.\n", p.Name, host)
 		}
 		for n := 1; n <= p.VMs.Max; n++ {
-			fmt.Fprintf(a.stdout, "    - name: %s-%s\n      address: %q\n      host_key: %s\n",
-				cfg.Host.Name, vmspec.VMName(p.Name, n), net.JoinHostPort(host, strconv.Itoa(vmspec.BuilderPort(p, n))), pub)
+			fmt.Fprintf(a.stdout, "    - name: %s-%s\n      host: %s\n      address: %q\n      host_key: %s\n",
+				cfg.Host.Name, vmspec.VMName(p.Name, n), cfg.Host.Name, net.JoinHostPort(host, strconv.Itoa(vmspec.BuilderPort(p, n))), pub)
 		}
 	}
 	if !found {

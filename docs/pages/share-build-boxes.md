@@ -54,6 +54,9 @@ build boxes hosted on another machine (the server).
    packmule run --target host2-packmule-build-1 --fallback fail -- hostname
    ```
 
+   `--target` also accepts the `host:` of the entries, so `--target host2` uses
+   any free build box of that server. You can change `host:` to a shorter name.
+
 ## What you should see
 
 `packmule run` connects to the remote build box and prints that VM's hostname.

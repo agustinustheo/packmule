@@ -15,7 +15,7 @@ Source: https://github.com/agustinustheo/packmule
 - The config is `~/.config/packmule/packmule.yaml` (or `$PACKMULE_CONFIG`, or `--config FILE`).
 - Run `packmule doctor` first. It checks Lima, KVM or Virtualization, keys, ports and GitHub access.
 - `packmule status --json` gives machine-readable pool, VM and slot state.
-- `packmule run -- CMD...` runs CMD in a build box on a snapshot of the current checkout, including uncommitted and untracked files (untracked secret files such as `.env` stay local). Use `--target NAME` to pick a box, `--fallback fail` so that nothing runs locally, and `--staged` in a pre-commit hook to send only the staged changes. Dependencies install in the box first (from the lock file, or `setup` in `.packmule.yaml`); `--no-setup` skips that.
+- `packmule run -- CMD...` runs CMD in a build box on a snapshot of the current checkout, including uncommitted and untracked files (untracked secret files such as `.env` stay local). Use `--target NAME` to pick a box (a full name, or a host name for any free box of that host), `--fallback fail` so that nothing runs locally, and `--staged` in a pre-commit hook to send only the staged changes. Dependencies install in the box first (from the lock file, or `setup` in `.packmule.yaml`); `--no-setup` skips that.
 - `packmule destroy` deletes VMs and base images. Ask the user before you run it.
 - A runner VM takes one job and is then wiped. Do not keep state in it.
 - The first base image build downloads an OS image and can take many minutes. Do not kill it early.

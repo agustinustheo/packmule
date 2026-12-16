@@ -19,6 +19,10 @@ type VMReport struct {
 	Endpoint string `json:"endpoint,omitempty"`
 }
 
+// StatusStarting is the VM status `packmule status` shows while the agent
+// runs limactl start.
+const StatusStarting = "Starting"
+
 // PoolReport is one pool in `packmule status`.
 type PoolReport struct {
 	Name        string `json:"name"`
@@ -91,9 +95,20 @@ func (m *Manager) Status(ctx context.Context) (*Report, error) {
 			if pool.Kind == config.KindBuildbox {
 				r.Endpoint = pool.Buildbox.Listen + ":" + strconv.Itoa(vmspec.BuilderPort(&pool, v.N))
 			}
+			if v.Status != lima.StatusRunning && !v.InFlight {
+				// Lima reports a VM that is still booting as Broken.
+				if starting, _ := m.Store.Locked(lima.StartLock(in.Name)); starting {
+					r.Status = StatusStarting
+				}
+			}
 			if v.Status == lima.StatusRunning {
 				pr.Running++
-				pr.Capacity += pool.Slots
+				// The guest's slots, because slots_when_active can lower them.
+				if v.Guest != nil && v.Guest.Slots > 0 {
+					pr.Capacity += v.Guest.Slots
+				} else {
+					pr.Capacity += pool.Slots
+				}
 			}
 			if v.Guest != nil {
 				pr.Busy += v.Guest.Busy()

@@ -215,6 +215,9 @@ type Remote struct {
 // Target is one build box SSH endpoint.
 type Target struct {
 	Name string `yaml:"name"`
+	// Host is an optional short name of the machine, such as mbp. `packmule
+	// run --target` accepts it as well as the full name.
+	Host string `yaml:"host"`
 	// Address is host:port.
 	Address string `yaml:"address"`
 	User    string `yaml:"user"`
@@ -657,6 +660,9 @@ func (c *Config) Validate() error {
 		}
 		if t.HostKey == "" {
 			add("remote.targets[%d]: host_key is required; copy it from `packmule targets` on that host", i)
+		}
+		if t.Host != "" && !hostName.MatchString(t.Host) {
+			add("remote.targets[%d]: host %q must be letters, digits and dashes", i, t.Host)
 		}
 	}
 	if len(errs) > 0 {
