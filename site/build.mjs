@@ -1,6 +1,7 @@
 // Builds the two static sites:
 //   site/public/docs  -> docs.packmule.run (from docs/pages/*.md)
 //   site/public/home  -> packmule.run      (from site/home)
+//   site/public/redirect -> packmule.sh    (from site/redirect)
 // Every docs page is also published as Markdown for agents, with
 // llms.txt as the index and llms-full.txt as all pages in one file.
 import { cpSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
@@ -103,5 +104,8 @@ mkdirSync(homeOut, { recursive: true });
 cpSync(join(root, "site/home"), homeOut, { recursive: true });
 cpSync(join(root, "assets"), join(homeOut, "assets"), { recursive: true });
 writeFileSync(join(homeOut, "llms.txt"), llms);
+
+cpSync(join(root, "site/redirect"), join(out, "redirect"), { recursive: true });
+cpSync(join(root, "assets/tired-boss.png"), join(out, "redirect/tired-boss.png"));
 
 console.log(`built ${pages.length} docs pages and the home page into site/public`);

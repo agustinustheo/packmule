@@ -4,7 +4,7 @@
   "type": "module",
   "scripts": {
     "build": "node build.mjs",
-    "deploy": "node build.mjs && (cd deploy/docs && cf deploy ../../public/docs) && (cd deploy/home && cf deploy ../../public/home)"
+    "deploy": "node build.mjs && (cd deploy/docs && cf deploy ../../public/docs) && (cd deploy/home && cf deploy ../../public/home) && (cd deploy/redirect && cf deploy ../../public/redirect)"
   },
   "devDependencies": {
     "cf": "1.1.0",
