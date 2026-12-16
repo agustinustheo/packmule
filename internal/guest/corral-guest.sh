@@ -1,0 +1,249 @@
+#!/bin/bash
+# corral-guest: the part of corral that runs inside each VM, as root.
+# The host calls it through `limactl shell <vm> -- sudo corral-guest ...`.
+set -euo pipefail
+export LC_ALL=C
+
+etc=/etc/corral
+lib=/var/lib/corral
+dist=/opt/actions-runner-dist
+
+die() {
+  printf 'corral-guest: %s\n' "$*" >&2
+  exit 1
+}
+
+slot_count() {
+  local n
+  n=$(tr -dc '0-9' < "$etc/slots" 2>/dev/null || true)
+  [[ $n =~ ^[1-9][0-9]*$ ]] || n=1
+  printf '%s\n' "$n"
+}
+
+kind() {
+  cat "$etc/kind" 2>/dev/null || printf 'unknown\n'
+}
+
+valid_slot() {
+  [[ $1 =~ ^[1-9][0-9]?$ ]] || die "slot '$1' is not a number from 1 to 99"
+}
+
+has_proc() {
+  local user=$1 pattern=$2
+  id "$user" >/dev/null 2>&1 || return 1
+  pgrep -u "$user" -f "$pattern" >/dev/null 2>&1
+}
+
+builder_jobs() {
+  local dir=/home/builder/.corral/jobs count=0 f pid
+  if [[ -d $dir ]]; then
+    for f in "$dir"/*; do
+      [[ -e $f ]] || continue
+      pid=${f##*/}
+      if [[ $pid =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null; then
+        count=$((count + 1))
+      else
+        rm -f "$f"
+      fi
+    done
+  fi
+  printf '%s\n' "$count"
+}
+
+cmd_status() {
+  local slots paused=0 ready=0 k
+  slots=$(slot_count)
+  k=$(kind)
+  [[ -f $etc/paused ]] && paused=1
+  [[ -f /run/corral/ready ]] && ready=1
+  printf 'kind=%s slots=%s paused=%s ready=%s runner_version=%s version=%s settings=%s\n' "$k" "$slots" "$paused" "$ready" \
+    "$(cat "$dist/version" 2>/dev/null || printf 'none')" '@VERSION@' \
+    "$(tr -dc '0-9a-f' < "$etc/settings" 2>/dev/null || printf 'none')"
+  if [[ $k == buildbox ]]; then
+    printf 'jobs=%s\n' "$(builder_jobs)"
+    return 0
+  fi
+  local slot user listener worker used ran runner_id started
+  for ((slot = 1; slot <= slots; slot++)); do
+    user=runner$slot
+    listener=0 worker=0 used=0 ran=0
+    has_proc "$user" 'Runner.Listener' && listener=1
+    has_proc "$user" 'Runner.Worker' && worker=1
+    [[ -f $lib/slot-$slot.used ]] && used=1
+    grep -q 'Running job:' "/home/$user/runner.log" 2>/dev/null && ran=1
+    runner_id=$(tr -dc '0-9' < "$lib/slot-$slot.runner-id" 2>/dev/null || true)
+    started=$(tr -dc '0-9' < "$lib/slot-$slot.started" 2>/dev/null || true)
+    printf 'slot=%s listener=%s worker=%s used=%s ran=%s runner_id=%s started=%s\n' \
+      "$slot" "$listener" "$worker" "$used" "$ran" "${runner_id:-0}" "${started:-0}"
+  done
+}
+
+wipe_user() {
+  local user=$1 home=/home/$1
+  if id "$user" >/dev/null 2>&1; then
+    pkill -KILL -u "$user" 2>/dev/null || true
+    for _ in 1 2 3 4 5; do
+      pgrep -u "$user" >/dev/null 2>&1 || break
+      sleep 1
+    done
+    find /tmp /var/tmp /dev/shm -xdev -user "$user" -delete 2>/dev/null || true
+    # Docker is shared by all slots of a VM. With one slot, nothing else can
+    # own a container, so the containers, volumes and networks of the last job
+    # go. Images stay as a cache.
+    if [[ $(slot_count) == 1 ]] && command -v docker >/dev/null 2>&1; then
+      docker ps -aq | xargs -r docker rm -f >/dev/null 2>&1 || true
+      docker volume prune -af >/dev/null 2>&1 || true
+      docker network prune -f >/dev/null 2>&1 || true
+    fi
+    rm -rf "$home"
+  else
+    useradd --create-home --shell /bin/bash "$user"
+  fi
+  install -d -m 750 -o "$user" -g "$user" "$home"
+  cp -RT /etc/skel "$home" 2>/dev/null || true
+  chown -R "$user:$user" "$home"
+  if getent group docker >/dev/null 2>&1; then
+    usermod -aG docker "$user"
+  fi
+  if [[ -f $etc/sudo ]]; then
+    printf '%s ALL=(ALL) NOPASSWD:ALL\n' "$user" > "/etc/sudoers.d/corral-$user"
+    chmod 440 "/etc/sudoers.d/corral-$user"
+  else
+    rm -f "/etc/sudoers.d/corral-$user"
+  fi
+}
+
+cmd_slot_start() {
+  local slot=${1:-} runner_id=${2:-0} user home jit
+  valid_slot "$slot"
+  [[ $runner_id =~ ^[0-9]+$ ]] || die "runner id '$runner_id' is not a number"
+  [[ -f $dist/runner.tar.gz ]] || die "the GitHub runner is not installed in this VM"
+  IFS= read -r jit || true
+  [[ $jit =~ ^[A-Za-z0-9+/=]+$ ]] || die "the runner registration on standard input is not valid"
+  user=runner$slot
+  home=/home/$user
+  wipe_user "$user"
+  install -d -m 750 -o "$user" -g "$user" "$home/actions-runner" "$home/_work" "$home/toolcache"
+  runuser -u "$user" -- tar -xzf "$dist/runner.tar.gz" -C "$home/actions-runner"
+  printf '%s\n' "RUNNER_TOOL_CACHE=$home/toolcache" > "$home/actions-runner/.env"
+  chown "$user:$user" "$home/actions-runner/.env"
+  chmod 600 "$home/actions-runner/.env"
+  printf '%s\n' "$jit" > "$home/.jitconfig"
+  chown "$user:$user" "$home/.jitconfig"
+  chmod 600 "$home/.jitconfig"
+  date +%s > "$lib/slot-$slot.started"
+  printf '%s\n' "$runner_id" > "$lib/slot-$slot.runner-id"
+  touch "$lib/slot-$slot.used"
+  # setsid detaches the runner from this shell, so `limactl shell` returns.
+  runuser -l "$user" -c 'cd ~/actions-runner && jit=$(cat ~/.jitconfig) && rm -f ~/.jitconfig && exec setsid -f ./run.sh --jitconfig "$jit" < /dev/null > ~/runner.log 2>&1'
+  for _ in $(seq 1 20); do
+    if has_proc "$user" 'Runner.Listener'; then
+      printf 'started\n'
+      return 0
+    fi
+    sleep 0.5
+  done
+  tail -n 20 "$home/runner.log" >&2 2>/dev/null || true
+  die "the runner in slot $slot did not start"
+}
+
+cmd_slot_stop() {
+  local slot=${1:-} user
+  valid_slot "$slot"
+  user=runner$slot
+  if id "$user" >/dev/null 2>&1; then
+    pkill -KILL -u "$user" 2>/dev/null || true
+  fi
+  rm -f "$lib/slot-$slot.used" "$lib/slot-$slot.started" "$lib/slot-$slot.runner-id"
+}
+
+cmd_slot_log() {
+  local slot=${1:-}
+  valid_slot "$slot"
+  tail -n "${2:-200}" "/home/runner$slot/runner.log" 2>/dev/null || die "slot $slot has no runner log"
+}
+
+cmd_runner_update() {
+  local version=${1:-} arch current
+  [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "runner version '$version' is not valid"
+  current=$(cat "$dist/version" 2>/dev/null || true)
+  if [[ $current == "$version" ]]; then
+    printf 'current\n'
+    return 0
+  fi
+  case $(uname -m) in
+    x86_64) arch=x64 ;;
+    aarch64|arm64) arch=arm64 ;;
+    *) die "unsupported CPU $(uname -m)" ;;
+  esac
+  curl -fsSL --retry 5 --retry-delay 3 -o "$dist/runner.tar.gz.new" \
+    "https://github.com/actions/runner/releases/download/v${version}/actions-runner-linux-${arch}-${version}.tar.gz"
+  mv "$dist/runner.tar.gz.new" "$dist/runner.tar.gz"
+  printf '%s\n' "$version" > "$dist/version"
+  printf 'updated\n'
+}
+
+# configure reads "key base64-value" lines on standard input. Its argument is
+# a hash of the input, which status reports so the host can skip unchanged
+# settings.
+cmd_configure() {
+  local hash=${1:-} key value restart_ssh=0 decoded
+  [[ $hash =~ ^[0-9a-f]{1,64}$ ]] || die "configure needs the settings hash"
+  install -d -m 755 "$etc"
+  while read -r key value; do
+    [[ -n $key ]] || continue
+    decoded=$(printf '%s' "$value" | base64 -d) || die "the value of $key is not base64"
+    case $key in
+      kind)
+        [[ $decoded =~ ^(runner|buildbox)$ ]] || die "kind '$decoded' is not valid"
+        printf '%s\n' "$decoded" > "$etc/kind"
+        ;;
+      slots)
+        [[ $decoded =~ ^[1-9][0-9]?$ ]] || die "slots '$decoded' is not valid"
+        printf '%s\n' "$decoded" > "$etc/slots"
+        ;;
+      sudo)
+        if [[ $decoded == 1 ]]; then touch "$etc/sudo"; else rm -f "$etc/sudo"; fi
+        ;;
+      paused)
+        if [[ $decoded == 1 ]]; then touch "$etc/paused"; else rm -f "$etc/paused"; fi
+        ;;
+      authorized_keys)
+        install -d -m 755 "$etc/authorized_keys"
+        printf '%s\n' "$decoded" > "$etc/authorized_keys/builder.new"
+        chmod 644 "$etc/authorized_keys/builder.new"
+        mv "$etc/authorized_keys/builder.new" "$etc/authorized_keys/builder"
+        ;;
+      host_key)
+        if ! cmp -s <(printf '%s\n' "$decoded") /etc/ssh/ssh_host_ed25519_key; then
+          printf '%s\n' "$decoded" > /etc/ssh/ssh_host_ed25519_key.new
+          chmod 600 /etc/ssh/ssh_host_ed25519_key.new
+          ssh-keygen -y -f /etc/ssh/ssh_host_ed25519_key.new > /etc/ssh/ssh_host_ed25519_key.pub.new \
+            || die "the SSH host key is not valid"
+          mv /etc/ssh/ssh_host_ed25519_key.new /etc/ssh/ssh_host_ed25519_key
+          mv /etc/ssh/ssh_host_ed25519_key.pub.new /etc/ssh/ssh_host_ed25519_key.pub
+          restart_ssh=1
+        fi
+        ;;
+      *)
+        die "unknown setting '$key'"
+        ;;
+    esac
+  done
+  if ((restart_ssh)); then
+    systemctl restart ssh.service
+  fi
+  printf '%s\n' "$hash" > "$etc/settings"
+  printf 'configured\n'
+}
+
+case ${1:-} in
+  status) cmd_status ;;
+  slot-start) shift; cmd_slot_start "$@" ;;
+  slot-stop) shift; cmd_slot_stop "$@" ;;
+  slot-log) shift; cmd_slot_log "$@" ;;
+  runner-update) shift; cmd_runner_update "$@" ;;
+  configure) shift; cmd_configure "$@" ;;
+  version) printf '%s\n' '@VERSION@' ;;
+  *) die "usage: corral-guest status|slot-start|slot-stop|slot-log|runner-update|configure|version" ;;
+esac

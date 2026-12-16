@@ -1,0 +1,852 @@
+package fleet
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"log"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/agustinustheo/corral/internal/config"
+	"github.com/agustinustheo/corral/internal/github"
+	"github.com/agustinustheo/corral/internal/guest"
+	"github.com/agustinustheo/corral/internal/hostload"
+	"github.com/agustinustheo/corral/internal/lima"
+	"github.com/agustinustheo/corral/internal/state"
+	"github.com/agustinustheo/corral/internal/vmspec"
+)
+
+// GitHubAPI is what the manager needs from GitHub. Tests use a fake.
+type GitHubAPI interface {
+	GenerateJITConfig(ctx context.Context, scope, name string, labels []string, group int, workFolder string) (*github.JITConfig, error)
+	ListRunners(ctx context.Context, scope string) ([]github.Runner, error)
+	DeleteRunner(ctx context.Context, scope string, id int64) error
+	QueuedJobs(ctx context.Context, repo string, maxRuns int) ([]github.Job, error)
+	Repo(ctx context.Context, repo string) (*github.Repository, error)
+	LatestRunnerVersion(ctx context.Context) (string, error)
+}
+
+// Manager runs passes that make the VMs match the config.
+type Manager struct {
+	Cfg     *config.Config
+	Lima    lima.Driver
+	GH      GitHubAPI
+	Store   *state.Store
+	Sampler hostload.Sampler
+	Log     *log.Logger
+	// Wait makes long actions such as creating a VM finish inside the pass.
+	// The agent leaves it off so one slow VM does not hold up the others.
+	Wait bool
+	// Now is the clock. Tests replace it.
+	Now func() time.Time
+
+	mu          sync.Mutex
+	inflight    map[string]string
+	lastBusy    map[string]time.Time
+	backoff     map[string]time.Time
+	baseFail    map[string]time.Time
+	baseLocks   map[string]*sync.Mutex
+	repoChecks  map[string]repoCheck
+	lastNotes   map[string]string
+	lastPrune   map[string]time.Time
+	versionAt   time.Time
+	latestVer   string
+	updating    map[string]bool
+	wg          sync.WaitGroup
+	lastVerdict *hostload.Verdict
+}
+
+type repoCheck struct {
+	block string
+	at    time.Time
+}
+
+func (m *Manager) init() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.inflight != nil {
+		return
+	}
+	m.inflight = map[string]string{}
+	m.lastBusy = map[string]time.Time{}
+	m.backoff = map[string]time.Time{}
+	m.baseFail = map[string]time.Time{}
+	m.baseLocks = map[string]*sync.Mutex{}
+	m.repoChecks = map[string]repoCheck{}
+	m.lastNotes = map[string]string{}
+	m.lastPrune = map[string]time.Time{}
+	m.updating = map[string]bool{}
+	if m.Now == nil {
+		m.Now = time.Now
+	}
+	if m.Log == nil {
+		m.Log = log.New(os.Stderr, "", log.LstdFlags)
+	}
+}
+
+// WaitIdle waits for long actions started by earlier passes.
+func (m *Manager) WaitIdle() { m.wg.Wait() }
+
+// Busy reports whether long actions are still running.
+func (m *Manager) Busy() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return len(m.inflight) > 0
+}
+
+// EffectivePool applies a `corral scale` override to a pool.
+func EffectivePool(p config.Pool, o state.Override) (config.Pool, bool) {
+	if o.Min != nil {
+		p.VMs.Min = *o.Min
+	}
+	if o.Max != nil {
+		p.VMs.Max = *o.Max
+	}
+	if p.VMs.Max < p.VMs.Min {
+		p.VMs.Max = p.VMs.Min
+	}
+	if o.Slots != nil && *o.Slots > 0 {
+		p.Slots = *o.Slots
+	}
+	return p, o.Pinned()
+}
+
+// PassResult summarizes one pass.
+type PassResult struct {
+	Verdict hostload.Verdict
+	Plans   map[string]Plan
+}
+
+// Pass observes all pools once and acts on the plan.
+func (m *Manager) Pass(ctx context.Context) (*PassResult, error) {
+	m.init()
+	overrides, err := m.Store.Overrides()
+	if err != nil {
+		return nil, err
+	}
+	insts, err := m.Lima.List(ctx)
+	if err != nil {
+		return nil, err
+	}
+	verdict := m.verdict(ctx, insts)
+	res := &PassResult{Verdict: verdict, Plans: map[string]Plan{}}
+	for i := range m.Cfg.Pools {
+		pool, pinned := EffectivePool(m.Cfg.Pools[i], overrides[m.Cfg.Pools[i].Name])
+		plan, err := m.passPool(ctx, &pool, pinned, insts, verdict)
+		if err != nil {
+			m.Log.Printf("pool %s: %v", pool.Name, err)
+			continue
+		}
+		res.Plans[pool.Name] = plan
+	}
+	if m.Wait {
+		m.wg.Wait()
+	}
+	return res, nil
+}
+
+func (m *Manager) verdict(ctx context.Context, insts []lima.Instance) hostload.Verdict {
+	var pids []int
+	for _, in := range insts {
+		if strings.HasPrefix(in.Name, vmspec.Prefix) && in.Status == lima.StatusRunning && in.DriverPID > 0 {
+			pids = append(pids, in.DriverPID)
+		}
+	}
+	load, err := m.Sampler.Sample(ctx, pids)
+	var v hostload.Verdict
+	if err != nil {
+		v = hostload.Verdict{Reason: "cannot measure the host load: " + err.Error()}
+	} else {
+		v = hostload.Decide(load, m.Cfg.Host)
+	}
+	m.mu.Lock()
+	changed := m.lastVerdict == nil || m.lastVerdict.Allow != v.Allow
+	m.lastVerdict = &v
+	m.mu.Unlock()
+	if changed {
+		if v.Allow {
+			m.Log.Printf("host accepts new work")
+		} else {
+			m.Log.Printf("host takes no new work: %s", v.Reason)
+		}
+	}
+	return v
+}
+
+func (m *Manager) passPool(ctx context.Context, pool *config.Pool, pinned bool, insts []lima.Instance, verdict hostload.Verdict) (Plan, error) {
+	_, spec, err := vmspec.Base(m.Cfg, pool)
+	if err != nil {
+		return Plan{}, err
+	}
+	views := m.observe(ctx, pool, insts, spec, verdict, true)
+	in := Input{
+		Pool:         *pool,
+		Pinned:       pinned,
+		VMs:          views,
+		Verdict:      verdict,
+		StopWhenBusy: m.Cfg.Host.StopVMsWhenBusy,
+		InBackoff:    m.inBackoff,
+	}
+	if pool.Kind == config.KindRunner {
+		in.RunnerBlock = m.runnerBlock(ctx, pool)
+		if in.RunnerBlock == "" {
+			in.Queued = m.queued(ctx, pool)
+			m.pruneRunners(ctx, pool)
+			m.updateRunners(ctx, pool, views)
+		}
+	}
+	plan := Decide(in)
+	m.logNotes(pool.Name, plan.Notes)
+	m.apply(ctx, pool, plan, views, verdict)
+	return plan, nil
+}
+
+func (m *Manager) logNotes(pool string, notes []string) {
+	joined := strings.Join(notes, "; ")
+	m.mu.Lock()
+	same := m.lastNotes[pool] == joined
+	m.lastNotes[pool] = joined
+	m.mu.Unlock()
+	if !same && joined != "" {
+		for _, n := range notes {
+			if !strings.HasPrefix(n, "host takes no new work") {
+				m.Log.Printf("pool %s: %s", pool, n)
+			}
+		}
+	}
+}
+
+// poolInstances returns the VMs of a pool, keyed by number, and its base VM.
+func poolInstances(pool string, insts []lima.Instance) (map[int]lima.Instance, *lima.Instance) {
+	vms := map[int]lima.Instance{}
+	var base *lima.Instance
+	for i := range insts {
+		in := insts[i]
+		if in.Name == vmspec.BaseName(pool) {
+			base = &insts[i]
+			continue
+		}
+		p, n, ok := vmspec.ParseVMName(in.Name)
+		if ok && p == pool {
+			vms[n] = in
+		}
+	}
+	return vms, base
+}
+
+func (m *Manager) observe(ctx context.Context, pool *config.Pool, insts []lima.Instance, spec string, verdict hostload.Verdict, mutate bool) []VMView {
+	vms, _ := poolInstances(pool.Name, insts)
+	nums := make([]int, 0, len(vms))
+	for n := range vms {
+		nums = append(nums, n)
+	}
+	sort.Ints(nums)
+	now := m.Now()
+	var views []VMView
+	for _, n := range nums {
+		in := vms[n]
+		v := VMView{Name: in.Name, N: n, Status: in.Status, Outdated: in.Params()[vmspec.ParamSpec] != spec}
+		m.mu.Lock()
+		_, v.InFlight = m.inflight[in.Name]
+		m.mu.Unlock()
+		if !v.InFlight && in.Status == lima.StatusRunning {
+			st, err := m.guestStatus(ctx, in.Name)
+			if mutate && (err != nil || st.Version != guest.Version || st.Settings != m.settingsHash(pool, verdict)) {
+				if serr := m.syncGuest(ctx, pool, in.Name, verdict); serr != nil {
+					m.Log.Printf("%s: %v", in.Name, serr)
+				} else {
+					st, err = m.guestStatus(ctx, in.Name)
+				}
+			}
+			if err == nil {
+				v.Guest = &st
+			} else if mutate {
+				m.Log.Printf("%s: cannot read its state: %v", in.Name, err)
+			}
+		}
+		m.mu.Lock()
+		if v.Guest != nil && v.Guest.Busy() > 0 {
+			m.lastBusy[in.Name] = now
+		}
+		if _, ok := m.lastBusy[in.Name]; !ok || in.Status != lima.StatusRunning {
+			m.lastBusy[in.Name] = now
+		}
+		v.IdleFor = now.Sub(m.lastBusy[in.Name])
+		m.mu.Unlock()
+		if v.Guest != nil && mutate {
+			m.noteQuickExits(in.Name, v.Guest)
+		}
+		views = append(views, v)
+	}
+	return views
+}
+
+func (m *Manager) guestStatus(ctx context.Context, vm string) (guest.Status, error) {
+	out, err := m.Lima.Shell(ctx, vm, nil, "sudo", guest.GuestPath, "status")
+	if err != nil {
+		return guest.Status{}, err
+	}
+	return guest.ParseStatus(out)
+}
+
+func (m *Manager) settings(pool *config.Pool, verdict hostload.Verdict) (guest.Settings, error) {
+	s := guest.Settings{Kind: pool.Kind, Slots: pool.Slots}
+	if pool.Runner != nil {
+		s.Sudo = pool.Runner.Sudo
+	}
+	if pool.Kind == config.KindBuildbox {
+		s.Paused = !verdict.Allow
+		keys, err := m.authorizedKeys(pool)
+		if err != nil {
+			return s, err
+		}
+		s.AuthorizedKeys = keys
+		priv, _, err := m.Store.HostKey(pool.Name)
+		if err != nil {
+			return s, err
+		}
+		s.HostKey = priv
+	}
+	return s, nil
+}
+
+func (m *Manager) settingsHash(pool *config.Pool, verdict hostload.Verdict) string {
+	s, err := m.settings(pool, verdict)
+	if err != nil {
+		return "error"
+	}
+	_, h := guest.ConfigureInput(s)
+	return h
+}
+
+func (m *Manager) authorizedKeys(pool *config.Pool) (string, error) {
+	keyPath, err := m.Store.ClientKey()
+	if err != nil {
+		return "", err
+	}
+	own, err := state.PublicKey(keyPath)
+	if err != nil {
+		return "", err
+	}
+	lines := []string{own}
+	for _, k := range pool.Buildbox.AuthorizedKeys {
+		k = strings.TrimSpace(k)
+		if strings.HasPrefix(k, "ssh-") || strings.HasPrefix(k, "ecdsa-") || strings.HasPrefix(k, "sk-") {
+			lines = append(lines, k)
+			continue
+		}
+		b, err := os.ReadFile(config.ExpandHome(k))
+		if err != nil {
+			return "", fmt.Errorf("pool %s: cannot read authorized key file %s: %w", pool.Name, k, err)
+		}
+		for _, ln := range strings.Split(string(b), "\n") {
+			if ln = strings.TrimSpace(ln); ln != "" && !strings.HasPrefix(ln, "#") {
+				lines = append(lines, ln)
+			}
+		}
+	}
+	return strings.Join(lines, "\n"), nil
+}
+
+// syncGuest installs the guest scripts if they are old and writes the settings.
+func (m *Manager) syncGuest(ctx context.Context, pool *config.Pool, vm string, verdict hostload.Verdict) error {
+	out, err := m.Lima.Shell(ctx, vm, nil, "sudo", guest.GuestPath, "version")
+	if err != nil || strings.TrimSpace(string(out)) != guest.Version {
+		if _, err := m.Lima.Shell(ctx, vm, strings.NewReader(guest.InstallScript()), "sudo", "bash", "-s"); err != nil {
+			return fmt.Errorf("cannot install the corral scripts: %w", err)
+		}
+	}
+	s, err := m.settings(pool, verdict)
+	if err != nil {
+		return err
+	}
+	input, hash := guest.ConfigureInput(s)
+	if _, err := m.Lima.Shell(ctx, vm, bytes.NewReader(input), "sudo", guest.GuestPath, "configure", hash); err != nil {
+		return fmt.Errorf("cannot write the VM settings: %w", err)
+	}
+	return nil
+}
+
+func (m *Manager) noteQuickExits(vm string, st *guest.Status) {
+	now := m.Now()
+	for _, s := range st.SlotStates {
+		if s.Listener || s.Ran || s.Started == 0 {
+			continue
+		}
+		started := time.Unix(s.Started, 0)
+		if now.Sub(started) < 90*time.Second {
+			key := vm + "/" + strconv.Itoa(s.Number)
+			m.mu.Lock()
+			if _, ok := m.backoff[key]; !ok {
+				m.backoff[key] = started.Add(5 * time.Minute)
+				m.Log.Printf("%s: the runner in slot %d stopped within 90 seconds without a job. The slot waits 5 minutes. See `corral logs %s %d`.", vm, s.Number, vm, s.Number)
+			}
+			m.mu.Unlock()
+		}
+	}
+}
+
+func (m *Manager) inBackoff(vm string, slot int) bool {
+	key := vm + "/" + strconv.Itoa(slot)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	until, ok := m.backoff[key]
+	if !ok {
+		return false
+	}
+	if m.Now().After(until) {
+		delete(m.backoff, key)
+		return false
+	}
+	return true
+}
+
+func (m *Manager) runnerBlock(ctx context.Context, pool *config.Pool) string {
+	if m.GH == nil {
+		return "no GitHub client is set up"
+	}
+	if pool.Runner.AllowPublicRepos {
+		return ""
+	}
+	var blocks []string
+	for _, repo := range pool.Runner.QueueRepos() {
+		m.mu.Lock()
+		c, ok := m.repoChecks[repo]
+		m.mu.Unlock()
+		if !ok || m.Now().Sub(c.at) > time.Hour || (c.block != "" && m.Now().Sub(c.at) > time.Minute) {
+			c = repoCheck{at: m.Now()}
+			r, err := m.GH.Repo(ctx, repo)
+			switch {
+			case err != nil:
+				c.block = fmt.Sprintf("cannot check that %s is private: %v", repo, err)
+			case !r.Private:
+				c.block = fmt.Sprintf("%s is public, so anyone could run code on this machine with a pull request. Set runner.allow_public_repos: true only if you accept that", repo)
+			}
+			m.mu.Lock()
+			m.repoChecks[repo] = c
+			m.mu.Unlock()
+		}
+		if c.block != "" {
+			blocks = append(blocks, c.block)
+		}
+	}
+	return strings.Join(blocks, "; ")
+}
+
+func (m *Manager) queued(ctx context.Context, pool *config.Pool) int {
+	total := 0
+	for _, repo := range pool.Runner.QueueRepos() {
+		jobs, err := m.GH.QueuedJobs(ctx, repo, 20)
+		if err != nil {
+			m.Log.Printf("pool %s: cannot read the job queue of %s: %v", pool.Name, repo, err)
+			continue
+		}
+		for _, j := range jobs {
+			if github.MatchesLabels(j.Labels, pool.Runner.Labels) {
+				total++
+			}
+		}
+	}
+	return total
+}
+
+// RunnerPrefix starts the names of the runners of a pool on this host.
+func RunnerPrefix(host, pool string) string { return host + "-" + pool + "-" }
+
+func runnerName(host, pool string, n, slot int, now time.Time) string {
+	name := fmt.Sprintf("%s%d-%d-%d", RunnerPrefix(host, pool), n, slot, now.Unix())
+	if len(name) > 64 {
+		name = name[len(name)-64:]
+	}
+	return name
+}
+
+func (m *Manager) pruneRunners(ctx context.Context, pool *config.Pool) {
+	m.mu.Lock()
+	last := m.lastPrune[pool.Name]
+	if m.Now().Sub(last) < time.Minute {
+		m.mu.Unlock()
+		return
+	}
+	m.lastPrune[pool.Name] = m.Now()
+	m.mu.Unlock()
+	scope := pool.Runner.Scope()
+	runners, err := m.GH.ListRunners(ctx, scope)
+	if err != nil {
+		m.Log.Printf("pool %s: cannot list runners: %v", pool.Name, err)
+		return
+	}
+	prefix := RunnerPrefix(m.Cfg.Host.Name, pool.Name)
+	cutoff := m.Now().Add(-10 * time.Minute).Unix()
+	for _, r := range runners {
+		if !strings.HasPrefix(r.Name, prefix) || r.Status != "offline" || r.Busy {
+			continue
+		}
+		parts := strings.Split(r.Name, "-")
+		ts, err := strconv.ParseInt(parts[len(parts)-1], 10, 64)
+		if err != nil || ts > cutoff {
+			continue
+		}
+		if err := m.GH.DeleteRunner(ctx, scope, r.ID); err == nil {
+			m.Log.Printf("pool %s: removed offline runner %s", pool.Name, r.Name)
+		}
+	}
+}
+
+func (m *Manager) updateRunners(ctx context.Context, pool *config.Pool, views []VMView) {
+	want := pool.Runner.Version
+	if want == "latest" {
+		m.mu.Lock()
+		stale := m.Now().Sub(m.versionAt) > 24*time.Hour
+		m.mu.Unlock()
+		if stale {
+			v, err := m.GH.LatestRunnerVersion(ctx)
+			m.mu.Lock()
+			m.versionAt = m.Now()
+			if err == nil && v != "" {
+				m.latestVer = v
+			}
+			m.mu.Unlock()
+			if err != nil {
+				m.Log.Printf("cannot read the latest GitHub runner version: %v", err)
+			}
+		}
+		m.mu.Lock()
+		want = m.latestVer
+		m.mu.Unlock()
+	}
+	if want == "" {
+		return
+	}
+	for _, v := range views {
+		if v.Guest == nil || v.Guest.RunnerVersion == want || v.Guest.RunnerVersion == "none" {
+			continue
+		}
+		m.mu.Lock()
+		if m.updating[v.Name] {
+			m.mu.Unlock()
+			continue
+		}
+		m.updating[v.Name] = true
+		m.mu.Unlock()
+		name := v.Name
+		m.wg.Add(1)
+		go func() {
+			defer m.wg.Done()
+			defer func() { m.mu.Lock(); delete(m.updating, name); m.mu.Unlock() }()
+			if _, err := m.Lima.Shell(ctx, name, nil, "sudo", guest.GuestPath, "runner-update", want); err != nil {
+				m.Log.Printf("%s: cannot update the GitHub runner to %s: %v", name, want, err)
+				return
+			}
+			m.Log.Printf("%s: GitHub runner is now %s; new jobs use it", name, want)
+		}()
+	}
+}
+
+func (m *Manager) apply(ctx context.Context, pool *config.Pool, plan Plan, views []VMView, verdict hostload.Verdict) {
+	byName := map[string]VMView{}
+	for _, v := range views {
+		byName[v.Name] = v
+	}
+	for _, name := range plan.Delete {
+		v := byName[name]
+		m.long(ctx, name, "delete", func(ctx context.Context) error {
+			if err := m.removeIdleRunners(ctx, pool, v); err != nil {
+				return err
+			}
+			m.Log.Printf("%s: deleting", name)
+			return m.Lima.Delete(ctx, name)
+		})
+	}
+	for _, name := range plan.Stop {
+		v := byName[name]
+		m.long(ctx, name, "stop", func(ctx context.Context) error {
+			if err := m.removeIdleRunners(ctx, pool, v); err != nil {
+				return err
+			}
+			m.Log.Printf("%s: stopping", name)
+			return m.Lima.Stop(ctx, name)
+		})
+	}
+	for _, name := range plan.Start {
+		m.long(ctx, name, "start", func(ctx context.Context) error {
+			m.Log.Printf("%s: starting", name)
+			if err := m.Lima.Start(ctx, name); err != nil {
+				return err
+			}
+			return m.syncGuest(ctx, pool, name, verdict)
+		})
+	}
+	for _, n := range plan.Create {
+		name := vmspec.VMName(pool.Name, n)
+		n := n
+		m.long(ctx, name, "create", func(ctx context.Context) error {
+			return m.create(ctx, pool, n, verdict)
+		})
+	}
+	for _, name := range plan.Recycle {
+		_, n, _ := vmspec.ParseVMName(name)
+		m.long(ctx, name, "recycle", func(ctx context.Context) error {
+			m.Log.Printf("%s: its job finished; replacing the VM with a fresh one", name)
+			if err := m.Lima.Delete(ctx, name); err != nil {
+				return err
+			}
+			return m.create(ctx, pool, n, verdict)
+		})
+	}
+	for vm, paused := range plan.Pause {
+		s, err := m.settings(pool, verdict)
+		if err != nil {
+			m.Log.Printf("%s: %v", vm, err)
+			continue
+		}
+		s.Paused = paused
+		input, hash := guest.ConfigureInput(s)
+		if _, err := m.Lima.Shell(ctx, vm, bytes.NewReader(input), "sudo", guest.GuestPath, "configure", hash); err != nil {
+			m.Log.Printf("%s: cannot change the paused flag: %v", vm, err)
+		}
+	}
+	for _, ref := range plan.Fill {
+		if err := m.startRunner(ctx, pool, ref); err != nil {
+			m.Log.Printf("%s: slot %d: %v", ref.VM, ref.Slot, err)
+			m.mu.Lock()
+			m.backoff[ref.VM+"/"+strconv.Itoa(ref.Slot)] = m.Now().Add(2 * time.Minute)
+			m.mu.Unlock()
+		}
+	}
+}
+
+// long runs a slow action on a VM, in the background unless Wait is set.
+func (m *Manager) long(ctx context.Context, vm, action string, fn func(context.Context) error) {
+	m.mu.Lock()
+	if _, busy := m.inflight[vm]; busy {
+		m.mu.Unlock()
+		return
+	}
+	m.inflight[vm] = action
+	m.mu.Unlock()
+	run := func() {
+		defer func() {
+			m.mu.Lock()
+			delete(m.inflight, vm)
+			m.mu.Unlock()
+		}()
+		if err := fn(ctx); err != nil {
+			m.Log.Printf("%s: %s failed: %v", vm, action, err)
+		}
+	}
+	if m.Wait {
+		run()
+		return
+	}
+	m.wg.Add(1)
+	go func() {
+		defer m.wg.Done()
+		run()
+	}()
+}
+
+func (m *Manager) removeIdleRunners(ctx context.Context, pool *config.Pool, v VMView) error {
+	if pool.Kind != config.KindRunner || v.Guest == nil || m.GH == nil {
+		return nil
+	}
+	scope := pool.Runner.Scope()
+	for _, s := range v.Guest.SlotStates {
+		if s.RunnerID == 0 || !s.Listener {
+			continue
+		}
+		if s.Worker {
+			return fmt.Errorf("slot %d runs a job; leaving the VM alone", s.Number)
+		}
+		err := m.GH.DeleteRunner(ctx, scope, s.RunnerID)
+		var apiErr *github.APIError
+		if errors.As(err, &apiErr) && apiErr.Status == 404 {
+			err = nil
+		}
+		if err != nil {
+			return fmt.Errorf("cannot remove the idle runner of slot %d (it may have just taken a job): %w", s.Number, err)
+		}
+	}
+	return nil
+}
+
+// RemoveVM deletes one corral VM. For a runner VM it first removes the idle
+// runners from GitHub, and it refuses while a slot runs a job.
+func (m *Manager) RemoveVM(ctx context.Context, name string) error {
+	m.init()
+	if poolName, _, ok := vmspec.ParseVMName(name); ok {
+		if pool, ok := m.Cfg.Pool(poolName); ok && pool.Kind == config.KindRunner {
+			insts, err := m.Lima.List(ctx)
+			if err != nil {
+				return err
+			}
+			for _, in := range insts {
+				if in.Name != name || in.Status != lima.StatusRunning {
+					continue
+				}
+				st, err := m.guestStatus(ctx, name)
+				if err == nil {
+					if err := m.removeIdleRunners(ctx, pool, VMView{Name: name, Guest: &st}); err != nil {
+						return err
+					}
+				}
+			}
+		}
+	}
+	if strings.HasSuffix(name, "-base") {
+		pool := strings.TrimSuffix(strings.TrimPrefix(name, vmspec.Prefix), "-base")
+		matches, _ := filepath.Glob(filepath.Join(m.Store.Dir, "bases", pool+".*.ok"))
+		for _, f := range matches {
+			_ = os.Remove(f)
+		}
+	}
+	return m.Lima.Delete(ctx, name)
+}
+
+func (m *Manager) baseLock(pool string) *sync.Mutex {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	l, ok := m.baseLocks[pool]
+	if !ok {
+		l = &sync.Mutex{}
+		m.baseLocks[pool] = l
+	}
+	return l
+}
+
+func (m *Manager) baseMarker(pool, spec string) string {
+	return filepath.Join(m.Store.Dir, "bases", pool+"."+spec+".ok")
+}
+
+// ensureBase builds the base image VM of a pool if it is missing or old. The
+// caller holds the base lock.
+func (m *Manager) ensureBase(ctx context.Context, pool *config.Pool) error {
+	tmpl, spec, err := vmspec.Base(m.Cfg, pool)
+	if err != nil {
+		return err
+	}
+	name := vmspec.BaseName(pool.Name)
+	insts, err := m.Lima.List(ctx)
+	if err != nil {
+		return err
+	}
+	_, base := poolInstances(pool.Name, insts)
+	marker := m.baseMarker(pool.Name, spec)
+	_, markerErr := os.Stat(marker)
+	if base != nil {
+		good := base.Params()[vmspec.ParamSpec] == spec && markerErr == nil
+		switch {
+		case good && base.Status == lima.StatusStopped:
+			return nil
+		case good && base.Status == lima.StatusRunning:
+			return m.Lima.Stop(ctx, name)
+		default:
+			m.Log.Printf("%s: deleting the old base image", name)
+			if err := m.Lima.Delete(ctx, name); err != nil {
+				return err
+			}
+		}
+	}
+	m.mu.Lock()
+	failedAt, failed := m.baseFail[pool.Name]
+	m.mu.Unlock()
+	if failed && m.Now().Sub(failedAt) < 10*time.Minute {
+		return fmt.Errorf("building the base image failed %s ago; the next try is after 10 minutes", m.Now().Sub(failedAt).Round(time.Second))
+	}
+	m.Log.Printf("%s: building the base image for pool %s. The first build downloads an OS image and packages, which can take several minutes.", name, pool.Name)
+	if err := m.Lima.Create(ctx, name, tmpl); err != nil {
+		m.markBaseFailed(pool.Name)
+		return err
+	}
+	if err := m.Lima.Start(ctx, name); err != nil {
+		detail := m.provisionError(ctx, name)
+		m.markBaseFailed(pool.Name)
+		_ = m.Lima.Delete(ctx, name)
+		return fmt.Errorf("provisioning the base image failed: %v%s", err, detail)
+	}
+	if err := m.Lima.Stop(ctx, name); err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(marker), 0o700); err != nil {
+		return err
+	}
+	if err := os.WriteFile(marker, []byte(m.Now().Format(time.RFC3339)+"\n"), 0o600); err != nil {
+		return err
+	}
+	m.mu.Lock()
+	delete(m.baseFail, pool.Name)
+	m.mu.Unlock()
+	m.Log.Printf("%s: base image is ready", name)
+	return nil
+}
+
+func (m *Manager) markBaseFailed(pool string) {
+	m.mu.Lock()
+	m.baseFail[pool] = m.Now()
+	m.mu.Unlock()
+}
+
+func (m *Manager) provisionError(ctx context.Context, vm string) string {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	out, _ := m.Lima.Shell(ctx, vm, nil, "sudo", "sh", "-c", "cat /run/corral/failed 2>/dev/null; tail -n 15 /var/log/cloud-init-output.log 2>/dev/null")
+	s := strings.TrimSpace(string(out))
+	if s == "" {
+		return ""
+	}
+	return "\n    " + strings.ReplaceAll(s, "\n", "\n    ")
+}
+
+func (m *Manager) create(ctx context.Context, pool *config.Pool, n int, verdict hostload.Verdict) error {
+	name := vmspec.VMName(pool.Name, n)
+	lock := m.baseLock(pool.Name)
+	lock.Lock()
+	err := m.ensureBase(ctx, pool)
+	if err == nil {
+		var sets []string
+		sets, err = vmspec.CloneSets(pool, n)
+		if err == nil {
+			m.Log.Printf("%s: creating from the base image", name)
+			err = m.Lima.Clone(ctx, vmspec.BaseName(pool.Name), name, sets)
+		}
+	}
+	lock.Unlock()
+	if err != nil {
+		return err
+	}
+	m.Log.Printf("%s: starting", name)
+	if err := m.Lima.Start(ctx, name); err != nil {
+		return err
+	}
+	if err := m.syncGuest(ctx, pool, name, verdict); err != nil {
+		return err
+	}
+	m.Log.Printf("%s: ready", name)
+	return nil
+}
+
+func (m *Manager) startRunner(ctx context.Context, pool *config.Pool, ref SlotRef) error {
+	_, n, _ := vmspec.ParseVMName(ref.VM)
+	name := runnerName(m.Cfg.Host.Name, pool.Name, n, ref.Slot, m.Now())
+	scope := pool.Runner.Scope()
+	jit, err := m.GH.GenerateJITConfig(ctx, scope, name, pool.Runner.Labels, pool.Runner.Group, "_work")
+	if err != nil {
+		return fmt.Errorf("cannot register a runner: %w", err)
+	}
+	stdin := strings.NewReader(jit.EncodedJITConfig + "\n")
+	if _, err := m.Lima.Shell(ctx, ref.VM, stdin, "sudo", guest.GuestPath, "slot-start", strconv.Itoa(ref.Slot), strconv.FormatInt(jit.Runner.ID, 10)); err != nil {
+		if derr := m.GH.DeleteRunner(ctx, scope, jit.Runner.ID); derr != nil {
+			m.Log.Printf("%s: cannot remove runner %s after it failed to start: %v", ref.VM, name, derr)
+		}
+		return fmt.Errorf("cannot start the runner: %w", err)
+	}
+	m.Log.Printf("%s: slot %d: runner %s is waiting for a job", ref.VM, ref.Slot, name)
+	return nil
+}

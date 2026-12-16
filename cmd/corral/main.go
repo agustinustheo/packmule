@@ -1,0 +1,211 @@
+// Command corral manages Lima VMs that serve as GitHub Actions runners and as
+// build boxes for remote builds.
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"log"
+	"os"
+	"os/signal"
+	"strings"
+	"syscall"
+
+	"github.com/agustinustheo/corral/internal/config"
+	"github.com/agustinustheo/corral/internal/fleet"
+	"github.com/agustinustheo/corral/internal/github"
+	"github.com/agustinustheo/corral/internal/hostload"
+	"github.com/agustinustheo/corral/internal/lima"
+	"github.com/agustinustheo/corral/internal/state"
+)
+
+// version is set at build time with -ldflags "-X main.version=...".
+var version = "dev"
+
+const usage = `corral runs GitHub Actions runners and build boxes in Lima VMs.
+
+Usage:
+  corral [--config FILE] <command> [arguments]
+
+Set up:
+  init       Write a starting config file
+  doctor     Check Lima, virtualization, keys, GitHub access and the config
+  service    Install or remove the agent as a login service (install, uninstall, status)
+
+Run the pools:
+  up         Create and start VMs until each pool has what the config asks for
+  agent      Keep the pools right forever: scale with the job queue and the host load
+  scale      Change the number of VMs or slots: corral scale build=3 runner=2x4 runner=auto
+  down       Stop the VMs of all or some pools and keep them stopped
+  destroy    Delete the VMs and base images of all or some pools
+
+Use them:
+  run        Run a command in a build box on a snapshot of this checkout
+  status     Show pools, VMs, slots and whether the host takes work
+  targets    Print the build boxes of this host for the config of another machine
+  key        Print the public SSH key that this machine uses for build boxes
+  shell      Open a shell in a VM
+  logs       Show the GitHub runner log of a VM slot
+  version    Print the corral version
+
+The config is read from $CORRAL_CONFIG or ~/.config/corral/corral.yaml.
+`
+
+func main() {
+	code, err := run(os.Args[1:], os.Stdout, os.Stderr)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "corral: %v\n", err)
+		if code == 0 {
+			code = 1
+		}
+	}
+	os.Exit(code)
+}
+
+type app struct {
+	configPath string
+	stdout     io.Writer
+	stderr     io.Writer
+}
+
+func run(args []string, stdout, stderr io.Writer) (int, error) {
+	a := &app{configPath: config.DefaultPath(), stdout: stdout, stderr: stderr}
+	for len(args) > 0 && strings.HasPrefix(args[0], "-") {
+		switch {
+		case args[0] == "--config" || args[0] == "-c":
+			if len(args) < 2 {
+				return 2, errors.New("--config needs a file")
+			}
+			a.configPath = args[1]
+			args = args[2:]
+		case strings.HasPrefix(args[0], "--config="):
+			a.configPath = strings.TrimPrefix(args[0], "--config=")
+			args = args[1:]
+		case args[0] == "-h" || args[0] == "--help":
+			fmt.Fprint(stdout, usage)
+			return 0, nil
+		case args[0] == "--version":
+			fmt.Fprintln(stdout, version)
+			return 0, nil
+		default:
+			return 2, fmt.Errorf("unknown option %s. See `corral --help`", args[0])
+		}
+	}
+	if len(args) == 0 {
+		fmt.Fprint(stderr, usage)
+		return 2, nil
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	cmd, rest := args[0], args[1:]
+	switch cmd {
+	case "help":
+		fmt.Fprint(stdout, usage)
+		return 0, nil
+	case "version":
+		fmt.Fprintln(stdout, version)
+		return 0, nil
+	case "init":
+		return a.cmdInit(rest)
+	case "doctor":
+		return a.cmdDoctor(ctx, rest)
+	case "up":
+		return a.cmdUp(ctx, rest)
+	case "agent":
+		return a.cmdAgent(ctx, rest)
+	case "status":
+		return a.cmdStatus(ctx, rest)
+	case "scale":
+		return a.cmdScale(ctx, rest)
+	case "down":
+		return a.cmdDown(ctx, rest)
+	case "destroy":
+		return a.cmdDestroy(ctx, rest)
+	case "run":
+		return a.cmdRun(ctx, rest)
+	case "targets":
+		return a.cmdTargets(ctx, rest)
+	case "key":
+		return a.cmdKey(rest)
+	case "shell":
+		return a.cmdShell(ctx, rest)
+	case "logs":
+		return a.cmdLogs(ctx, rest)
+	case "service":
+		return a.cmdService(ctx, rest)
+	default:
+		return 2, fmt.Errorf("unknown command %q. See `corral --help`", cmd)
+	}
+}
+
+func (a *app) load() (*config.Config, error) {
+	return config.Load(a.configPath)
+}
+
+func newFlags(name, synopsis string) *flag.FlagSet {
+	fs := flag.NewFlagSet(name, flag.ContinueOnError)
+	fs.Usage = func() {
+		fmt.Fprintf(fs.Output(), "Usage: corral %s\n", synopsis)
+		fs.PrintDefaults()
+	}
+	return fs
+}
+
+// parseFlags parses subcommand flags. When ok is false, the caller returns code.
+func parseFlags(fs *flag.FlagSet, args []string) (ok bool, code int) {
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return false, 0
+		}
+		return false, 2
+	}
+	return true, 0
+}
+
+// limactlFor returns the Lima driver for a config.
+func limactlFor(cfg *config.Config, logw io.Writer) *lima.Limactl {
+	return &lima.Limactl{
+		Path:         cfg.Lima.Limactl,
+		Home:         cfg.Lima.Home,
+		Owner:        cfg.Lima.Owner,
+		StartTimeout: cfg.Lima.StartTimeout.D().String(),
+		Log:          logw,
+	}
+}
+
+func githubFor(cfg *config.Config) *github.Client {
+	return &github.Client{
+		BaseURL: cfg.GitHub.APIURL,
+		Token:   github.TokenSource(cfg.GitHub.TokenEnv, cfg.GitHub.TokenCommand),
+	}
+}
+
+func hasRunnerPools(cfg *config.Config) bool {
+	for _, p := range cfg.Pools {
+		if p.Kind == config.KindRunner {
+			return true
+		}
+	}
+	return false
+}
+
+func (a *app) manager(cfg *config.Config, logger *log.Logger, limaLog io.Writer) (*fleet.Manager, error) {
+	st, err := state.Open(cfg.Host.StateDir)
+	if err != nil {
+		return nil, err
+	}
+	m := &fleet.Manager{
+		Cfg:     cfg,
+		Lima:    limactlFor(cfg, limaLog),
+		Store:   st,
+		Sampler: hostload.System{},
+		Log:     logger,
+	}
+	if hasRunnerPools(cfg) {
+		m.GH = githubFor(cfg)
+	}
+	return m, nil
+}

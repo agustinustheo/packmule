@@ -1,0 +1,8 @@
+/bin/
+/corral.yaml
+/.corral/
+.env
+.env.*
+*.pem
+*.key
+*.log

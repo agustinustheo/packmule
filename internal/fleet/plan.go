@@ -1,0 +1,233 @@
+// Package fleet decides what each pool needs and makes Lima match it.
+package fleet
+
+import (
+	"fmt"
+	"sort"
+	"time"
+
+	"github.com/agustinustheo/corral/internal/config"
+	"github.com/agustinustheo/corral/internal/guest"
+	"github.com/agustinustheo/corral/internal/hostload"
+	"github.com/agustinustheo/corral/internal/lima"
+)
+
+// VMView is what the planner knows about one pool VM.
+type VMView struct {
+	Name     string
+	N        int
+	Status   string
+	Outdated bool
+	// InFlight is set while a create, start, stop or delete of the VM runs.
+	InFlight bool
+	// Guest is nil when the VM is not running or did not answer.
+	Guest *guest.Status
+	// IdleFor is the time since the VM last ran a job.
+	IdleFor time.Duration
+}
+
+// Input is everything the planner looks at for one pool.
+type Input struct {
+	Pool         config.Pool
+	Pinned       bool
+	VMs          []VMView
+	Queued       int
+	Verdict      hostload.Verdict
+	StopWhenBusy bool
+	// RunnerBlock, when set, is why no runner may register now.
+	RunnerBlock string
+	// InBackoff reports a slot whose runner stopped right after it started.
+	InBackoff func(vm string, slot int) bool
+}
+
+// SlotRef names one runner slot.
+type SlotRef struct {
+	VM   string
+	Slot int
+}
+
+// Plan is the work for one pool in one pass.
+type Plan struct {
+	Create  []int
+	Start   []string
+	Stop    []string
+	Delete  []string
+	Recycle []string
+	Fill    []SlotRef
+	// Pause holds build boxes whose paused flag must change, and the new value.
+	Pause map[string]bool
+	Notes []string
+}
+
+// Empty reports whether the plan changes nothing.
+func (p Plan) Empty() bool {
+	return len(p.Create)+len(p.Start)+len(p.Stop)+len(p.Delete)+len(p.Recycle)+len(p.Fill)+len(p.Pause) == 0
+}
+
+func (p *Plan) note(format string, args ...any) {
+	p.Notes = append(p.Notes, fmt.Sprintf(format, args...))
+}
+
+// Decide plans one pass for one pool.
+func Decide(in Input) Plan {
+	plan := Plan{Pause: map[string]bool{}}
+	pool := in.Pool
+	acted := map[string]bool{}
+	exists := map[int]bool{}
+	recycleVM := pool.Kind == config.KindRunner && pool.Runner != nil && pool.Runner.Recycle == config.RecycleVM
+
+	var running, stopped []VMView
+	capacity := 0
+	for _, vm := range in.VMs {
+		exists[vm.N] = true
+		switch {
+		case vm.InFlight:
+			capacity++
+		case vm.Status == lima.StatusBroken:
+			plan.Delete = append(plan.Delete, vm.Name)
+			acted[vm.Name] = true
+			plan.note("%s is broken in Lima; deleting it", vm.Name)
+		case vm.Status == lima.StatusRunning:
+			if vm.Outdated && vm.Guest != nil && vm.Guest.Busy() == 0 {
+				plan.Delete = append(plan.Delete, vm.Name)
+				acted[vm.Name] = true
+				plan.note("%s was built from an older config; replacing it", vm.Name)
+				continue
+			}
+			running = append(running, vm)
+			capacity++
+		default:
+			if vm.Outdated {
+				plan.Delete = append(plan.Delete, vm.Name)
+				acted[vm.Name] = true
+				continue
+			}
+			stopped = append(stopped, vm)
+		}
+	}
+	sort.Slice(running, func(i, j int) bool { return running[i].N < running[j].N })
+	sort.Slice(stopped, func(i, j int) bool { return stopped[i].N < stopped[j].N })
+
+	desired := capacity
+	switch pool.Kind {
+	case config.KindRunner:
+		busy := 0
+		for _, vm := range running {
+			if vm.Guest != nil {
+				busy += vm.Guest.Busy()
+			}
+		}
+		desired = ceilDiv(busy+in.Queued, pool.Slots)
+	case config.KindBuildbox:
+		full := len(running) > 0
+		for _, vm := range running {
+			if vm.Guest == nil || vm.Guest.Busy() < pool.Slots {
+				full = false
+			}
+		}
+		if full {
+			desired = capacity + 1
+		}
+	}
+	desired = max(pool.VMs.Min, min(desired, pool.VMs.Max))
+
+	if !in.Verdict.Allow {
+		plan.note("host takes no new work: %s", in.Verdict.Reason)
+		for _, vm := range running {
+			if pool.Kind == config.KindBuildbox && vm.Guest != nil && !vm.Guest.Paused {
+				plan.Pause[vm.Name] = true
+			}
+			if in.StopWhenBusy && vm.Guest != nil && vm.Guest.Busy() == 0 {
+				plan.Stop = append(plan.Stop, vm.Name)
+				acted[vm.Name] = true
+			}
+		}
+		if recycleVM {
+			plan.Delete = append(plan.Delete, plan.Stop...)
+			plan.Stop = nil
+		}
+		return plan
+	}
+	for _, vm := range running {
+		if pool.Kind == config.KindBuildbox && vm.Guest != nil && vm.Guest.Paused {
+			plan.Pause[vm.Name] = false
+		}
+	}
+
+	switch {
+	case desired > capacity:
+		need := desired - capacity
+		for _, vm := range stopped {
+			if need == 0 {
+				break
+			}
+			plan.Start = append(plan.Start, vm.Name)
+			acted[vm.Name] = true
+			need--
+		}
+		for n := 1; n <= pool.VMs.Max && need > 0; n++ {
+			if !exists[n] {
+				plan.Create = append(plan.Create, n)
+				need--
+			}
+		}
+	case capacity > desired:
+		excess := capacity - desired
+		for i := len(running) - 1; i >= 0 && excess > 0; i-- {
+			vm := running[i]
+			if vm.Guest == nil || vm.Guest.Busy() > 0 {
+				continue
+			}
+			if !in.Pinned && vm.IdleFor < pool.IdleTimeout.D() {
+				continue
+			}
+			if pool.ScaleDown == config.ScaleDownDelete || recycleVM {
+				plan.Delete = append(plan.Delete, vm.Name)
+			} else {
+				plan.Stop = append(plan.Stop, vm.Name)
+			}
+			acted[vm.Name] = true
+			excess--
+		}
+	}
+
+	if pool.Kind != config.KindRunner {
+		return plan
+	}
+	if in.RunnerBlock != "" {
+		plan.note("no runners start: %s", in.RunnerBlock)
+		return plan
+	}
+	for _, vm := range running {
+		if acted[vm.Name] || vm.Guest == nil || !vm.Guest.Ready {
+			continue
+		}
+		states := map[int]guest.Slot{}
+		for _, s := range vm.Guest.SlotStates {
+			states[s.Number] = s
+		}
+		for slot := 1; slot <= pool.Slots; slot++ {
+			s := states[slot]
+			if s.Listener {
+				continue
+			}
+			if recycleVM && s.Used {
+				plan.Recycle = append(plan.Recycle, vm.Name)
+				acted[vm.Name] = true
+				break
+			}
+			if in.InBackoff != nil && in.InBackoff(vm.Name, slot) {
+				continue
+			}
+			plan.Fill = append(plan.Fill, SlotRef{VM: vm.Name, Slot: slot})
+		}
+	}
+	return plan
+}
+
+func ceilDiv(a, b int) int {
+	if a <= 0 {
+		return 0
+	}
+	return (a + b - 1) / b
+}

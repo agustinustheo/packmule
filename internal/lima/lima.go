@@ -1,0 +1,283 @@
+// Package lima drives Lima through the limactl command.
+package lima
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+
+	"github.com/agustinustheo/corral/internal/vmspec"
+)
+
+// Status values reported by limactl.
+const (
+	StatusRunning = "Running"
+	StatusStopped = "Stopped"
+	StatusBroken  = "Broken"
+)
+
+// Instance is one Lima VM as limactl lists it.
+type Instance struct {
+	Name         string            `json:"name"`
+	Status       string            `json:"status"`
+	Dir          string            `json:"dir"`
+	VMType       string            `json:"vmType"`
+	Arch         string            `json:"arch"`
+	CPUs         int               `json:"cpus"`
+	Memory       int64             `json:"memory"`
+	Disk         int64             `json:"disk"`
+	SSHLocalPort int               `json:"sshLocalPort"`
+	DriverPID    int               `json:"driverPID"`
+	Param        map[string]string `json:"param"`
+	Config       struct {
+		Param map[string]string `json:"param"`
+	} `json:"config"`
+}
+
+// Params returns the template parameters of the instance.
+func (i Instance) Params() map[string]string {
+	if len(i.Config.Param) > 0 {
+		return i.Config.Param
+	}
+	if i.Param == nil {
+		return map[string]string{}
+	}
+	return i.Param
+}
+
+// Driver is what corral needs from Lima. Tests use a fake.
+type Driver interface {
+	List(ctx context.Context) ([]Instance, error)
+	Create(ctx context.Context, name string, template []byte) error
+	Clone(ctx context.Context, from, to string, sets []string) error
+	Start(ctx context.Context, name string) error
+	Stop(ctx context.Context, name string) error
+	Delete(ctx context.Context, name string) error
+	// Shell runs a command in the VM as the default Lima user and returns
+	// its standard output.
+	Shell(ctx context.Context, name string, stdin io.Reader, args ...string) ([]byte, error)
+	Version(ctx context.Context) (string, error)
+}
+
+// Limactl runs the real limactl binary.
+type Limactl struct {
+	Home         string
+	Owner        string
+	Path         string
+	StartTimeout string
+	// Log receives the progress output of create, start and stop.
+	Log io.Writer
+}
+
+var _ Driver = (*Limactl)(nil)
+
+func (l *Limactl) cmd(ctx context.Context, args ...string) *exec.Cmd {
+	c := exec.CommandContext(ctx, l.Path, args...)
+	c.Env = append(os.Environ(), "LIMA_HOME="+l.Home, "LIMA_SHELLENV_BLOCK=*")
+	c.Dir = os.TempDir()
+	return c
+}
+
+func (l *Limactl) logw() io.Writer {
+	if l.Log == nil {
+		return io.Discard
+	}
+	return l.Log
+}
+
+func (l *Limactl) run(ctx context.Context, what string, args ...string) error {
+	c := l.cmd(ctx, args...)
+	var tail tailBuffer
+	w := io.MultiWriter(l.logw(), &tail)
+	c.Stdout, c.Stderr = w, w
+	if err := c.Run(); err != nil {
+		return fmt.Errorf("%s failed: %v%s", what, err, tail.Summary())
+	}
+	return nil
+}
+
+// Version returns the limactl version, such as "2.3.1".
+func (l *Limactl) Version(ctx context.Context) (string, error) {
+	out, err := l.cmd(ctx, "--version").Output()
+	if err != nil {
+		return "", fmt.Errorf("cannot run %s: %w. Install Lima 2.0 or newer from https://lima-vm.io", l.Path, err)
+	}
+	f := strings.Fields(string(out))
+	if len(f) == 0 {
+		return "", fmt.Errorf("limactl --version printed nothing")
+	}
+	return f[len(f)-1], nil
+}
+
+// List returns all Lima instances.
+func (l *Limactl) List(ctx context.Context) ([]Instance, error) {
+	c := l.cmd(ctx, "list", "--json")
+	var stderr bytes.Buffer
+	c.Stderr = &stderr
+	out, err := c.Output()
+	if err != nil {
+		return nil, fmt.Errorf("limactl list failed: %v: %s", err, strings.TrimSpace(stderr.String()))
+	}
+	insts, err := ParseList(out)
+	if err != nil {
+		return nil, err
+	}
+	for _, in := range insts {
+		if l.Owner == "" || in.Params()[vmspec.ParamOwner] != l.Owner {
+			return nil, fmt.Errorf("refusing to manage %s in %s: VM does not belong to this config", in.Name, l.Home)
+		}
+	}
+	return insts, nil
+}
+
+// ParseList reads the output of `limactl list --json`: one object per line.
+func ParseList(out []byte) ([]Instance, error) {
+	var list []Instance
+	sc := bufio.NewScanner(bytes.NewReader(out))
+	sc.Buffer(make([]byte, 1024*1024), 16*1024*1024)
+	for sc.Scan() {
+		line := bytes.TrimSpace(sc.Bytes())
+		if len(line) == 0 {
+			continue
+		}
+		var inst Instance
+		if err := json.Unmarshal(line, &inst); err != nil {
+			return nil, fmt.Errorf("cannot read limactl list output: %w", err)
+		}
+		list = append(list, inst)
+	}
+	return list, sc.Err()
+}
+
+// Create writes the template to a file and creates the instance from it.
+func (l *Limactl) Create(ctx context.Context, name string, template []byte) error {
+	dir, err := os.MkdirTemp("", "corral-lima-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(dir)
+	path := filepath.Join(dir, name+".yaml")
+	if err := os.WriteFile(path, template, 0o600); err != nil {
+		return err
+	}
+	return l.run(ctx, "creating VM "+name, "create", "--tty=false", "--name", name, path)
+}
+
+// Clone copies a stopped instance. Sets are yq expressions applied to the copy.
+func (l *Limactl) Clone(ctx context.Context, from, to string, sets []string) error {
+	args := []string{"clone", "--tty=false"}
+	for _, s := range sets {
+		args = append(args, "--set", s)
+	}
+	args = append(args, from, to)
+	return l.run(ctx, "cloning VM "+from+" to "+to, args...)
+}
+
+// Start boots the instance and waits until its readiness probes pass.
+func (l *Limactl) Start(ctx context.Context, name string) error {
+	args := []string{"start", "--tty=false"}
+	if l.StartTimeout != "" {
+		args = append(args, "--timeout", l.StartTimeout)
+	}
+	return l.run(ctx, "starting VM "+name, append(args, name)...)
+}
+
+// Stop shuts the instance down.
+func (l *Limactl) Stop(ctx context.Context, name string) error {
+	return l.run(ctx, "stopping VM "+name, "stop", "--tty=false", name)
+}
+
+// Delete removes the instance and its disk, stopping it first.
+func (l *Limactl) Delete(ctx context.Context, name string) error {
+	return l.run(ctx, "deleting VM "+name, "delete", "--tty=false", "--force", name)
+}
+
+// InteractiveShell uses the same Lima home as the fleet manager.
+func (l *Limactl) InteractiveShell(ctx context.Context, args []string) *exec.Cmd {
+	return l.cmd(ctx, append([]string{"shell", "--workdir", "/"}, args...)...)
+}
+
+// Shell runs a command in the instance.
+func (l *Limactl) Shell(ctx context.Context, name string, stdin io.Reader, args ...string) ([]byte, error) {
+	full := append([]string{"shell", "--workdir", "/", name, "--"}, args...)
+	c := l.cmd(ctx, full...)
+	c.Stdin = stdin
+	var stdout, stderr bytes.Buffer
+	c.Stdout, c.Stderr = &stdout, &stderr
+	if err := c.Run(); err != nil {
+		msg := strings.TrimSpace(stderr.String())
+		if len(msg) > 2000 {
+			msg = msg[len(msg)-2000:]
+		}
+		return stdout.Bytes(), &ShellError{VM: name, Err: err, Stderr: msg, Code: exitCode(err)}
+	}
+	return stdout.Bytes(), nil
+}
+
+// ShellError is a command in a VM that failed.
+type ShellError struct {
+	VM     string
+	Err    error
+	Stderr string
+	Code   int
+}
+
+func (e *ShellError) Error() string {
+	if e.Stderr != "" {
+		return fmt.Sprintf("command in VM %s failed (%v): %s", e.VM, e.Err, e.Stderr)
+	}
+	return fmt.Sprintf("command in VM %s failed: %v", e.VM, e.Err)
+}
+
+func exitCode(err error) int {
+	if ee, ok := err.(*exec.ExitError); ok {
+		return ee.ExitCode()
+	}
+	return -1
+}
+
+// tailBuffer keeps the last lines written to it, for error messages.
+type tailBuffer struct{ buf []byte }
+
+func (t *tailBuffer) Write(p []byte) (int, error) {
+	t.buf = append(t.buf, p...)
+	if len(t.buf) > 8192 {
+		t.buf = t.buf[len(t.buf)-8192:]
+	}
+	return len(p), nil
+}
+
+// Summary returns the last few lines that look like errors.
+func (t *tailBuffer) Summary() string {
+	lines := strings.Split(strings.TrimSpace(string(t.buf)), "\n")
+	var keep []string
+	for _, ln := range lines {
+		if strings.Contains(ln, "level=error") || strings.Contains(ln, "level=fatal") || strings.Contains(ln, "error") {
+			keep = append(keep, strings.TrimSpace(ln))
+		}
+	}
+	if len(keep) == 0 && len(lines) > 0 {
+		keep = lines[max(0, len(lines)-3):]
+	}
+	if len(keep) > 5 {
+		keep = keep[len(keep)-5:]
+	}
+	if len(keep) == 0 {
+		return ""
+	}
+	return "\n    " + strings.Join(keep, "\n    ")
+}
+
+// MajorVersion returns the major number of a version such as "2.3.1".
+func MajorVersion(v string) int {
+	n, _ := strconv.Atoi(strings.SplitN(strings.TrimPrefix(v, "v"), ".", 2)[0])
+	return n
+}

@@ -1,0 +1,74 @@
+// Package hostload measures how busy this machine is, so corral starts new
+// work only when the owner does not need the machine.
+package hostload
+
+import (
+	"context"
+	"fmt"
+	"time"
+
+	"github.com/agustinustheo/corral/internal/config"
+)
+
+// Load is one measurement of the host.
+type Load struct {
+	// CPUPercent is the CPU use of the whole host, 0 to 100.
+	CPUPercent float64
+	// VMCPUPercent is the part of CPUPercent used by VMs, 0 to 100.
+	VMCPUPercent float64
+	// MemAvailable is the memory the host can still give out, in bytes.
+	MemAvailable int64
+	// MemPressure is normal, warning or critical on macOS, empty elsewhere.
+	MemPressure string
+	// UserIdle is the time since the last keyboard or mouse input.
+	UserIdle  time.Duration
+	IdleKnown bool
+}
+
+// OtherCPUPercent is the CPU use outside VMs.
+func (l Load) OtherCPUPercent() float64 {
+	v := l.CPUPercent - l.VMCPUPercent
+	if v < 0 {
+		return 0
+	}
+	return v
+}
+
+// Verdict says whether the host takes new work, and why not.
+type Verdict struct {
+	Allow  bool
+	Reason string
+	// UserActive is set when the only reason is that the owner uses the host.
+	UserActive bool
+}
+
+// Sampler measures the host. vmPIDs are the processes of the corral VMs.
+type Sampler interface {
+	Sample(ctx context.Context, vmPIDs []int) (Load, error)
+}
+
+// Decide applies the host limits of the config to a measurement.
+func Decide(l Load, h config.Host) Verdict {
+	if l.MemPressure == "warning" || l.MemPressure == "critical" {
+		return Verdict{Reason: fmt.Sprintf("memory pressure is %s", l.MemPressure)}
+	}
+	if l.MemAvailable < int64(h.ReserveMemory) {
+		return Verdict{Reason: fmt.Sprintf("only %s of memory is free, below the %s reserve",
+			config.Size(l.MemAvailable).String(), h.ReserveMemory.String())}
+	}
+	if other := l.OtherCPUPercent(); other >= h.MaxCPUPercent {
+		return Verdict{Reason: fmt.Sprintf("CPU use outside corral VMs is %.0f%%, at or above the %.0f%% limit", other, h.MaxCPUPercent)}
+	}
+	if h.IdleSeconds > 0 {
+		if !l.IdleKnown {
+			return Verdict{Reason: "cannot read how long the keyboard and mouse were idle"}
+		}
+		if l.UserIdle < time.Duration(h.IdleSeconds)*time.Second {
+			return Verdict{
+				Reason:     fmt.Sprintf("someone used this machine %s ago; new work waits for %ds of idle time", l.UserIdle.Round(time.Second), h.IdleSeconds),
+				UserActive: true,
+			}
+		}
+	}
+	return Verdict{Allow: true}
+}

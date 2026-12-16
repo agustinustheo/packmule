@@ -1,0 +1,179 @@
+package vmspec
+
+import (
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/agustinustheo/corral/internal/config"
+	"gopkg.in/yaml.v3"
+)
+
+const testConfig = `
+host: {name: test}
+pools:
+  - name: build
+    kind: buildbox
+    vms: {min: 1, max: 3}
+    slots: 2
+    packages: [python3]
+    provision: |
+      echo "it's provisioned" > /etc/motd
+    buildbox: {listen: 0.0.0.0, port: 2400}
+  - name: ci
+    kind: runner
+    vms: {min: 0, max: 2}
+    docker: true
+    runner: {repo: acme/app, labels: [corral], version: 2.330.0}
+`
+
+func load(t *testing.T) *config.Config {
+	t.Helper()
+	cfg, err := config.Parse([]byte(testConfig))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Lima.Owner = strings.Repeat("a", 64)
+	return cfg
+}
+
+func TestNames(t *testing.T) {
+	if got := VMName("build", 3); got != "corral-build-3" {
+		t.Fatalf("VMName = %q", got)
+	}
+	pool, n, ok := ParseVMName("corral-build-12")
+	if !ok || pool != "build" || n != 12 {
+		t.Fatalf("ParseVMName = %q %d %v", pool, n, ok)
+	}
+	for _, bad := range []string{"corral-build-base", "corral-build-0", "build-1", "corral--1", "corral-Build-1"} {
+		if _, _, ok := ParseVMName(bad); ok {
+			t.Errorf("ParseVMName(%q) accepted a name that is not a pool VM", bad)
+		}
+	}
+}
+
+func TestBaseTemplate(t *testing.T) {
+	cfg := load(t)
+	for i := range cfg.Pools {
+		p := &cfg.Pools[i]
+		body, hash, err := Base(cfg, p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var doc map[string]any
+		if err := yaml.Unmarshal(body, &doc); err != nil {
+			t.Fatalf("%s: template is not YAML: %v", p.Name, err)
+		}
+		param := doc["param"].(map[string]any)
+		if param[ParamOwner] != cfg.Lima.Owner || param[ParamPool] != p.Name || param[ParamSpec] != hash || param[ParamKind] != p.Kind {
+			t.Errorf("%s: params = %v", p.Name, param)
+		}
+		if mounts := doc["mounts"].([]any); len(mounts) != 0 {
+			t.Errorf("%s: VMs must not mount host directories, got %v", p.Name, mounts)
+		}
+		forwards := doc["portForwards"].([]any)
+		if len(forwards) != 1 || forwards[0].(map[string]any)["ignore"] != true {
+			t.Errorf("%s: the base VM must forward no ports, got %v", p.Name, forwards)
+		}
+		body2, hash2, _ := Base(cfg, p)
+		if hash != hash2 || string(body) != string(body2) {
+			t.Errorf("%s: rendering twice gave different results", p.Name)
+		}
+	}
+}
+
+func TestSpecHashFollowsBuildInputs(t *testing.T) {
+	cfg := load(t)
+	p := cfg.Pools[0]
+	_, h1, _ := Base(cfg, &p)
+	p.Slots = 7
+	p.VMs.Max = 9
+	_, h2, _ := Base(cfg, &p)
+	if h1 != h2 {
+		t.Error("slots and VM counts are runtime settings; they must not force a rebuild")
+	}
+	p.Packages = append(p.Packages, "jq")
+	_, h3, _ := Base(cfg, &p)
+	if h3 == h1 {
+		t.Error("a package change must change the spec hash")
+	}
+	p.Memory = 8 * config.GiB
+	_, h4, _ := Base(cfg, &p)
+	if h4 == h3 {
+		t.Error("a memory change must change the spec hash")
+	}
+}
+
+func TestProvisionScript(t *testing.T) {
+	cfg := load(t)
+	build, _ := ProvisionScript(&cfg.Pools[0])
+	runner, _ := ProvisionScript(&cfg.Pools[1])
+	for _, want := range []string{"useradd --create-home --shell /bin/bash builder", "Port 2222", "nft -f /etc/corral/egress.nft", " python3", "user-provision.sh"} {
+		if !strings.Contains(build, want) {
+			t.Errorf("build box script lacks %q", want)
+		}
+	}
+	if strings.Contains(build, "actions-runner") || strings.Contains(build, "docker.io") {
+		t.Error("build box script installs runner or Docker parts it does not need")
+	}
+	for _, want := range []string{"version=2.330.0", "actions-runner-linux-${runner_arch}", "apt_install docker.io", "hidepid=invisible"} {
+		if !strings.Contains(runner, want) {
+			t.Errorf("runner script lacks %q", want)
+		}
+	}
+	for name, script := range map[string]string{"build": build, "runner": runner} {
+		f := filepath.Join(t.TempDir(), name+".sh")
+		os.WriteFile(f, []byte(script), 0o600)
+		if out, err := exec.Command("bash", "-n", f).CombinedOutput(); err != nil {
+			t.Errorf("%s script has a syntax error: %s", name, out)
+		}
+	}
+}
+
+func TestEgressOpen(t *testing.T) {
+	cfg := load(t)
+	p := cfg.Pools[0]
+	p.Egress = config.EgressOpen
+	s, _ := ProvisionScript(&p)
+	if strings.Contains(s, "nft -f /etc/corral/egress.nft") {
+		t.Error("egress open must not load the egress rules")
+	}
+}
+
+func TestCloneSets(t *testing.T) {
+	cfg := load(t)
+	sets, err := CloneSets(&cfg.Pools[0], 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := `.portForwards = [{"guestPort":2222,"hostIP":"0.0.0.0","hostPort":2401},{"guestIP":"0.0.0.0","guestIPMustBeZero":false,"guestPortRange":[1,65535],"proto":"any","ignore":true}]`
+	if len(sets) != 1 || sets[0] != want {
+		t.Fatalf("sets = %v", sets)
+	}
+	if sets, _ := CloneSets(&cfg.Pools[1], 1); len(sets) != 0 {
+		t.Fatalf("runner VMs need no port forward, got %v", sets)
+	}
+}
+
+func TestTemplateValidatesWithLima(t *testing.T) {
+	limactl, err := exec.LookPath("limactl")
+	if err != nil {
+		t.Skip("limactl is not installed")
+	}
+	cfg := load(t)
+	for i := range cfg.Pools {
+		body, _, err := Base(cfg, &cfg.Pools[i])
+		if err != nil {
+			t.Fatal(err)
+		}
+		f := filepath.Join(t.TempDir(), "corral-"+cfg.Pools[i].Name+".yaml")
+		if err := os.WriteFile(f, body, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if out, err := exec.Command(limactl, "validate", f).CombinedOutput(); err != nil {
+			t.Errorf("limactl validate rejected the %s template: %s", cfg.Pools[i].Name, out)
+		}
+	}
+}

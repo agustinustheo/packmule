@@ -1,0 +1,539 @@
+// Package remoterun sends a command and a snapshot of the current Git checkout
+// to a build box and streams the output back.
+package remoterun
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/agustinustheo/corral/internal/guest"
+)
+
+// Exit codes of corral-worker before the job starts.
+const (
+	codeBadRequest   = 2
+	codeWorktreeBusy = 75
+	codeSlotsBusy    = 76
+	codePaused       = 77
+	codeSetupFailed  = 78
+	codeSSHFailed    = 255
+)
+
+// Target is one build box.
+type Target struct {
+	Name    string
+	Host    string
+	Port    int
+	User    string
+	Key     string
+	HostKey string
+}
+
+// Options for one run.
+type Options struct {
+	Targets  []Target
+	Fallback string
+	Timeout  time.Duration
+	ClientID string
+	Command  []string
+	Dir      string
+	Stdout   io.Writer
+	Stderr   io.Writer
+	SSH      string
+	// RetryEvery is the pause between two rounds over all targets.
+	RetryEvery time.Duration
+}
+
+// ErrNothingRan wraps failures that happened before the command started.
+var ErrNothingRan = errors.New("nothing ran")
+
+func (o *Options) say(format string, args ...any) {
+	fmt.Fprintf(o.Stderr, "corral: "+format+"\n", args...)
+}
+
+// Run runs the command on the first build box that takes it and returns the
+// command's exit code.
+func Run(ctx context.Context, o Options) (int, error) {
+	if o.SSH == "" {
+		o.SSH = "ssh"
+	}
+	if o.RetryEvery == 0 {
+		o.RetryEvery = 10 * time.Second
+	}
+	if len(o.Command) == 0 {
+		return codeBadRequest, fmt.Errorf("no command given: %w", ErrNothingRan)
+	}
+	root, err := gitOut(ctx, o.Dir, nil, "rev-parse", "--show-toplevel")
+	if err != nil {
+		if o.Fallback == "local" {
+			o.say("this directory is not in a Git checkout. Running here.")
+			return runLocal(ctx, o)
+		}
+		return codeBadRequest, fmt.Errorf("corral run sends the current Git checkout, and %s is not in one: %w", o.Dir, ErrNothingRan)
+	}
+	prefix, _ := gitOut(ctx, o.Dir, nil, "rev-parse", "--show-prefix")
+	prefix = strings.TrimSuffix(prefix, "/")
+	if len(o.Targets) == 0 {
+		if o.Fallback == "local" {
+			o.say("no build box is set up. Running here.")
+			return runLocal(ctx, o)
+		}
+		return codeBadRequest, fmt.Errorf("no build box is set up. Add a buildbox pool or remote.targets to the config: %w", ErrNothingRan)
+	}
+
+	job, err := prepare(ctx, root, o.ClientID)
+	if err != nil {
+		return codeBadRequest, fmt.Errorf("cannot snapshot the checkout: %v: %w", err, ErrNothingRan)
+	}
+	job.prefix = prefix
+	job.command = shellJoin(o.Command)
+
+	known, err := os.CreateTemp("", "corral-known-hosts-")
+	if err != nil {
+		return codeBadRequest, err
+	}
+	defer os.Remove(known.Name())
+	for _, t := range o.Targets {
+		fmt.Fprintf(known, "[%s]:%d %s\n", t.Host, t.Port, t.HostKey)
+	}
+	known.Close()
+
+	deadline := time.Now().Add(o.Timeout)
+	for round := 0; ; round++ {
+		wait := 0
+		if round > 0 {
+			wait = 20
+		}
+		for _, t := range o.Targets {
+			code, started, err := tryTarget(ctx, o, t, job, known.Name(), wait)
+			if started {
+				return code, nil
+			}
+			if errors.Is(err, context.Canceled) {
+				return 130, err
+			}
+			if code == codeSetupFailed || code == codeBadRequest {
+				return code, fmt.Errorf("%s: %v: %w", t.Name, err, ErrNothingRan)
+			}
+			o.say("%s did not take the job: %v", t.Name, err)
+		}
+		if o.Fallback == "local" {
+			o.say("no build box took the job. Running here.")
+			return runLocal(ctx, o)
+		}
+		if time.Now().Add(o.RetryEvery).After(deadline) {
+			return codeWorktreeBusy, fmt.Errorf("no build box took the job within %s: %w", o.Timeout, ErrNothingRan)
+		}
+		o.say("no build box is free. Trying again in %s.", o.RetryEvery)
+		select {
+		case <-ctx.Done():
+			return 130, ctx.Err()
+		case <-time.After(o.RetryEvery):
+		}
+	}
+}
+
+type repoSnap struct {
+	path     string // relative to root; "" for the root
+	dir      string
+	snapshot string
+	base     string
+	mirror   string
+	ref      string
+}
+
+type job struct {
+	root     string
+	checkout string
+	token    string
+	ref      string
+	repos    []repoSnap
+	tracking map[string]string
+	prefix   string
+	command  string
+}
+
+func prepare(ctx context.Context, root, clientID string) (*job, error) {
+	tok := make([]byte, 16)
+	if _, err := rand.Read(tok); err != nil {
+		return nil, err
+	}
+	j := &job{
+		root:     root,
+		checkout: sha(clientID + "\x00" + root),
+		token:    hex.EncodeToString(tok),
+		tracking: map[string]string{},
+	}
+	j.ref = "refs/heads/job-" + j.token
+	paths := []string{""}
+	subs, err := gitOut(ctx, root, nil, "submodule", "foreach", "--quiet", "--recursive", `printf '%s\n' "$displaypath"`)
+	if err == nil {
+		for _, p := range strings.Split(subs, "\n") {
+			if p = strings.TrimSpace(p); p != "" {
+				paths = append(paths, p)
+			}
+		}
+	}
+	for i, p := range paths {
+		dir := filepath.Join(root, p)
+		snap, base, err := Snapshot(ctx, dir)
+		if err != nil {
+			if p == "" {
+				return nil, err
+			}
+			return nil, fmt.Errorf("submodule %s: %w", p, err)
+		}
+		r := repoSnap{path: p, dir: dir, snapshot: snap, base: base, mirror: mirrorID(ctx, dir, clientID)}
+		if i == 0 {
+			r.ref = j.ref
+		} else {
+			r.ref = j.ref + "-" + strconv.Itoa(i)
+		}
+		j.repos = append(j.repos, r)
+	}
+	for _, name := range trackingRefs(ctx, root) {
+		if s, err := gitOut(ctx, root, nil, "rev-parse", "--verify", "--quiet", name+"^{commit}"); err == nil {
+			j.tracking[strings.TrimPrefix(name, "refs/remotes/")] = s
+		}
+	}
+	return j, nil
+}
+
+func trackingRefs(ctx context.Context, root string) []string {
+	var refs []string
+	if up, err := gitOut(ctx, root, nil, "rev-parse", "--symbolic-full-name", "@{upstream}"); err == nil && strings.HasPrefix(up, "refs/remotes/") {
+		refs = append(refs, up)
+	}
+	if head, err := gitOut(ctx, root, nil, "symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"); err == nil && head != "" {
+		refs = append(refs, head)
+	}
+	return refs
+}
+
+func sha(s string) string {
+	sum := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(sum[:])
+}
+
+// mirrorID names the build box mirror of a repository. Checkouts of the same
+// origin share one mirror, so their objects are sent once.
+func mirrorID(ctx context.Context, dir, clientID string) string {
+	if u, err := gitOut(ctx, dir, nil, "config", "--get", "remote.origin.url"); err == nil && u != "" {
+		return sha("origin\x00" + normalizeURL(u))
+	}
+	abs, _ := filepath.Abs(dir)
+	return sha("local\x00" + clientID + "\x00" + abs)
+}
+
+func normalizeURL(u string) string {
+	u = strings.TrimSuffix(strings.TrimSpace(u), "/")
+	u = strings.TrimSuffix(u, ".git")
+	if strings.HasPrefix(u, "git@") && strings.Contains(u, ":") {
+		host, path, _ := strings.Cut(strings.TrimPrefix(u, "git@"), ":")
+		u = host + "/" + path
+	}
+	for _, p := range []string{"https://", "http://", "ssh://git@", "ssh://", "git://"} {
+		u = strings.TrimPrefix(u, p)
+	}
+	return strings.ToLower(u)
+}
+
+// Snapshot records the working tree of a checkout, with uncommitted and
+// untracked files but without ignored ones, as a commit on top of HEAD. It
+// does not change the checkout or its index. base is HEAD, or "-" without one.
+func Snapshot(ctx context.Context, dir string) (snapshot, base string, err error) {
+	base = "-"
+	if h, err := gitOut(ctx, dir, nil, "rev-parse", "--verify", "--quiet", "HEAD^{commit}"); err == nil && h != "" {
+		base = h
+	}
+	indexPath, err := gitOut(ctx, dir, nil, "rev-parse", "--path-format=absolute", "--git-path", "index")
+	if err != nil {
+		return "", "", err
+	}
+	tmp, err := os.CreateTemp("", "corral-index-")
+	if err != nil {
+		return "", "", err
+	}
+	tmpName := tmp.Name()
+	tmp.Close()
+	defer os.Remove(tmpName)
+	if data, err := os.ReadFile(indexPath); err == nil {
+		if err := os.WriteFile(tmpName, data, 0o600); err != nil {
+			return "", "", err
+		}
+	} else {
+		os.Remove(tmpName)
+	}
+	env := []string{
+		"GIT_INDEX_FILE=" + tmpName,
+		"GIT_AUTHOR_NAME=corral", "GIT_AUTHOR_EMAIL=corral@localhost",
+		"GIT_COMMITTER_NAME=corral", "GIT_COMMITTER_EMAIL=corral@localhost",
+	}
+	if _, err := gitOut(ctx, dir, env, "add", "--all", "--", "."); err != nil {
+		return "", "", err
+	}
+	tree, err := gitOut(ctx, dir, env, "write-tree")
+	if err != nil {
+		return "", "", err
+	}
+	args := []string{"commit-tree", tree, "-m", "corral snapshot"}
+	if base != "-" {
+		args = append(args, "-p", base)
+	}
+	snapshot, err = gitOut(ctx, dir, env, args...)
+	if err != nil {
+		return "", "", err
+	}
+	return snapshot, base, nil
+}
+
+func gitOut(ctx context.Context, dir string, env []string, args ...string) (string, error) {
+	c := exec.CommandContext(ctx, "git", args...)
+	c.Dir = dir
+	c.Env = append(os.Environ(), env...)
+	var stderr bytes.Buffer
+	c.Stderr = &stderr
+	out, err := c.Output()
+	if err != nil {
+		return "", fmt.Errorf("git %s: %v: %s", args[0], err, strings.TrimSpace(stderr.String()))
+	}
+	return strings.TrimSpace(string(out)), nil
+}
+
+func sshArgs(t Target, known string) []string {
+	return []string{
+		"-F", "/dev/null",
+		"-p", strconv.Itoa(t.Port),
+		"-i", t.Key,
+		"-o", "BatchMode=yes",
+		"-o", "IdentitiesOnly=yes",
+		"-o", "ConnectTimeout=10",
+		"-o", "StrictHostKeyChecking=yes",
+		"-o", "UserKnownHostsFile=" + known,
+		"-o", "HostKeyAlgorithms=ssh-ed25519",
+		"-o", "ServerAliveInterval=30",
+		"-o", "LogLevel=ERROR",
+	}
+}
+
+func tryTarget(ctx context.Context, o Options, t Target, j *job, known string, wait int) (code int, started bool, err error) {
+	base := sshArgs(t, known)
+	dest := t.User + "@" + t.Host
+
+	ids := make([]string, 0, len(j.repos))
+	for _, r := range j.repos {
+		ids = append(ids, r.mirror)
+	}
+	init := exec.CommandContext(ctx, o.SSH, append(append(base, dest), append([]string{guest.WorkerPath, "init"}, ids...)...)...)
+	if out, err := init.CombinedOutput(); err != nil {
+		return codeSSHFailed, false, fmt.Errorf("cannot reach it: %s", firstLine(out, err))
+	}
+
+	gitSSH := shellJoin(append([]string{o.SSH}, base...))
+	for i, r := range j.repos {
+		refs := []string{r.snapshot + ":" + r.ref}
+		if r.base != "-" {
+			keep := "refs/keep/" + j.checkout
+			if i > 0 {
+				keep += "-" + sha(r.path)[:16]
+			}
+			refs = append(refs, r.base+":"+keep)
+		}
+		if i == 0 {
+			for name, s := range j.tracking {
+				refs = append(refs, s+":refs/tracking/"+j.checkout+"/"+name)
+			}
+		}
+		url := fmt.Sprintf("ssh://%s@%s:%d/~/corral/mirrors/%s.git", t.User, bracket(t.Host), t.Port, r.mirror)
+		if err := push(ctx, r.dir, gitSSH, url, refs); err != nil {
+			what := "the snapshot"
+			if r.path != "" {
+				what = "submodule " + r.path
+			}
+			return codeSSHFailed, false, fmt.Errorf("cannot send %s: %v", what, err)
+		}
+	}
+
+	var subs strings.Builder
+	for _, r := range j.repos[1:] {
+		fmt.Fprintf(&subs, "%s\t%s\t%s\t%s\t%s\n", r.snapshot, r.mirror, r.ref, r.base, r.path)
+	}
+	args := []string{guest.WorkerPath, "run",
+		"--checkout", j.checkout,
+		"--repo", j.repos[0].mirror,
+		"--ref", j.ref,
+		"--snapshot", j.repos[0].snapshot,
+		"--base", j.repos[0].base,
+		"--token", j.token,
+		"--wait", strconv.Itoa(wait),
+	}
+	if j.prefix != "" {
+		args = append(args, "--prefix", j.prefix)
+	}
+	if subs.Len() > 0 {
+		args = append(args, "--subs64", base64.StdEncoding.EncodeToString([]byte(subs.String())))
+	}
+	args = append(args, "--", base64.StdEncoding.EncodeToString([]byte(j.command)))
+	// ssh joins its arguments with spaces for the remote shell. Every argument
+	// above is plain, but quoting keeps an odd prefix path safe.
+	remote := shellJoin(args)
+
+	o.say("sending the job to %s", t.Name)
+	c := exec.CommandContext(ctx, o.SSH, append(append(base, dest), remote)...)
+	c.Stdout = o.Stdout
+	stdin, err := c.StdinPipe()
+	if err != nil {
+		return codeSSHFailed, false, err
+	}
+	defer stdin.Close()
+	stderr, err := c.StderrPipe()
+	if err != nil {
+		return codeSSHFailed, false, err
+	}
+	if err := c.Start(); err != nil {
+		return codeSSHFailed, false, err
+	}
+	marker := "__CORRAL_STARTED_" + j.token + "__"
+	var pre bytes.Buffer
+	sc := bufio.NewReader(stderr)
+	for {
+		line, rerr := sc.ReadString('\n')
+		if strings.TrimSpace(line) == marker {
+			started = true
+			_, _ = io.Copy(o.Stderr, sc)
+			break
+		}
+		if line != "" {
+			pre.WriteString(line)
+			io.WriteString(o.Stderr, line)
+		}
+		if rerr != nil {
+			break
+		}
+	}
+	werr := c.Wait()
+	code = 0
+	if werr != nil {
+		var ee *exec.ExitError
+		if errors.As(werr, &ee) {
+			code = ee.ExitCode()
+		} else {
+			return codeSSHFailed, started, werr
+		}
+	}
+	if started {
+		if ctx.Err() != nil {
+			o.say("stopped. The job in %s was stopped too.", t.Name)
+			return 130, true, nil
+		}
+		if code == codeSSHFailed {
+			o.say("lost the connection to %s while the command ran. It may have partly run.", t.Name)
+		}
+		return code, true, nil
+	}
+	reason := strings.TrimSpace(pre.String())
+	if i := strings.LastIndex(reason, "\n"); i >= 0 {
+		reason = reason[i+1:]
+	}
+	switch code {
+	case codeSlotsBusy, codeWorktreeBusy:
+		return code, false, fmt.Errorf("it is busy")
+	case codePaused:
+		return code, false, fmt.Errorf("its host is busy and takes no new jobs")
+	case codeSetupFailed:
+		return code, false, fmt.Errorf("the checkout failed there: %s", reason)
+	case codeBadRequest:
+		return code, false, fmt.Errorf("it refused the request: %s", reason)
+	default:
+		return code, false, fmt.Errorf("the job did not start (exit %d): %s", code, reason)
+	}
+}
+
+func push(ctx context.Context, dir, gitSSH, url string, refs []string) error {
+	var last error
+	for attempt := 1; attempt <= 3; attempt++ {
+		args := append([]string{"push", "--force", "--quiet", "--no-verify", url}, refs...)
+		_, err := gitOut(ctx, dir, []string{"GIT_SSH_COMMAND=" + gitSSH}, args...)
+		if err == nil {
+			return nil
+		}
+		last = err
+		time.Sleep(time.Duration(attempt) * time.Second)
+	}
+	return last
+}
+
+func bracket(host string) string {
+	if strings.Contains(host, ":") {
+		return "[" + host + "]"
+	}
+	return host
+}
+
+func firstLine(out []byte, err error) string {
+	s := strings.TrimSpace(string(out))
+	if s == "" {
+		return err.Error()
+	}
+	if i := strings.Index(s, "\n"); i >= 0 {
+		s = s[:i]
+	}
+	return s
+}
+
+func runLocal(ctx context.Context, o Options) (int, error) {
+	c := exec.CommandContext(ctx, o.Command[0], o.Command[1:]...)
+	c.Dir = o.Dir
+	c.Stdin = os.Stdin
+	c.Stdout = o.Stdout
+	c.Stderr = o.Stderr
+	err := c.Run()
+	var ee *exec.ExitError
+	if errors.As(err, &ee) {
+		return ee.ExitCode(), nil
+	}
+	if err != nil {
+		return 127, err
+	}
+	return 0, nil
+}
+
+// shellJoin quotes arguments for a POSIX shell.
+func shellJoin(args []string) string {
+	q := make([]string, len(args))
+	for i, a := range args {
+		q[i] = shellQuote(a)
+	}
+	return strings.Join(q, " ")
+}
+
+func shellQuote(s string) string {
+	if s == "" {
+		return "''"
+	}
+	safe := true
+	for _, r := range s {
+		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || strings.ContainsRune("-_./=:,+@%", r)) {
+			safe = false
+			break
+		}
+	}
+	if safe {
+		return s
+	}
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}

@@ -1,0 +1,188 @@
+// Package guest holds the scripts corral installs in each VM and the code
+// that talks to them.
+package guest
+
+import (
+	"bytes"
+	"crypto/sha256"
+	_ "embed"
+	"encoding/base64"
+	"encoding/hex"
+	"fmt"
+	"strconv"
+	"strings"
+)
+
+//go:embed corral-guest.sh
+var guestScript string
+
+//go:embed corral-worker.sh
+var workerScript string
+
+// Paths of the scripts in the VM.
+const (
+	GuestPath  = "/usr/local/sbin/corral-guest"
+	WorkerPath = "/usr/local/bin/corral-worker"
+)
+
+// Version identifies the scripts of this corral build.
+var Version = func() string {
+	sum := sha256.Sum256([]byte(guestScript + "\x00" + workerScript))
+	return hex.EncodeToString(sum[:])[:12]
+}()
+
+// GuestScript returns corral-guest with its version filled in.
+func GuestScript() string { return strings.ReplaceAll(guestScript, "@VERSION@", Version) }
+
+// WorkerScript returns corral-worker.
+func WorkerScript() string { return workerScript }
+
+// InstallScript returns a root shell script that installs both scripts.
+func InstallScript() string {
+	var b strings.Builder
+	b.WriteString("set -eu\n")
+	for _, f := range []struct{ path, body string }{
+		{GuestPath, GuestScript()},
+		{WorkerPath, WorkerScript()},
+	} {
+		fmt.Fprintf(&b, "install -d -m 755 %s\n", dir(f.path))
+		fmt.Fprintf(&b, "printf '%%s' '%s' | base64 -d > %s.new\n", base64.StdEncoding.EncodeToString([]byte(f.body)), f.path)
+		fmt.Fprintf(&b, "chmod 755 %s.new\nmv %s.new %s\n", f.path, f.path, f.path)
+	}
+	b.WriteString("echo installed\n")
+	return b.String()
+}
+
+func dir(p string) string { return p[:strings.LastIndex(p, "/")] }
+
+// Settings are written into the VM by `corral-guest configure`.
+type Settings struct {
+	Kind           string
+	Slots          int
+	Sudo           bool
+	Paused         bool
+	AuthorizedKeys string
+	HostKey        string
+}
+
+// ConfigureInput encodes settings for `corral-guest configure` and returns the
+// hash to pass as its argument.
+func ConfigureInput(s Settings) ([]byte, string) {
+	var b bytes.Buffer
+	put := func(k, v string) {
+		fmt.Fprintf(&b, "%s %s\n", k, base64.StdEncoding.EncodeToString([]byte(v)))
+	}
+	put("kind", s.Kind)
+	put("slots", strconv.Itoa(s.Slots))
+	put("sudo", boolStr(s.Sudo))
+	put("paused", boolStr(s.Paused))
+	if s.AuthorizedKeys != "" {
+		put("authorized_keys", s.AuthorizedKeys)
+	}
+	if s.HostKey != "" {
+		put("host_key", s.HostKey)
+	}
+	sum := sha256.Sum256(append(b.Bytes(), []byte(Version)...))
+	return b.Bytes(), hex.EncodeToString(sum[:])[:16]
+}
+
+func boolStr(v bool) string {
+	if v {
+		return "1"
+	}
+	return "0"
+}
+
+// Slot is the state of one runner slot.
+type Slot struct {
+	Number   int
+	Listener bool
+	Worker   bool
+	Used     bool
+	// Ran is set once the runner of the slot has taken a job.
+	Ran      bool
+	RunnerID int64
+	Started  int64
+}
+
+// Status is what `corral-guest status` reports.
+type Status struct {
+	Kind          string
+	Slots         int
+	Paused        bool
+	Ready         bool
+	RunnerVersion string
+	Version       string
+	Settings      string
+	Jobs          int
+	SlotStates    []Slot
+}
+
+// Busy is the number of jobs running in the VM.
+func (s Status) Busy() int {
+	if s.Kind == "buildbox" {
+		return s.Jobs
+	}
+	n := 0
+	for _, sl := range s.SlotStates {
+		if sl.Worker {
+			n++
+		}
+	}
+	return n
+}
+
+// ParseStatus reads the output of `corral-guest status`.
+func ParseStatus(out []byte) (Status, error) {
+	var st Status
+	seenHeader := false
+	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		kv := map[string]string{}
+		for _, f := range strings.Fields(line) {
+			k, v, ok := strings.Cut(f, "=")
+			if !ok {
+				return st, fmt.Errorf("guest status line %q is not key=value", line)
+			}
+			kv[k] = v
+		}
+		switch {
+		case kv["kind"] != "":
+			seenHeader = true
+			st.Kind = kv["kind"]
+			st.Slots, _ = strconv.Atoi(kv["slots"])
+			st.Paused = kv["paused"] == "1"
+			st.Ready = kv["ready"] == "1"
+			st.RunnerVersion = kv["runner_version"]
+			st.Version = kv["version"]
+			st.Settings = kv["settings"]
+		case kv["jobs"] != "":
+			st.Jobs, _ = strconv.Atoi(kv["jobs"])
+		case kv["slot"] != "":
+			n, err := strconv.Atoi(kv["slot"])
+			if err != nil {
+				return st, fmt.Errorf("guest status slot %q is not a number", kv["slot"])
+			}
+			id, _ := strconv.ParseInt(kv["runner_id"], 10, 64)
+			started, _ := strconv.ParseInt(kv["started"], 10, 64)
+			st.SlotStates = append(st.SlotStates, Slot{
+				Number:   n,
+				Listener: kv["listener"] == "1",
+				Worker:   kv["worker"] == "1",
+				Used:     kv["used"] == "1",
+				Ran:      kv["ran"] == "1",
+				RunnerID: id,
+				Started:  started,
+			})
+		default:
+			return st, fmt.Errorf("guest status line %q is not known", line)
+		}
+	}
+	if !seenHeader {
+		return st, fmt.Errorf("guest status has no header line")
+	}
+	return st, nil
+}

@@ -1,0 +1,246 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"strconv"
+	"strings"
+
+	"github.com/agustinustheo/corral/internal/config"
+	"github.com/agustinustheo/corral/internal/lima"
+	"github.com/agustinustheo/corral/internal/remoterun"
+	"github.com/agustinustheo/corral/internal/state"
+	"github.com/agustinustheo/corral/internal/vmspec"
+)
+
+func execPassthrough(ctx context.Context, name string, args []string) (int, error) {
+	return passthrough(exec.CommandContext(ctx, name, args...))
+}
+
+func passthrough(c *exec.Cmd) (int, error) {
+	c.Stdin, c.Stdout, c.Stderr = os.Stdin, os.Stdout, os.Stderr
+	err := c.Run()
+	var ee *exec.ExitError
+	if errors.As(err, &ee) {
+		return ee.ExitCode(), nil
+	}
+	if err != nil {
+		return 1, err
+	}
+	return 0, nil
+}
+
+// localTargets returns the running build boxes of this host.
+func localTargets(ctx context.Context, cfg *config.Config, st *state.Store) ([]remoterun.Target, error) {
+	var pools []*config.Pool
+	for i := range cfg.Pools {
+		if cfg.Pools[i].Kind == config.KindBuildbox {
+			pools = append(pools, &cfg.Pools[i])
+		}
+	}
+	if len(pools) == 0 {
+		return nil, nil
+	}
+	key, err := st.ClientKey()
+	if err != nil {
+		return nil, err
+	}
+	insts, err := limactlFor(cfg, io.Discard).List(ctx)
+	if err != nil {
+		return nil, err
+	}
+	running := map[string]bool{}
+	for _, in := range insts {
+		running[in.Name] = in.Status == lima.StatusRunning
+	}
+	var out []remoterun.Target
+	for _, p := range pools {
+		_, pub, err := st.HostKey(p.Name)
+		if err != nil {
+			return nil, err
+		}
+		host := p.Buildbox.Listen
+		if host == "0.0.0.0" || host == "::" {
+			host = "127.0.0.1"
+		}
+		for n := 1; n <= 50; n++ {
+			name := vmspec.VMName(p.Name, n)
+			if !running[name] {
+				continue
+			}
+			out = append(out, remoterun.Target{
+				Name:    name,
+				Host:    host,
+				Port:    vmspec.BuilderPort(p, n),
+				User:    "builder",
+				Key:     key,
+				HostKey: pub,
+			})
+		}
+	}
+	return out, nil
+}
+
+func (a *app) cmdRun(ctx context.Context, args []string) (int, error) {
+	fs := newFlags("run", "run [--target NAME] [--fallback local|fail] [--timeout 10m] [--] COMMAND...")
+	target := fs.String("target", "", "use only the build box with this name")
+	fallback := fs.String("fallback", "", "local runs the command here when no build box takes it; fail does not")
+	timeout := fs.Duration("timeout", 0, "how long to wait for a free build box")
+	if ok, code := parseFlags(fs, args); !ok {
+		return code, nil
+	}
+	command := fs.Args()
+	if len(command) == 0 {
+		fs.Usage()
+		return 2, nil
+	}
+	cfg, err := a.load()
+	if err != nil {
+		return 1, err
+	}
+	st, err := state.Open(cfg.Host.StateDir)
+	if err != nil {
+		return 1, err
+	}
+	var targets []remoterun.Target
+	if *cfg.Remote.Local {
+		local, err := localTargets(ctx, cfg, st)
+		if err != nil {
+			return 1, err
+		}
+		targets = append(targets, local...)
+	}
+	for _, t := range cfg.Remote.Targets {
+		if t.Key == "" {
+			t.Key, err = st.ClientKey()
+			if err != nil {
+				return 1, err
+			}
+		}
+		host, portStr, _ := strings.Cut(t.Address, ":")
+		if i := strings.LastIndex(t.Address, ":"); i >= 0 {
+			host, portStr = strings.Trim(t.Address[:i], "[]"), t.Address[i+1:]
+		}
+		port, _ := strconv.Atoi(portStr)
+		targets = append(targets, remoterun.Target{
+			Name: t.Name, Host: host, Port: port, User: t.User,
+			Key: config.ExpandHome(t.Key), HostKey: t.HostKey,
+		})
+	}
+	if *target != "" {
+		var only []remoterun.Target
+		for _, t := range targets {
+			if t.Name == *target {
+				only = append(only, t)
+			}
+		}
+		if len(only) == 0 {
+			return 2, fmt.Errorf("no running build box is named %q. See `corral status` and remote.targets", *target)
+		}
+		targets = only
+	}
+	fb := cfg.Remote.Fallback
+	if *fallback != "" {
+		if *fallback != "local" && *fallback != "fail" {
+			return 2, fmt.Errorf("--fallback must be local or fail")
+		}
+		fb = *fallback
+	}
+	to := cfg.Remote.Timeout.D()
+	if *timeout > 0 {
+		to = *timeout
+	}
+	clientID, err := st.ClientID()
+	if err != nil {
+		return 1, err
+	}
+	dir, _ := os.Getwd()
+	code, err := remoterun.Run(ctx, remoterun.Options{
+		Targets:  targets,
+		Fallback: fb,
+		Timeout:  to,
+		ClientID: clientID,
+		Command:  command,
+		Dir:      dir,
+		Stdout:   a.stdout,
+		Stderr:   a.stderr,
+	})
+	if err != nil && errors.Is(err, remoterun.ErrNothingRan) {
+		return code, err
+	}
+	return code, err
+}
+
+func (a *app) cmdTargets(ctx context.Context, args []string) (int, error) {
+	fs := newFlags("targets", "targets [--address HOST]")
+	address := fs.String("address", "", "address other machines use to reach this host; defaults to buildbox.listen")
+	if ok, code := parseFlags(fs, args); !ok {
+		return code, nil
+	}
+	cfg, err := a.load()
+	if err != nil {
+		return 1, err
+	}
+	st, err := state.Open(cfg.Host.StateDir)
+	if err != nil {
+		return 1, err
+	}
+	found := false
+	fmt.Fprintf(a.stdout, "# Build boxes of %s. Add these to remote.targets on the other machine,\n", cfg.Host.Name)
+	fmt.Fprintf(a.stdout, "# and add that machine's `corral key` to buildbox.authorized_keys here.\n")
+	fmt.Fprintln(a.stdout, "remote:\n  targets:")
+	for i := range cfg.Pools {
+		p := &cfg.Pools[i]
+		if p.Kind != config.KindBuildbox {
+			continue
+		}
+		found = true
+		_, pub, err := st.HostKey(p.Name)
+		if err != nil {
+			return 1, err
+		}
+		host := p.Buildbox.Listen
+		if *address != "" {
+			host = *address
+		}
+		if host == "127.0.0.1" || host == "::1" {
+			fmt.Fprintf(a.stderr, "corral: pool %s listens on %s, so other machines cannot reach it. Set buildbox.listen to a LAN or Tailscale address, or pass --address after you forward the ports.\n", p.Name, host)
+		}
+		for n := 1; n <= p.VMs.Max; n++ {
+			fmt.Fprintf(a.stdout, "    - name: %s-%s\n      address: %s:%d\n      host_key: %s\n",
+				cfg.Host.Name, vmspec.VMName(p.Name, n), host, vmspec.BuilderPort(p, n), pub)
+		}
+	}
+	if !found {
+		return 1, fmt.Errorf("this host has no buildbox pool")
+	}
+	return 0, nil
+}
+
+func (a *app) cmdKey(args []string) (int, error) {
+	if len(args) > 0 {
+		return 2, fmt.Errorf("usage: corral key")
+	}
+	cfg, err := a.load()
+	if err != nil {
+		return 1, err
+	}
+	st, err := state.Open(cfg.Host.StateDir)
+	if err != nil {
+		return 1, err
+	}
+	p, err := st.ClientKey()
+	if err != nil {
+		return 1, err
+	}
+	pub, err := state.PublicKey(p)
+	if err != nil {
+		return 1, err
+	}
+	fmt.Fprintln(a.stdout, pub)
+	return 0, nil
+}

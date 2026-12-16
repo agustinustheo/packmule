@@ -1,0 +1,126 @@
+#!/bin/bash
+# corral provisioning. Lima runs this as root on every boot. The slow part runs
+# once per base image; the rest makes the VM ready again after a reboot.
+set -Eeuo pipefail
+export DEBIAN_FRONTEND=noninteractive
+mkdir -p /run/corral /var/lib/corral /etc/corral
+rm -f /run/corral/ready /run/corral/failed
+trap 'printf "corral provisioning failed at line %s: %s\n" "$LINENO" "$BASH_COMMAND" > /run/corral/failed' ERR
+
+stamp=/var/lib/corral/provisioned
+if [ ! -f "$stamp" ]; then
+  apt_install() {
+    for attempt in 1 2 3; do
+      if apt-get install -y -q --no-install-recommends "$@"; then
+        return 0
+      fi
+      sleep $((attempt * 5))
+      apt-get update -q || true
+    done
+    return 1
+  }
+  apt-get update -q
+  apt_install ca-certificates curl git jq nftables openssh-server sudo tar gzip procps util-linux{{range .Packages}} {{.}}{{end}}
+{{- if .Docker}}
+  apt_install docker.io
+  for extra in docker-buildx docker-compose-v2; do
+    if apt-cache show "$extra" >/dev/null 2>&1; then apt_install "$extra"; fi
+  done
+  systemctl enable --now docker.service
+{{- end}}
+{{- if .Runner}}
+  case $(uname -m) in
+    x86_64) runner_arch=x64 ;;
+    aarch64|arm64) runner_arch=arm64 ;;
+    *) echo "corral: unsupported CPU $(uname -m) for GitHub runners" >&2; exit 1 ;;
+  esac
+  version={{.RunnerVersion}}
+  if [ "$version" = latest ]; then
+    version=$(curl -fsSL --retry 5 --retry-delay 3 https://api.github.com/repos/actions/runner/releases/latest | jq -r '.tag_name | ltrimstr("v")')
+  fi
+  case $version in
+    [0-9]*.[0-9]*.[0-9]*) ;;
+    *) echo "corral: cannot find the GitHub runner version (got '$version')" >&2; exit 1 ;;
+  esac
+  install -d -m 755 /opt/actions-runner-dist
+  curl -fsSL --retry 5 --retry-delay 3 --retry-all-errors -o /opt/actions-runner-dist/runner.tar.gz.new \
+    "https://github.com/actions/runner/releases/download/v${version}/actions-runner-linux-${runner_arch}-${version}.tar.gz"
+  mv /opt/actions-runner-dist/runner.tar.gz.new /opt/actions-runner-dist/runner.tar.gz
+  printf '%s\n' "$version" > /opt/actions-runner-dist/version
+  rm -rf /opt/actions-runner-dist/bootstrap
+  install -d /opt/actions-runner-dist/bootstrap
+  tar -xzf /opt/actions-runner-dist/runner.tar.gz -C /opt/actions-runner-dist/bootstrap
+  /opt/actions-runner-dist/bootstrap/bin/installdependencies.sh
+  rm -rf /opt/actions-runner-dist/bootstrap
+  # Job users must not see the processes, and so the secrets, of other slots.
+  grep -q hidepid /etc/fstab || echo 'proc /proc proc defaults,hidepid=invisible,gid=0 0 0' >> /etc/fstab
+{{- end}}
+{{- if .Buildbox}}
+  id builder >/dev/null 2>&1 || useradd --create-home --shell /bin/bash builder
+  install -d -m 755 /etc/corral/authorized_keys
+  cat > /etc/ssh/sshd_config.d/60-corral.conf <<'EOF'
+Port 22
+Port 2222
+AddressFamily inet
+Match LocalPort 2222
+  AllowUsers builder
+  AuthorizedKeysFile /etc/corral/authorized_keys/%u
+  PasswordAuthentication no
+  KbdInteractiveAuthentication no
+  DisableForwarding yes
+  PermitTTY no
+  PermitTunnel no
+Match all
+EOF
+  # Ubuntu starts sshd from a socket unit that listens only on port 22.
+  if systemctl list-unit-files ssh.socket >/dev/null 2>&1 && systemctl is-enabled ssh.socket >/dev/null 2>&1; then
+    systemctl disable --now ssh.socket || true
+    systemctl enable ssh.service
+  fi
+{{- end}}
+  cat > /etc/corral/egress.nft <<'EOF'
+table inet corral_egress
+delete table inet corral_egress
+table inet corral_egress {
+  chain output {
+    type filter hook output priority 0; policy accept;
+    oifname "lo" accept
+    oifname "docker0" accept
+    oifname "br-*" accept
+    ct state established,related accept
+    udp sport 68 udp dport 67 accept
+    ip daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, 100.64.0.0/10 } reject
+    ip6 daddr { fc00::/7, fe80::/10 } reject
+  }
+  chain forward {
+    type filter hook forward priority 0; policy accept;
+    ct state established,related accept
+    iifname "docker0" oifname "docker0" accept
+    iifname "br-*" oifname "br-*" accept
+    ct original ip daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, 100.64.0.0/10 } reject
+    ct original ip6 daddr { fc00::/7, fe80::/10 } reject
+  }
+}
+EOF
+  systemctl disable --now unattended-upgrades.service >/dev/null 2>&1 || true
+{{- if .UserScriptB64}}
+  printf '%s' '{{.UserScriptB64}}' | base64 -d > /var/lib/corral/user-provision.sh
+  bash -euo pipefail /var/lib/corral/user-provision.sh
+{{- end}}
+  touch "$stamp"
+fi
+
+{{- if .Buildbox}}
+systemctl restart ssh.service
+{{- end}}
+{{- if .Runner}}
+mount -o remount,hidepid=invisible,gid=0 /proc || true
+{{- end}}
+{{- if .LockEgress}}
+nft -f /etc/corral/egress.nft
+{{- else}}
+nft delete table inet corral_egress 2>/dev/null || true
+{{- end}}
+# Lima passes the template parameters as PARAM_ variables.
+printf 'pool=%s kind=%s spec=%s owner=%s\n' "${PARAM_CorralPool:-}" "${PARAM_CorralKind:-}" "${PARAM_CorralSpec:-}" "${PARAM_CorralOwner:-}" > /etc/corral/identity
+touch /run/corral/ready

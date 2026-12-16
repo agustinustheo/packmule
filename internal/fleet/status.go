@@ -1,0 +1,109 @@
+package fleet
+
+import (
+	"context"
+	"sort"
+	"strconv"
+
+	"github.com/agustinustheo/corral/internal/config"
+	"github.com/agustinustheo/corral/internal/hostload"
+	"github.com/agustinustheo/corral/internal/lima"
+	"github.com/agustinustheo/corral/internal/vmspec"
+)
+
+// VMReport is one VM in `corral status`.
+type VMReport struct {
+	VMView
+	CPUs     int    `json:"cpus"`
+	Memory   int64  `json:"memory"`
+	Endpoint string `json:"endpoint,omitempty"`
+}
+
+// PoolReport is one pool in `corral status`.
+type PoolReport struct {
+	Name     string     `json:"name"`
+	Kind     string     `json:"kind"`
+	Min      int        `json:"min"`
+	Max      int        `json:"max"`
+	Slots    int        `json:"slots"`
+	Pinned   bool       `json:"pinned"`
+	Base     string     `json:"base"`
+	VMs      []VMReport `json:"vms"`
+	Running  int        `json:"running"`
+	Busy     int        `json:"busy"`
+	Capacity int        `json:"capacity"`
+}
+
+// Report is the whole `corral status` output.
+type Report struct {
+	Host    string           `json:"host"`
+	Verdict hostload.Verdict `json:"verdict"`
+	Pools   []PoolReport     `json:"pools"`
+	// Strays are corral VMs whose pool is no longer in the config.
+	Strays []string `json:"strays,omitempty"`
+}
+
+// Status observes everything without changing anything.
+func (m *Manager) Status(ctx context.Context) (*Report, error) {
+	m.init()
+	overrides, err := m.Store.Overrides()
+	if err != nil {
+		return nil, err
+	}
+	insts, err := m.Lima.List(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var pids []int
+	for _, in := range insts {
+		if in.Status == lima.StatusRunning && in.DriverPID > 0 {
+			pids = append(pids, in.DriverPID)
+		}
+	}
+	rep := &Report{Host: m.Cfg.Host.Name}
+	if load, err := m.Sampler.Sample(ctx, pids); err != nil {
+		rep.Verdict = hostload.Verdict{Reason: "cannot measure the host load: " + err.Error()}
+	} else {
+		rep.Verdict = hostload.Decide(load, m.Cfg.Host)
+	}
+	known := map[string]bool{}
+	for i := range m.Cfg.Pools {
+		pool, pinned := EffectivePool(m.Cfg.Pools[i], overrides[m.Cfg.Pools[i].Name])
+		known[pool.Name] = true
+		_, spec, err := vmspec.Base(m.Cfg, &pool)
+		if err != nil {
+			return nil, err
+		}
+		pr := PoolReport{Name: pool.Name, Kind: pool.Kind, Min: pool.VMs.Min, Max: pool.VMs.Max, Slots: pool.Slots, Pinned: pinned, Base: "none"}
+		vms, base := poolInstances(pool.Name, insts)
+		if base != nil {
+			pr.Base = "ready"
+			if base.Params()[vmspec.ParamSpec] != spec {
+				pr.Base = "old (rebuilt on next scale-up)"
+			}
+		}
+		for _, v := range m.observe(ctx, &pool, insts, spec, rep.Verdict, false) {
+			in := vms[v.N]
+			r := VMReport{VMView: v, CPUs: in.CPUs, Memory: in.Memory}
+			if pool.Kind == config.KindBuildbox {
+				r.Endpoint = pool.Buildbox.Listen + ":" + strconv.Itoa(vmspec.BuilderPort(&pool, v.N))
+			}
+			if v.Status == lima.StatusRunning {
+				pr.Running++
+				pr.Capacity += pool.Slots
+			}
+			if v.Guest != nil {
+				pr.Busy += v.Guest.Busy()
+			}
+			pr.VMs = append(pr.VMs, r)
+		}
+		rep.Pools = append(rep.Pools, pr)
+	}
+	for _, in := range insts {
+		if p, _, ok := vmspec.ParseVMName(in.Name); ok && !known[p] {
+			rep.Strays = append(rep.Strays, in.Name)
+		}
+	}
+	sort.Strings(rep.Strays)
+	return rep, nil
+}

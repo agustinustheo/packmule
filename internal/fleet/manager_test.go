@@ -1,0 +1,439 @@
+package fleet
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"fmt"
+	"io"
+	"log"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/agustinustheo/corral/internal/config"
+	"github.com/agustinustheo/corral/internal/github"
+	"github.com/agustinustheo/corral/internal/guest"
+	"github.com/agustinustheo/corral/internal/hostload"
+	"github.com/agustinustheo/corral/internal/lima"
+	"github.com/agustinustheo/corral/internal/state"
+	"github.com/agustinustheo/corral/internal/vmspec"
+	"gopkg.in/yaml.v3"
+)
+
+type fakeSlot struct {
+	listener, worker, used bool
+	runnerID               int64
+}
+
+type fakeVM struct {
+	inst     lima.Instance
+	settings string
+	paused   bool
+	slots    map[int]*fakeSlot
+	kind     string
+	nslots   int
+	scripts  bool
+}
+
+type fakeLima struct {
+	mu        sync.Mutex
+	vms       map[string]*fakeVM
+	calls     []string
+	failStart map[string]bool
+	failSlot  bool
+}
+
+func newFakeLima() *fakeLima {
+	return &fakeLima{vms: map[string]*fakeVM{}, failStart: map[string]bool{}}
+}
+
+func (f *fakeLima) record(s string) { f.calls = append(f.calls, s) }
+
+func (f *fakeLima) List(ctx context.Context) ([]lima.Instance, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []lima.Instance
+	for _, vm := range f.vms {
+		out = append(out, vm.inst)
+	}
+	return out, nil
+}
+
+func (f *fakeLima) Create(ctx context.Context, name string, tmpl []byte) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.record("create " + name)
+	var doc struct {
+		Param map[string]string `yaml:"param"`
+	}
+	if err := yaml.Unmarshal(tmpl, &doc); err != nil {
+		return err
+	}
+	f.vms[name] = &fakeVM{inst: lima.Instance{Name: name, Status: lima.StatusStopped, Config: struct {
+		Param map[string]string `json:"param"`
+	}{Param: doc.Param}}, slots: map[int]*fakeSlot{}}
+	return nil
+}
+
+func (f *fakeLima) Clone(ctx context.Context, from, to string, sets []string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.record("clone " + from + " " + to)
+	src, ok := f.vms[from]
+	if !ok || src.inst.Status != lima.StatusStopped {
+		return fmt.Errorf("cannot clone %s", from)
+	}
+	inst := src.inst
+	inst.Name = to
+	f.vms[to] = &fakeVM{inst: inst, slots: map[int]*fakeSlot{}}
+	return nil
+}
+
+func (f *fakeLima) Start(ctx context.Context, name string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.record("start " + name)
+	if f.failStart[name] {
+		return fmt.Errorf("boom")
+	}
+	f.vms[name].inst.Status = lima.StatusRunning
+	return nil
+}
+
+func (f *fakeLima) Stop(ctx context.Context, name string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.record("stop " + name)
+	vm := f.vms[name]
+	vm.inst.Status = lima.StatusStopped
+	for _, s := range vm.slots {
+		s.listener, s.worker = false, false
+	}
+	return nil
+}
+
+func (f *fakeLima) Delete(ctx context.Context, name string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.record("delete " + name)
+	delete(f.vms, name)
+	return nil
+}
+
+func (f *fakeLima) Version(ctx context.Context) (string, error) { return "2.3.1", nil }
+
+func (f *fakeLima) Shell(ctx context.Context, name string, stdin io.Reader, args ...string) ([]byte, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	vm, ok := f.vms[name]
+	if !ok || vm.inst.Status != lima.StatusRunning {
+		return nil, fmt.Errorf("%s is not running", name)
+	}
+	cmd := strings.Join(args, " ")
+	switch {
+	case cmd == "sudo bash -s":
+		vm.scripts = true
+		return []byte("installed\n"), nil
+	case !vm.scripts:
+		return nil, &lima.ShellError{VM: name, Code: 1, Stderr: "sudo: corral-guest: command not found"}
+	case cmd == "sudo "+guest.GuestPath+" version":
+		return []byte(guest.Version + "\n"), nil
+	case strings.HasPrefix(cmd, "sudo "+guest.GuestPath+" configure "):
+		in, _ := io.ReadAll(stdin)
+		vm.settings = args[len(args)-1]
+		for _, line := range strings.Split(string(in), "\n") {
+			k, v, _ := strings.Cut(line, " ")
+			dec := decode(v)
+			switch k {
+			case "kind":
+				vm.kind = dec
+			case "slots":
+				vm.nslots, _ = strconv.Atoi(dec)
+			case "paused":
+				vm.paused = dec == "1"
+			}
+		}
+		f.record("configure " + name)
+		return []byte("configured\n"), nil
+	case cmd == "sudo "+guest.GuestPath+" status":
+		var b strings.Builder
+		fmt.Fprintf(&b, "kind=%s slots=%d paused=%s ready=1 runner_version=2.330.0 version=%s settings=%s\n", vm.kind, vm.nslots, b01(vm.paused), guest.Version, vm.settings)
+		if vm.kind == "buildbox" {
+			b.WriteString("jobs=0\n")
+		} else {
+			for i := 1; i <= vm.nslots; i++ {
+				s := vm.slots[i]
+				if s == nil {
+					s = &fakeSlot{}
+				}
+				fmt.Fprintf(&b, "slot=%d listener=%s worker=%s used=%s ran=0 runner_id=%d started=0\n", i, b01(s.listener), b01(s.worker), b01(s.used), s.runnerID)
+			}
+		}
+		return []byte(b.String()), nil
+	case strings.HasPrefix(cmd, "sudo "+guest.GuestPath+" slot-start "):
+		in, _ := io.ReadAll(stdin)
+		if f.failSlot {
+			return nil, fmt.Errorf("the runner did not start")
+		}
+		if !strings.HasPrefix(string(in), "JIT-") {
+			return nil, fmt.Errorf("bad jit %q", in)
+		}
+		n, _ := strconv.Atoi(args[3])
+		id, _ := strconv.ParseInt(args[4], 10, 64)
+		vm.slots[n] = &fakeSlot{listener: true, used: true, runnerID: id}
+		f.record(fmt.Sprintf("slot-start %s %d", name, n))
+		return []byte("started\n"), nil
+	}
+	return nil, fmt.Errorf("fake lima: unknown command %q", cmd)
+}
+
+func decode(v string) string {
+	b, _ := base64Decode(v)
+	return string(b)
+}
+
+func b01(v bool) string {
+	if v {
+		return "1"
+	}
+	return "0"
+}
+
+type fakeGitHub struct {
+	mu      sync.Mutex
+	nextID  int64
+	jits    []string
+	deleted []int64
+	queued  []github.Job
+	public  bool
+	runners []github.Runner
+}
+
+func (g *fakeGitHub) GenerateJITConfig(ctx context.Context, scope, name string, labels []string, group int, wf string) (*github.JITConfig, error) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.nextID++
+	g.jits = append(g.jits, name)
+	return &github.JITConfig{Runner: github.Runner{ID: g.nextID, Name: name}, EncodedJITConfig: "JIT-" + name}, nil
+}
+func (g *fakeGitHub) ListRunners(ctx context.Context, scope string) ([]github.Runner, error) {
+	return g.runners, nil
+}
+func (g *fakeGitHub) DeleteRunner(ctx context.Context, scope string, id int64) error {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.deleted = append(g.deleted, id)
+	return nil
+}
+func (g *fakeGitHub) QueuedJobs(ctx context.Context, repo string, maxRuns int) ([]github.Job, error) {
+	return g.queued, nil
+}
+func (g *fakeGitHub) Repo(ctx context.Context, repo string) (*github.Repository, error) {
+	return &github.Repository{FullName: repo, Private: !g.public}, nil
+}
+func (g *fakeGitHub) LatestRunnerVersion(ctx context.Context) (string, error) { return "2.330.0", nil }
+
+type fixedLoad struct{ load hostload.Load }
+
+func (f fixedLoad) Sample(context.Context, []int) (hostload.Load, error) { return f.load, nil }
+
+var plenty = hostload.Load{CPUPercent: 5, MemAvailable: int64(32 * config.GiB)}
+
+func newManager(t *testing.T, yml string) (*Manager, *fakeLima, *fakeGitHub, *bytes.Buffer) {
+	t.Helper()
+	cfg, err := config.Parse([]byte(yml))
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := state.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	fl, gh := newFakeLima(), &fakeGitHub{}
+	var logs bytes.Buffer
+	m := &Manager{Cfg: cfg, Lima: fl, GH: gh, Store: st, Sampler: fixedLoad{plenty}, Log: log.New(&logs, "", 0), Wait: true}
+	return m, fl, gh, &logs
+}
+
+const runnerYAML = `
+host: {name: host1}
+pools:
+  - name: ci
+    kind: runner
+    vms: {min: 1, max: 2}
+    slots: 2
+    runner: {repo: acme/app, labels: [corral]}
+`
+
+func pass(t *testing.T, m *Manager) *PassResult {
+	t.Helper()
+	res, err := m.Pass(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return res
+}
+
+func TestManagerBuildsBaseClonesAndFillsSlots(t *testing.T) {
+	m, fl, gh, logs := newManager(t, runnerYAML)
+	pass(t, m)
+	want := []string{"create corral-ci-base", "start corral-ci-base", "stop corral-ci-base", "clone corral-ci-base corral-ci-1", "start corral-ci-1", "configure corral-ci-1"}
+	if strings.Join(fl.calls, "|") != strings.Join(want, "|") {
+		t.Fatalf("calls:\n%s\nwant:\n%s\nlog:\n%s", strings.Join(fl.calls, "\n"), strings.Join(want, "\n"), logs)
+	}
+	fl.calls = nil
+	pass(t, m)
+	if len(gh.jits) != 2 || !strings.HasPrefix(gh.jits[0], "host1-ci-1-1-") || !strings.HasPrefix(gh.jits[1], "host1-ci-1-2-") {
+		t.Fatalf("registrations = %v\nlog:\n%s", gh.jits, logs)
+	}
+	fl.calls = nil
+	pass(t, m)
+	if len(fl.calls) != 0 || len(gh.jits) != 2 {
+		t.Fatalf("a settled pool must do nothing, got %v and %v", fl.calls, gh.jits)
+	}
+}
+
+func TestManagerReusesBaseForSecondVM(t *testing.T) {
+	m, fl, gh, _ := newManager(t, runnerYAML)
+	pass(t, m)
+	pass(t, m)
+	gh.queued = []github.Job{
+		{Status: "queued", Labels: []string{"self-hosted", "corral"}},
+		{Status: "queued", Labels: []string{"self-hosted", "corral"}},
+		{Status: "queued", Labels: []string{"ubuntu-latest"}},
+	}
+	for _, s := range fl.vms["corral-ci-1"].slots {
+		s.worker = true
+	}
+	fl.calls = nil
+	pass(t, m)
+	joined := strings.Join(fl.calls, "|")
+	if strings.Contains(joined, "create corral-ci-base") || !strings.Contains(joined, "clone corral-ci-base corral-ci-2") {
+		t.Fatalf("the second VM must come from the existing base: %v", fl.calls)
+	}
+}
+
+func TestManagerRemovesRunnersBeforeStopping(t *testing.T) {
+	m, fl, gh, logs := newManager(t, runnerYAML)
+	pass(t, m)
+	pass(t, m)
+	zero := 0
+	m.Store.SetOverrides(map[string]state.Override{"ci": {Min: &zero, Max: &zero}})
+	fl.calls = nil
+	pass(t, m)
+	if len(gh.deleted) != 2 {
+		t.Fatalf("both waiting runners must leave GitHub before the stop, deleted %v\nlog:\n%s", gh.deleted, logs)
+	}
+	if strings.Join(fl.calls, "|") != "stop corral-ci-1" {
+		t.Fatalf("calls = %v", fl.calls)
+	}
+}
+
+func TestManagerRefusesPublicRepo(t *testing.T) {
+	m, fl, gh, logs := newManager(t, runnerYAML)
+	gh.public = true
+	pass(t, m)
+	pass(t, m)
+	if len(gh.jits) != 0 {
+		t.Fatalf("no runner may register for a public repo: %v", gh.jits)
+	}
+	if !strings.Contains(logs.String(), "acme/app is public") {
+		t.Fatalf("the log must say why:\n%s", logs)
+	}
+	_ = fl
+}
+
+func TestManagerCleansUpFailedRunnerStart(t *testing.T) {
+	m, fl, gh, logs := newManager(t, runnerYAML)
+	pass(t, m)
+	fl.failSlot = true
+	pass(t, m)
+	if len(gh.jits) != 2 || len(gh.deleted) != 2 {
+		t.Fatalf("each registration whose runner failed must be deleted: jits %v deleted %v", gh.jits, gh.deleted)
+	}
+	if !strings.Contains(logs.String(), "cannot start the runner") {
+		t.Fatalf("log:\n%s", logs)
+	}
+	gh.jits = nil
+	pass(t, m)
+	if len(gh.jits) != 0 {
+		t.Fatalf("a failed slot waits before the next try, got %v", gh.jits)
+	}
+}
+
+func TestManagerBaseFailureWaits(t *testing.T) {
+	m, fl, _, logs := newManager(t, runnerYAML)
+	fl.failStart["corral-ci-base"] = true
+	pass(t, m)
+	if _, ok := fl.vms["corral-ci-base"]; ok {
+		t.Fatal("a base that failed to provision must be deleted")
+	}
+	fl.calls = nil
+	pass(t, m)
+	if strings.Contains(strings.Join(fl.calls, "|"), "create") {
+		t.Fatalf("the base build must wait 10 minutes after a failure: %v", fl.calls)
+	}
+	if !strings.Contains(logs.String(), "provisioning the base image failed") {
+		t.Fatalf("log:\n%s", logs)
+	}
+}
+
+func TestManagerReplacesOutdatedVM(t *testing.T) {
+	m, fl, _, _ := newManager(t, runnerYAML)
+	pass(t, m)
+	m.Cfg.Pools[0].Packages = []string{"jq"}
+	fl.calls = nil
+	pass(t, m)
+	pass(t, m)
+	joined := strings.Join(fl.calls, "|")
+	for _, want := range []string{"delete corral-ci-1", "delete corral-ci-base", "create corral-ci-base", "clone corral-ci-base corral-ci-"} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("calls lack %q: %v", want, fl.calls)
+		}
+	}
+}
+
+func TestManagerPausesBuildboxWhenHostBusy(t *testing.T) {
+	m, fl, _, _ := newManager(t, `
+host: {name: host1}
+pools:
+  - name: build
+    kind: buildbox
+    vms: {min: 1, max: 1}
+`)
+	pass(t, m)
+	if fl.vms["corral-build-1"].paused {
+		t.Fatal("a build box on a free host must not be paused")
+	}
+	m.Sampler = fixedLoad{hostload.Load{CPUPercent: 99, MemAvailable: int64(32 * config.GiB)}}
+	pass(t, m)
+	if !fl.vms["corral-build-1"].paused {
+		t.Fatal("a busy host must pause its build boxes")
+	}
+	m.Sampler = fixedLoad{plenty}
+	pass(t, m)
+	if fl.vms["corral-build-1"].paused {
+		t.Fatal("the pause must end when the host is free again")
+	}
+}
+
+func TestManagerPrunesOfflineRunners(t *testing.T) {
+	m, _, gh, _ := newManager(t, runnerYAML)
+	old := time.Now().Add(-time.Hour).Unix()
+	gh.runners = []github.Runner{
+		{ID: 1, Name: fmt.Sprintf("host1-ci-1-1-%d", old), Status: "offline"},
+		{ID: 2, Name: fmt.Sprintf("host1-ci-1-2-%d", time.Now().Unix()), Status: "offline"},
+		{ID: 3, Name: fmt.Sprintf("host1-ci-1-1-%d", old), Status: "online"},
+		{ID: 4, Name: fmt.Sprintf("other-ci-1-1-%d", old), Status: "offline"},
+	}
+	pass(t, m)
+	if len(gh.deleted) != 1 || gh.deleted[0] != 1 {
+		t.Fatalf("only the old offline runner of this host goes, deleted %v", gh.deleted)
+	}
+	_ = vmspec.Prefix
+}
+
+func base64Decode(s string) ([]byte, error) { return base64.StdEncoding.DecodeString(s) }

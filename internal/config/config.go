@@ -1,0 +1,646 @@
+// Package config reads and checks corral.yaml.
+package config
+
+import (
+	"crypto/sha256"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"path/filepath"
+	"regexp"
+	"runtime"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"gopkg.in/yaml.v3"
+)
+
+// Pool kinds.
+const (
+	KindRunner   = "runner"
+	KindBuildbox = "buildbox"
+)
+
+// Recycle modes for runner pools.
+const (
+	RecycleSlot = "slot"
+	RecycleVM   = "vm"
+)
+
+// Scale-down actions.
+const (
+	ScaleDownStop   = "stop"
+	ScaleDownDelete = "delete"
+)
+
+// Egress modes.
+const (
+	EgressInternet = "internet"
+	EgressOpen     = "open"
+)
+
+// Config is the whole corral.yaml file.
+type Config struct {
+	// ID changes on init, including when a deleted config is recreated.
+	ID     string `yaml:"id"`
+	Host   Host   `yaml:"host"`
+	Lima   Lima   `yaml:"lima"`
+	GitHub GitHub `yaml:"github"`
+	Pools  []Pool `yaml:"pools"`
+	Remote Remote `yaml:"remote"`
+
+	// Path is the file the config was read from.
+	Path string `yaml:"-"`
+}
+
+// Host describes this machine and when it accepts new work.
+type Host struct {
+	// Name goes into VM runner names. Defaults to the short host name.
+	Name string `yaml:"name"`
+	// ReserveMemory is the memory the host keeps for its owner. No new work
+	// starts while less than this is available.
+	ReserveMemory Size `yaml:"reserve_memory"`
+	// MaxCPUPercent is the highest host CPU use, outside corral VMs, at which
+	// new work still starts.
+	MaxCPUPercent float64 `yaml:"max_cpu_percent"`
+	// IdleSeconds makes new work wait until nobody used the keyboard or mouse
+	// for this many seconds. macOS only. 0 turns the check off.
+	IdleSeconds int `yaml:"idle_seconds"`
+	// StopVMsWhenBusy stops VMs that run no job while the host refuses work,
+	// so the owner gets the memory back.
+	StopVMsWhenBusy bool `yaml:"stop_vms_when_busy"`
+	// Interval is the time between two agent passes.
+	Interval Duration `yaml:"interval"`
+	// StateDir holds keys, overrides and logs.
+	StateDir string `yaml:"state_dir"`
+}
+
+// Lima settings shared by all pools.
+type Lima struct {
+	Home    string `yaml:"-"`
+	Owner   string `yaml:"-"`
+	Limactl string `yaml:"limactl"`
+	// Template is a Lima image template, such as ubuntu-24.04 or debian-12.
+	Template string `yaml:"template"`
+	// VMType is vz, qemu or krunkit. Empty lets Lima choose.
+	VMType string   `yaml:"vm_type"`
+	DNS    []string `yaml:"dns"`
+	// StartTimeout bounds how long creating and provisioning one VM may take.
+	StartTimeout Duration `yaml:"start_timeout"`
+}
+
+// GitHub API access.
+type GitHub struct {
+	APIURL       string   `yaml:"api_url"`
+	TokenEnv     string   `yaml:"token_env"`
+	TokenCommand []string `yaml:"token_command"`
+}
+
+// VMRange is the number of VMs a pool may run.
+type VMRange struct {
+	Min int `yaml:"min"`
+	Max int `yaml:"max"`
+}
+
+// Pool is a group of identical VMs with one job.
+type Pool struct {
+	Name string  `yaml:"name"`
+	Kind string  `yaml:"kind"`
+	VMs  VMRange `yaml:"vms"`
+	// Slots is the number of jobs one VM runs at the same time.
+	Slots  int  `yaml:"slots"`
+	CPUs   int  `yaml:"cpus"`
+	Memory Size `yaml:"memory"`
+	Disk   Size `yaml:"disk"`
+	// Template overrides lima.template for this pool.
+	Template string `yaml:"template"`
+	// Egress is "internet" (the default: the VM reaches the internet but not
+	// the LAN, the host or private ranges) or "open".
+	Egress   string   `yaml:"egress"`
+	Packages []string `yaml:"packages"`
+	// Docker installs Docker Engine and lets job users run it.
+	Docker bool `yaml:"docker"`
+	// Provision is a root shell script that runs once when the base image is
+	// built.
+	Provision string `yaml:"provision"`
+	// IdleTimeout is how long a VM above the minimum may sit without jobs
+	// before it scales down.
+	IdleTimeout Duration `yaml:"idle_timeout"`
+	ScaleDown   string   `yaml:"scale_down"`
+
+	Runner   *RunnerSpec   `yaml:"runner"`
+	Buildbox *BuildboxSpec `yaml:"buildbox"`
+}
+
+// RunnerSpec configures GitHub Actions runners.
+type RunnerSpec struct {
+	// Repo is owner/name. Runners register to it and its queue drives scaling.
+	Repo string `yaml:"repo"`
+	// Org registers runners at the organization. Repos lists the repositories
+	// whose queues drive scaling.
+	Org   string   `yaml:"org"`
+	Repos []string `yaml:"repos"`
+	// Labels a job must ask for. self-hosted, linux and the CPU architecture
+	// are added when missing.
+	Labels []string `yaml:"labels"`
+	Group  int      `yaml:"group"`
+	// Version of actions/runner, or "latest".
+	Version string `yaml:"version"`
+	// Recycle is "slot" (wipe the slot user after each job) or "vm" (throw
+	// away the whole VM after each job; needs slots: 1).
+	Recycle string `yaml:"recycle"`
+	// Sudo gives job users passwordless sudo inside the VM.
+	Sudo bool `yaml:"sudo"`
+	// AllowPublicRepos lets runners serve public repositories. Anyone can open
+	// a pull request there, so it is off by default.
+	AllowPublicRepos bool `yaml:"allow_public_repos"`
+}
+
+// BuildboxSpec configures SSH build boxes for `corral run`.
+type BuildboxSpec struct {
+	// Listen is the host address of the builder SSH port. 127.0.0.1 keeps it
+	// on this machine; use a LAN or Tailscale address to share it.
+	Listen string `yaml:"listen"`
+	// Port is the host port of the first VM. VM n uses Port+n-1.
+	Port int `yaml:"port"`
+	// AuthorizedKeys are public keys, or files holding them, that may run
+	// jobs. The corral client key of this host is always allowed.
+	AuthorizedKeys []string `yaml:"authorized_keys"`
+}
+
+// Remote lists build boxes on other machines for `corral run`.
+type Remote struct {
+	Targets []Target `yaml:"targets"`
+	// Local adds the build boxes of this host before the targets. Default true.
+	Local *bool `yaml:"local"`
+	// Fallback is "fail" (the default) or "local": run here when no build box
+	// takes the job.
+	Fallback string   `yaml:"fallback"`
+	Timeout  Duration `yaml:"timeout"`
+}
+
+// Target is one build box SSH endpoint.
+type Target struct {
+	Name string `yaml:"name"`
+	// Address is host:port.
+	Address string `yaml:"address"`
+	User    string `yaml:"user"`
+	Key     string `yaml:"key"`
+	// HostKey is the public SSH host key, from `corral targets` on that host.
+	HostKey string `yaml:"host_key"`
+}
+
+var (
+	poolName   = regexp.MustCompile(`^[a-z][a-z0-9]{0,15}$`)
+	hostName   = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9-]{0,30}$`)
+	repoName   = regexp.MustCompile(`^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$`)
+	ownerName  = regexp.MustCompile(`^[A-Za-z0-9-]+$`)
+	labelName  = regexp.MustCompile(`^[A-Za-z0-9_.:-]{1,64}$`)
+	versionNum = regexp.MustCompile(`^[0-9]+\.[0-9]+\.[0-9]+$`)
+	templateRe = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]*$`)
+	packageRe  = regexp.MustCompile(`^[a-z0-9][a-z0-9+.:=~-]*$`)
+)
+
+// DefaultPath is where corral looks for its config.
+func DefaultPath() string {
+	if p := os.Getenv("CORRAL_CONFIG"); p != "" {
+		return p
+	}
+	return filepath.Join(configHome(), "corral", "corral.yaml")
+}
+
+func configHome() string {
+	if d := os.Getenv("XDG_CONFIG_HOME"); d != "" {
+		return d
+	}
+	home, _ := os.UserHomeDir()
+	return filepath.Join(home, ".config")
+}
+
+func stateHome() string {
+	if d := os.Getenv("XDG_STATE_HOME"); d != "" {
+		return d
+	}
+	home, _ := os.UserHomeDir()
+	return filepath.Join(home, ".local", "state")
+}
+
+// Load reads, fills in defaults and checks a config file.
+func Load(path string) (*Config, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("no config at %s. Run `corral init` to write one, or pass --config", path)
+		}
+		return nil, err
+	}
+	cfg, err := Parse(data)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	// Resolve aliases, but keep copies of the same YAML independent. Include
+	// the state root so switching keys and locks cannot adopt an old fleet.
+	absolute, err := filepath.Abs(path)
+	if err != nil {
+		return nil, err
+	}
+	cfg.Path, err = filepath.EvalSymlinks(absolute)
+	if err != nil {
+		return nil, err
+	}
+	root := cfg.Host.StateDir
+	if !filepath.IsAbs(root) {
+		root = filepath.Join(filepath.Dir(cfg.Path), root)
+	}
+	root = filepath.Clean(root)
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return nil, err
+	}
+	sum := sha256.Sum256([]byte(cfg.Path + "\x00" + root + "\x00" + cfg.ID))
+	cfg.Lima.Owner = fmt.Sprintf("%x", sum)
+	short := cfg.Lima.Owner[:16]
+	cfg.Host.StateDir = filepath.Join(root, short)
+	// Lima puts Unix sockets below the instance directory. Keep paths short
+	// even when the state root is deep.
+	cfg.Lima.Home = filepath.Join(home, ".corral", short)
+	return cfg, nil
+}
+
+// Parse reads a config from YAML, fills in defaults and checks it.
+func Parse(data []byte) (*Config, error) {
+	var cfg Config
+	dec := yaml.NewDecoder(strings.NewReader(string(data)))
+	dec.KnownFields(true)
+	if err := dec.Decode(&cfg); err != nil && !errors.Is(err, io.EOF) {
+		return nil, err
+	}
+	cfg.applyDefaults()
+	if err := cfg.Validate(); err != nil {
+		return nil, err
+	}
+	return &cfg, nil
+}
+
+// GuestArch is the CPU architecture of VMs on this host, in GitHub runner terms.
+func GuestArch() string {
+	if runtime.GOARCH == "arm64" {
+		return "arm64"
+	}
+	return "x64"
+}
+
+func (c *Config) applyDefaults() {
+	if c.Host.Name == "" {
+		h, _ := os.Hostname()
+		h = strings.ToLower(strings.SplitN(h, ".", 2)[0])
+		h = regexp.MustCompile(`[^a-z0-9-]`).ReplaceAllString(h, "-")
+		h = strings.Trim(h, "-")
+		if len(h) > 31 {
+			h = h[:31]
+		}
+		if h == "" {
+			h = "host"
+		}
+		c.Host.Name = h
+	}
+	if c.Host.ReserveMemory == 0 {
+		c.Host.ReserveMemory = 2 * GiB
+	}
+	if c.Host.MaxCPUPercent == 0 {
+		c.Host.MaxCPUPercent = 75
+	}
+	if c.Host.Interval == 0 {
+		c.Host.Interval = Duration(15 * time.Second)
+	}
+	if c.Host.StateDir == "" {
+		c.Host.StateDir = filepath.Join(stateHome(), "corral")
+	}
+	c.Host.StateDir = ExpandHome(c.Host.StateDir)
+	if c.Lima.Limactl == "" {
+		c.Lima.Limactl = "limactl"
+	}
+	if c.Lima.Template == "" {
+		c.Lima.Template = "ubuntu-24.04"
+	}
+	if len(c.Lima.DNS) == 0 {
+		c.Lima.DNS = []string{"1.1.1.1", "8.8.8.8"}
+	}
+	if c.Lima.StartTimeout == 0 {
+		c.Lima.StartTimeout = Duration(30 * time.Minute)
+	}
+	if c.GitHub.APIURL == "" {
+		c.GitHub.APIURL = "https://api.github.com"
+	}
+	c.GitHub.APIURL = strings.TrimRight(c.GitHub.APIURL, "/")
+	if c.GitHub.TokenEnv == "" {
+		c.GitHub.TokenEnv = "GITHUB_TOKEN"
+	}
+	if len(c.GitHub.TokenCommand) == 0 {
+		c.GitHub.TokenCommand = []string{"gh", "auth", "token"}
+	}
+	for i := range c.Pools {
+		p := &c.Pools[i]
+		if p.Slots == 0 {
+			p.Slots = 1
+		}
+		if p.CPUs == 0 {
+			p.CPUs = 2
+		}
+		if p.Memory == 0 {
+			p.Memory = 4 * GiB
+		}
+		if p.Disk == 0 {
+			p.Disk = 40 * GiB
+		}
+		if p.Template == "" {
+			p.Template = c.Lima.Template
+		}
+		if p.Egress == "" {
+			p.Egress = EgressInternet
+		}
+		if p.IdleTimeout == 0 {
+			p.IdleTimeout = Duration(10 * time.Minute)
+		}
+		if p.ScaleDown == "" {
+			p.ScaleDown = ScaleDownStop
+		}
+		if p.Kind == KindRunner && p.Runner != nil {
+			if p.Runner.Group == 0 {
+				p.Runner.Group = 1
+			}
+			if p.Runner.Version == "" {
+				p.Runner.Version = "latest"
+			}
+			if p.Runner.Recycle == "" {
+				p.Runner.Recycle = RecycleSlot
+			}
+			p.Runner.Labels = withDefaultLabels(p.Runner.Labels)
+		}
+		if p.Kind == KindBuildbox {
+			if p.Buildbox == nil {
+				p.Buildbox = &BuildboxSpec{}
+			}
+			if p.Buildbox.Listen == "" {
+				p.Buildbox.Listen = "127.0.0.1"
+			}
+			if p.Buildbox.Port == 0 {
+				p.Buildbox.Port = 2222
+			}
+		}
+	}
+	if c.Remote.Local == nil {
+		t := true
+		c.Remote.Local = &t
+	}
+	if c.Remote.Fallback == "" {
+		c.Remote.Fallback = "fail"
+	}
+	if c.Remote.Timeout == 0 {
+		c.Remote.Timeout = Duration(10 * time.Minute)
+	}
+	for i := range c.Remote.Targets {
+		t := &c.Remote.Targets[i]
+		if t.User == "" {
+			t.User = "builder"
+		}
+		if t.Name == "" {
+			t.Name = t.Address
+		}
+	}
+}
+
+func withDefaultLabels(labels []string) []string {
+	want := []string{"self-hosted", "linux", GuestArch()}
+	have := map[string]bool{}
+	for _, l := range labels {
+		have[strings.ToLower(l)] = true
+	}
+	out := []string{}
+	for _, l := range want {
+		if !have[l] {
+			out = append(out, l)
+		}
+	}
+	return append(out, labels...)
+}
+
+// Validate checks the config and names every problem it finds.
+func (c *Config) Validate() error {
+	var errs []string
+	add := func(format string, args ...any) { errs = append(errs, fmt.Sprintf(format, args...)) }
+
+	if !hostName.MatchString(c.Host.Name) {
+		add("host.name %q must be letters, digits and dashes, at most 31 characters", c.Host.Name)
+	}
+	if c.Host.MaxCPUPercent < 0 || c.Host.MaxCPUPercent > 100 {
+		add("host.max_cpu_percent must be between 0 and 100")
+	}
+	if c.Host.IdleSeconds < 0 {
+		add("host.idle_seconds must not be negative")
+	}
+	if c.Host.IdleSeconds > 0 && runtime.GOOS != "darwin" {
+		add("host.idle_seconds works only on macOS; set it to 0 on %s", runtime.GOOS)
+	}
+	if c.Host.Interval.D() < 5*time.Second {
+		add("host.interval must be at least 5s")
+	}
+	if !templateRe.MatchString(c.Lima.Template) {
+		add("lima.template %q is not a Lima template name such as ubuntu-24.04", c.Lima.Template)
+	}
+	switch c.Lima.VMType {
+	case "", "vz", "qemu", "krunkit":
+	default:
+		add("lima.vm_type must be vz, qemu, krunkit or empty, not %q", c.Lima.VMType)
+	}
+	for _, d := range c.Lima.DNS {
+		if net.ParseIP(d) == nil {
+			add("lima.dns entry %q is not an IP address", d)
+		}
+	}
+
+	seen := map[string]bool{}
+	ports := map[string]string{}
+	for i, p := range c.Pools {
+		where := fmt.Sprintf("pools[%d]", i)
+		if p.Name != "" {
+			where = fmt.Sprintf("pool %q", p.Name)
+		}
+		if !poolName.MatchString(p.Name) {
+			add("%s: name must start with a letter and use only lowercase letters and digits, at most 16", where)
+		}
+		if seen[p.Name] {
+			add("%s: two pools have this name", where)
+		}
+		seen[p.Name] = true
+		if p.VMs.Min < 0 || p.VMs.Max < p.VMs.Min {
+			add("%s: vms.min must be 0 or more and vms.max at least vms.min", where)
+		}
+		if p.VMs.Max > 50 {
+			add("%s: vms.max above 50 is not supported", where)
+		}
+		if p.Slots < 1 || p.Slots > 32 {
+			add("%s: slots must be between 1 and 32", where)
+		}
+		if p.CPUs < 1 {
+			add("%s: cpus must be at least 1", where)
+		}
+		if p.Memory < 1*GiB {
+			add("%s: memory must be at least 1GiB", where)
+		}
+		if p.Disk < 10*GiB {
+			add("%s: disk must be at least 10GiB", where)
+		}
+		if !templateRe.MatchString(p.Template) {
+			add("%s: template %q is not a Lima template name", where, p.Template)
+		}
+		if p.Egress != EgressInternet && p.Egress != EgressOpen {
+			add("%s: egress must be internet or open", where)
+		}
+		if p.ScaleDown != ScaleDownStop && p.ScaleDown != ScaleDownDelete {
+			add("%s: scale_down must be stop or delete", where)
+		}
+		for _, pkg := range p.Packages {
+			if !packageRe.MatchString(pkg) {
+				add("%s: package %q is not a valid package name", where, pkg)
+			}
+		}
+		switch p.Kind {
+		case KindRunner:
+			if p.Buildbox != nil {
+				add("%s: a runner pool must not have a buildbox section", where)
+			}
+			if p.Runner == nil {
+				add("%s: a runner pool needs a runner section with repo or org", where)
+				continue
+			}
+			r := p.Runner
+			if (r.Repo == "") == (r.Org == "") {
+				add("%s: runner needs exactly one of repo or org", where)
+			}
+			if r.Repo != "" && !repoName.MatchString(r.Repo) {
+				add("%s: runner.repo %q must be owner/name", where, r.Repo)
+			}
+			if r.Org != "" && !ownerName.MatchString(r.Org) {
+				add("%s: runner.org %q is not a GitHub organization name", where, r.Org)
+			}
+			if r.Org != "" && len(r.Repos) == 0 {
+				add("%s: runner.repos must list the repositories whose jobs this pool serves", where)
+			}
+			if r.Repo != "" && len(r.Repos) > 0 {
+				add("%s: runner.repos is only for org pools", where)
+			}
+			for _, rp := range r.Repos {
+				full := rp
+				if !strings.Contains(rp, "/") {
+					full = r.Org + "/" + rp
+				}
+				if !repoName.MatchString(full) {
+					add("%s: runner.repos entry %q is not a repository name", where, rp)
+				}
+			}
+			for _, l := range r.Labels {
+				if !labelName.MatchString(l) {
+					add("%s: label %q may use only letters, digits and _.:-", where, l)
+				}
+			}
+			if len(r.Labels) > 100 {
+				add("%s: GitHub allows at most 100 labels", where)
+			}
+			if r.Version != "latest" && !versionNum.MatchString(r.Version) {
+				add("%s: runner.version must be latest or a version such as 2.330.0", where)
+			}
+			if r.Recycle != RecycleSlot && r.Recycle != RecycleVM {
+				add("%s: runner.recycle must be slot or vm", where)
+			}
+			if r.Recycle == RecycleVM && p.Slots != 1 {
+				add("%s: runner.recycle vm throws the VM away after each job, so slots must be 1", where)
+			}
+			if r.Group < 1 {
+				add("%s: runner.group must be a runner group ID, 1 is the default group", where)
+			}
+		case KindBuildbox:
+			if p.Runner != nil {
+				add("%s: a buildbox pool must not have a runner section", where)
+			}
+			b := p.Buildbox
+			if net.ParseIP(b.Listen) == nil {
+				add("%s: buildbox.listen %q must be an IP address", where, b.Listen)
+			}
+			if b.Port < 1024 || b.Port+p.VMs.Max > 65535 {
+				add("%s: buildbox.port must leave room for one port per VM between 1024 and 65535", where)
+			}
+			for n := 0; n < max(p.VMs.Max, 1); n++ {
+				key := b.Listen + ":" + strconv.Itoa(b.Port+n)
+				if other, ok := ports[key]; ok && other != p.Name {
+					add("%s: port %s is also used by pool %q", where, key, other)
+				}
+				ports[key] = p.Name
+			}
+		default:
+			add("%s: kind must be runner or buildbox, not %q", where, p.Kind)
+		}
+	}
+	if c.Remote.Fallback != "fail" && c.Remote.Fallback != "local" {
+		add("remote.fallback must be fail or local")
+	}
+	for i, t := range c.Remote.Targets {
+		if _, _, err := net.SplitHostPort(t.Address); err != nil {
+			add("remote.targets[%d]: address %q must be host:port", i, t.Address)
+		}
+		if t.HostKey == "" {
+			add("remote.targets[%d]: host_key is required; copy it from `corral targets` on that host", i)
+		}
+	}
+	if len(errs) > 0 {
+		sort.Strings(errs)
+		return errors.New("config is not valid:\n  - " + strings.Join(errs, "\n  - "))
+	}
+	return nil
+}
+
+// Pool returns the pool with this name.
+func (c *Config) Pool(name string) (*Pool, bool) {
+	for i := range c.Pools {
+		if c.Pools[i].Name == name {
+			return &c.Pools[i], true
+		}
+	}
+	return nil, false
+}
+
+// ExpandHome replaces a leading ~/ with the home directory.
+func ExpandHome(p string) string {
+	if p == "~" || strings.HasPrefix(p, "~/") {
+		home, _ := os.UserHomeDir()
+		return filepath.Join(home, strings.TrimPrefix(p, "~"))
+	}
+	return p
+}
+
+// Scope returns where runners of this pool register: "repos/o/r" or "orgs/o".
+func (r *RunnerSpec) Scope() string {
+	if r.Org != "" {
+		return "orgs/" + r.Org
+	}
+	return "repos/" + r.Repo
+}
+
+// QueueRepos returns the owner/name repositories whose queues drive scaling.
+func (r *RunnerSpec) QueueRepos() []string {
+	if r.Repo != "" {
+		return []string{r.Repo}
+	}
+	out := make([]string, 0, len(r.Repos))
+	for _, rp := range r.Repos {
+		if !strings.Contains(rp, "/") {
+			rp = r.Org + "/" + rp
+		}
+		out = append(out, rp)
+	}
+	return out
+}

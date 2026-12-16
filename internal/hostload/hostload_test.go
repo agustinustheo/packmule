@@ -1,0 +1,106 @@
+package hostload
+
+import (
+	"bufio"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/agustinustheo/corral/internal/config"
+)
+
+func TestParseProcStat(t *testing.T) {
+	ct, err := parseProcStat("cpu  100 0 50 800 50 0 0 0 30 0\ncpu0 1 2 3\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ct.total != 1000 || ct.busy != 150 {
+		t.Fatalf("got %+v; guest time must not count twice and idle and iowait are not busy", ct)
+	}
+	if _, err := parseProcStat("intr 1 2 3"); err == nil {
+		t.Fatal("a file without a cpu line must fail")
+	}
+}
+
+func TestParsePIDStat(t *testing.T) {
+	line := "1234 (qemu-system-x86) S 1 2 3 4 5 6 7 8 9 10 250 50 0 0 20 0"
+	if got := parsePIDStat(line); got != 300 {
+		t.Fatalf("utime+stime = %d, want 300", got)
+	}
+	if got := parsePIDStat("1 (odd) name) S 1 2 3 4 5 6 7 8 9 10 7 3 0"); got != 10 {
+		t.Fatalf("a process name with a parenthesis gave %d", got)
+	}
+}
+
+func TestParseMeminfo(t *testing.T) {
+	v, err := parseMeminfo(bufio.NewScanner(strings.NewReader("MemTotal: 16000000 kB\nMemAvailable:    2048 kB\n")))
+	if err != nil || v != 2048*1024 {
+		t.Fatalf("%d %v", v, err)
+	}
+}
+
+func TestParseTop(t *testing.T) {
+	out := "CPU usage: 50.0% user, 10.0% sys, 40.0% idle\n...\nCPU usage: 5.5% user, 2.5% sys, 92.0% idle\n"
+	v, err := parseTop(out)
+	if err != nil || v != 8 {
+		t.Fatalf("top gives %.1f %v; the second sample counts", v, err)
+	}
+}
+
+func TestParseVMStat(t *testing.T) {
+	out := `Mach Virtual Memory Statistics: (page size of 16384 bytes)
+Pages free:                               1000.
+Pages active:                           100000.
+Pages inactive:                           2000.
+Pages speculative:                         500.
+Pages purgeable:                           300.
+`
+	v, err := parseVMStat(out)
+	if err != nil || v != 3500*16384 {
+		t.Fatalf("%d %v", v, err)
+	}
+}
+
+func TestParseIdle(t *testing.T) {
+	d, ok := parseIdle(`    |   "HIDIdleTime" = 125000000000`)
+	if !ok || d != 125*time.Second {
+		t.Fatalf("%v %v", d, ok)
+	}
+	if _, ok := parseIdle("nothing"); ok {
+		t.Fatal("missing idle time must be unknown")
+	}
+}
+
+func TestParseVMCPU(t *testing.T) {
+	out := " 200.0 /System/Library/Frameworks/Virtualization.framework/Versions/A/XPCServices/com.apple.Virtualization.VirtualMachine.xpc/Contents/MacOS/com.apple.Virtualization.VirtualMachine\n 50.0 /Applications/Safari.app\n"
+	if v := parseVMCPU(out, 8); v != 25 {
+		t.Fatalf("VM CPU = %.1f, want 25 (200%% of 8 cores)", v)
+	}
+}
+
+func TestDecide(t *testing.T) {
+	h := config.Host{ReserveMemory: 2 * config.GiB, MaxCPUPercent: 50}
+	ok := Load{CPUPercent: 70, VMCPUPercent: 40, MemAvailable: int64(4 * config.GiB)}
+	if v := Decide(ok, h); !v.Allow {
+		t.Fatalf("CPU used by VMs must not count against the host: %+v", v)
+	}
+	if v := Decide(Load{CPUPercent: 60, MemAvailable: int64(4 * config.GiB)}, h); v.Allow || !strings.Contains(v.Reason, "CPU") {
+		t.Fatalf("%+v", v)
+	}
+	if v := Decide(Load{MemAvailable: int64(config.GiB)}, h); v.Allow || !strings.Contains(v.Reason, "memory") {
+		t.Fatalf("%+v", v)
+	}
+	if v := Decide(Load{MemAvailable: int64(8 * config.GiB), MemPressure: "warning"}, h); v.Allow {
+		t.Fatalf("memory pressure must stop new work: %+v", v)
+	}
+	h.IdleSeconds = 600
+	if v := Decide(Load{MemAvailable: int64(8 * config.GiB), UserIdle: time.Minute, IdleKnown: true}, h); v.Allow || !v.UserActive {
+		t.Fatalf("an active owner must stop new work: %+v", v)
+	}
+	if v := Decide(Load{MemAvailable: int64(8 * config.GiB)}, h); v.Allow {
+		t.Fatalf("unknown idle time must not count as idle: %+v", v)
+	}
+	if v := Decide(Load{MemAvailable: int64(8 * config.GiB), UserIdle: time.Hour, IdleKnown: true}, h); !v.Allow {
+		t.Fatalf("%+v", v)
+	}
+}

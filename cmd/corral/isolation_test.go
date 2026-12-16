@@ -1,0 +1,134 @@
+package main
+
+import (
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/agustinustheo/corral/internal/config"
+)
+
+func TestFleetIdentity(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("HOME", dir)
+	t.Setenv("XDG_STATE_HOME", dir)
+	path := filepath.Join(dir, "a.yaml")
+	load := func(path string) *config.Config {
+		t.Helper()
+		cfg, err := config.Load(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return cfg
+	}
+	initConfig := func(flags ...string) *config.Config {
+		t.Helper()
+		if code, err := run(append([]string{"--config", path, "init"}, flags...), io.Discard, io.Discard); err != nil || code != 0 {
+			t.Fatalf("init: %d %v", code, err)
+		}
+		return load(path)
+	}
+	first := initConfig()
+	alias := filepath.Join(dir, "alias")
+	if err := os.Symlink(path, alias); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, append(data, []byte("\n# edit\n")...), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if again := load(alias); again.Lima.Home != first.Lima.Home || again.Host.StateDir != first.Host.StateDir {
+		t.Fatal("ordinary edit or symlink changed fleet")
+	}
+	copyPath := filepath.Join(dir, "b.yaml")
+	if err := os.WriteFile(copyPath, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, other := range []*config.Config{load(copyPath), initConfig("--force")} {
+		if first.Lima.Owner == other.Lima.Owner || first.Lima.Home == other.Lima.Home || first.Host.StateDir == other.Host.StateDir {
+			t.Fatal("independent configs shared fleet or state")
+		}
+	}
+}
+
+func TestLimaIsolation(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("HOME", dir)
+	t.Setenv("LIMA_HOME", filepath.Join(dir, "foreign"))
+	t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
+	logPath := filepath.Join(dir, "calls")
+	t.Setenv("CALLS", logPath)
+	write := func(path, body string) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(body), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(filepath.Join(dir, "limactl"), `#!/bin/sh
+echo "$LIMA_HOME $1" >> "$CALLS"
+if [ "$1" = list ] && [ -f "$LIMA_HOME/list" ]; then cat "$LIMA_HOME/list"; fi
+`)
+	cfgPath := filepath.Join(dir, "manual.yaml")
+	write(cfgPath, "host: {state_dir: state}\npools: [{name: build, kind: buildbox}]\n")
+	cfg, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	invoke := func(wantErr bool, args ...string) {
+		t.Helper()
+		code, err := run(append([]string{"--config", cfgPath}, args...), io.Discard, io.Discard)
+		if wantErr {
+			if code == 0 || err == nil || !strings.Contains(err.Error(), "does not belong") {
+				t.Fatalf("%v: %d %v", args, code, err)
+			}
+		} else if code != 0 || err != nil {
+			t.Fatalf("%v: %d %v", args, code, err)
+		}
+	}
+	for _, home := range []string{cfg.Lima.Home, os.Getenv("LIMA_HOME")} {
+		if err := os.MkdirAll(home, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(filepath.Join(os.Getenv("LIMA_HOME"), "list"), `{"name":"corral-build-base"}`)
+	invoke(false, "destroy", "--yes")
+	list := filepath.Join(cfg.Lima.Home, "list")
+	for _, vm := range []string{`{"name":"corral-build-base"}`, `{"name":"corral-build-1","param":{"CorralOwner":"foreign"}}`} {
+		write(list, vm)
+		invoke(true, "up")
+		invoke(true, "destroy", "--yes")
+		invoke(true, "shell", "corral-build-1")
+		invoke(true, "logs", "corral-build-1")
+	}
+	checkCalls := func(want ...string) {
+		t.Helper()
+		calls, err := os.ReadFile(logPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var actions []string
+		for _, line := range strings.Split(strings.TrimSuffix(string(calls), "\n"), "\n") {
+			action, ok := strings.CutPrefix(line, cfg.Lima.Home+" ")
+			if !ok {
+				t.Fatalf("wrong Lima home: %s", line)
+			}
+			if action != "list" {
+				actions = append(actions, action)
+			}
+		}
+		if strings.Join(actions, ",") != strings.Join(want, ",") {
+			t.Fatalf("unexpected Lima calls:\n%s", calls)
+		}
+	}
+	checkCalls()
+	write(list, fmt.Sprintf(`{"name":"corral-build-1","param":{"CorralOwner":%q}}`, cfg.Lima.Owner))
+	invoke(false, "shell", "corral-build-1")
+	invoke(false, "destroy", "--yes")
+	checkCalls("shell", "delete")
+}
