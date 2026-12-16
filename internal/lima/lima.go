@@ -229,6 +229,9 @@ func (l *Limactl) Start(ctx context.Context, name string) error {
 	if l.StartTimeout != "" {
 		args = append(args, "--timeout", l.StartTimeout)
 	}
+	wctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	go l.watchProbes(wctx, name)
 	return l.run(ctx, "starting VM "+name, append(args, name)...)
 }
 
