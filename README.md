@@ -1,10 +1,14 @@
-<p align="center">
-  <img src="assets/packmule-hero.png" width="600" alt="A mule is lifted off the ground by a cart overloaded with CI, build and VM servers.">
-</p>
+<div align="center">
 
-<h1 align="center">packmule</h1>
+<img src="assets/packmule-hero.png" width="640" alt="A mule is lifted off the ground by a cart overloaded with CI, build and VM servers.">
 
-<p align="center">
+<h1>packmule</h1>
+
+<p><b>Put your spare machines to work.</b></p>
+
+<p><a href="https://packmule.run">packmule.run</a> · <a href="https://docs.packmule.run">Docs</a> · AI agents: <a href="https://docs.packmule.run/llms.txt">llms.txt</a></p>
+
+<p>
   <a href="https://github.com/agustinustheo/packmule/actions/workflows/ci.yml"><img src="https://github.com/agustinustheo/packmule/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI status"></a>
   <a href="https://pkg.go.dev/github.com/agustinustheo/packmule"><img src="https://pkg.go.dev/badge/github.com/agustinustheo/packmule.svg" alt="Go Reference"></a>
   <img src="https://img.shields.io/github/go-mod/go-version/agustinustheo/packmule" alt="Go version">
@@ -13,8 +17,7 @@
   <img src="https://img.shields.io/badge/powered%20by-Lima%202.0%2B-00ADD8" alt="Powered by Lima 2.0+">
 </p>
 
-<p align="center"><b>Put your spare machines to work.</b><br>
-<a href="https://packmule.run">packmule.run</a> · <a href="https://docs.packmule.run">Docs</a> · AI agents: <a href="https://docs.packmule.run/llms.txt">llms.txt</a></p>
+</div>
 
 packmule is a Go CLI that turns spare Macs and Linux machines into [Lima](https://lima-vm.io)
 VM pools for two jobs:
