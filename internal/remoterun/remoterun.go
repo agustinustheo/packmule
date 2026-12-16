@@ -359,7 +359,7 @@ func commitTree(ctx context.Context, dir string, env []string, tree, base string
 // hold it, on top of HEAD.
 func stagedSnapshot(ctx context.Context, dir string) (snapshot, base string, err error) {
 	base = headOf(ctx, dir)
-	tree, err := gitOut(ctx, dir, nil, "write-tree")
+	tree, err := gitOut(ctx, dir, hookIndex(), "write-tree")
 	if err != nil {
 		return "", "", err
 	}
@@ -453,10 +453,55 @@ func snapshot(ctx context.Context, dir string, keep []string) (snap, base string
 	return snap, base, kept, nil
 }
 
+// repoEnv are variables with which Git points its commands at one repository.
+// Git sets some of them for hooks, such as a relative GIT_INDEX_FILE for
+// pre-commit. They must not reach the commands that packmule runs in other
+// repositories, such as submodules, so gitOut drops them.
+var repoEnv = []string{"GIT_INDEX_FILE", "GIT_DIR", "GIT_WORK_TREE", "GIT_PREFIX", "GIT_COMMON_DIR"}
+
+func cleanEnv() []string {
+	var out []string
+	for _, kv := range os.Environ() {
+		name, _, _ := strings.Cut(kv, "=")
+		drop := false
+		for _, r := range repoEnv {
+			if name == r {
+				drop = true
+				break
+			}
+		}
+		if !drop {
+			out = append(out, kv)
+		}
+	}
+	return out
+}
+
+// hookIndex returns the index that a pre-commit hook must check. `git commit
+// -a` and `git commit <paths>` stage into a temporary index and name it in
+// GIT_INDEX_FILE, relative to the directory the hook runs in.
+func hookIndex() []string {
+	idx := os.Getenv("GIT_INDEX_FILE")
+	if idx == "" {
+		return nil
+	}
+	if !filepath.IsAbs(idx) {
+		wd, err := os.Getwd()
+		if err != nil {
+			return nil
+		}
+		idx = filepath.Join(wd, idx)
+	}
+	if _, err := os.Stat(idx); err != nil {
+		return nil
+	}
+	return []string{"GIT_INDEX_FILE=" + idx}
+}
+
 func gitOut(ctx context.Context, dir string, env []string, args ...string) (string, error) {
 	c := exec.CommandContext(ctx, "git", args...)
 	c.Dir = dir
-	c.Env = append(os.Environ(), env...)
+	c.Env = append(cleanEnv(), env...)
 	var stderr bytes.Buffer
 	c.Stderr = &stderr
 	out, err := c.Output()

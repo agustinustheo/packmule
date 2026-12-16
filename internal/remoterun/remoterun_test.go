@@ -491,3 +491,49 @@ func TestRunUsesNvmrc(t *testing.T) {
 		t.Fatalf("COREPACK_ENABLE_DOWNLOAD_PROMPT in the setup: %q", p)
 	}
 }
+
+// A pre-commit hook runs with GIT_INDEX_FILE=.git/index, relative to the root
+// of the checkout. It must not break the submodules, whose .git is a file.
+func TestRunStagedFromHookWithSubmodule(t *testing.T) {
+	sshPath := setupFakeBox(t)
+	lib := newRepo(t)
+	repo := newRepo(t)
+	git(t, repo, "-c", "protocol.file.allow=always", "submodule", "add", "-q", lib, "lib")
+	git(t, repo, "commit", "-q", "-m", "add lib")
+	write(t, filepath.Join(repo, "a.txt"), "staged\n")
+	git(t, repo, "add", "a.txt")
+	t.Chdir(repo)
+	t.Setenv("GIT_INDEX_FILE", ".git/index")
+	t.Setenv("GIT_PREFIX", "")
+	for _, staged := range []bool{true, false} {
+		code, out, e, err := runWith(t, sshPath, repo, func(o *Options) { o.Staged = staged }, "cat", "a.txt", "lib/a.txt")
+		if err != nil || code != 0 {
+			t.Fatalf("staged=%v: %d %v\n%s", staged, code, err, e)
+		}
+		if !strings.Contains(out, "staged\none\n") {
+			t.Fatalf("staged=%v: %q", staged, out)
+		}
+	}
+}
+
+// git commit -a stages into a temporary index and names it in GIT_INDEX_FILE.
+func TestRunStagedUsesHookIndex(t *testing.T) {
+	sshPath := setupFakeBox(t)
+	repo := newRepo(t)
+	write(t, filepath.Join(repo, "a.txt"), "commit -a\n")
+	tmpIndex := filepath.Join(repo, ".git", "next-index")
+	data, _ := os.ReadFile(filepath.Join(repo, ".git", "index"))
+	os.WriteFile(tmpIndex, data, 0o644)
+	c := exec.Command("git", "add", "a.txt")
+	c.Dir = repo
+	c.Env = append(os.Environ(), "GIT_INDEX_FILE="+tmpIndex, "GIT_CONFIG_GLOBAL=/dev/null")
+	if out, err := c.CombinedOutput(); err != nil {
+		t.Fatalf("%v %s", err, out)
+	}
+	t.Chdir(repo)
+	t.Setenv("GIT_INDEX_FILE", ".git/next-index")
+	code, out, e, err := runWith(t, sshPath, repo, func(o *Options) { o.Staged = true }, "cat", "a.txt")
+	if err != nil || code != 0 || strings.TrimSpace(out) != "commit -a" {
+		t.Fatalf("%d %v %q\n%s", code, err, out, e)
+	}
+}
