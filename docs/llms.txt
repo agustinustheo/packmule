@@ -1,0 +1,31 @@
+# packmule
+
+> packmule is a Go CLI that turns spare Macs and Linux machines into pools of
+> Lima VMs. It runs single-use (JIT) GitHub Actions runners that scale with the
+> job queue, and remote build boxes that run a command on a snapshot of a Git
+> checkout. Both back off when the host is busy.
+
+Agents: the full documentation is one Markdown file, https://docs.packmule.run/llms-full.txt
+(the same text is at https://docs.packmule.run/index.md). Read it before you
+change a packmule config or run packmule commands. Source:
+https://github.com/agustinustheo/packmule
+
+## Rules for agents
+
+- The config is `~/.config/packmule/packmule.yaml` (or `$PACKMULE_CONFIG`, or `--config FILE`).
+- Run `packmule doctor` first. It checks Lima, KVM or Virtualization, keys, ports and GitHub access.
+- `packmule status --json` gives machine-readable pool, VM and slot state.
+- `packmule run -- CMD...` runs CMD in a build box on a snapshot of the current checkout, including uncommitted and untracked files. Use `--target NAME` to pick a box and `--fallback fail` so that nothing runs locally.
+- `packmule destroy` deletes VMs and base images. Ask the user before you run it.
+- A runner VM takes one job and is then wiped. Do not keep state in it.
+- The first base image build downloads an OS image and can take many minutes. Do not kill it early.
+
+## Docs
+
+- [Full documentation (Markdown)](https://docs.packmule.run/llms-full.txt): install, quick start, commands, config reference, runners, coordinator and routing, build boxes, security, troubleshooting, limits, FAQ.
+- [Human documentation (HTML)](https://docs.packmule.run/)
+
+## Optional
+
+- [Routing action](https://github.com/agustinustheo/packmule/blob/main/route/action.yml): GitHub composite action that reserves a coordinated packmule runner and falls back to cloud runners.
+- [License: Apache 2.0](https://github.com/agustinustheo/packmule/blob/main/LICENSE)

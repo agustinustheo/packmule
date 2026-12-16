@@ -6,3 +6,6 @@
 *.pem
 *.key
 *.log
+site/public/
+site/node_modules/
+site/.cloudflare/

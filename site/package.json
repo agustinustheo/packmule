@@ -1,0 +1,12 @@
+{
+  "name": "packmule-docs",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "bash ../scripts/build-docs.sh",
+    "deploy": "bash ../scripts/build-docs.sh && cf deploy public"
+  },
+  "devDependencies": {
+    "cf": "1.1.0"
+  }
+}

@@ -1,10 +1,16 @@
 <h1 align="center">packmule</h1>
 
 <p align="center">
+  <img src="assets/packmule-hero.png" width="600" alt="A cart overloaded with CI, build and VM servers tips backward, lifting the harnessed mule off the ground.">
+</p>
+
+<p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache%202.0-blue" alt="License: Apache 2.0"></a>
   <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Linux-black" alt="macOS and Linux">
   <img src="https://img.shields.io/badge/powered%20by-Lima%202.0%2B-00ADD8" alt="Powered by Lima 2.0+">
 </p>
+
+<p align="center"><a href="https://docs.packmule.run">docs.packmule.run</a> · AI agents: <a href="https://docs.packmule.run/llms.txt">llms.txt</a></p>
 
 <p align="center"><b>Put your spare home and agent machines to work. Dynamic Lima VM pools for GitHub Actions and remote builds—no Kubernetes required.</b></p>
 
@@ -596,6 +602,13 @@ are needed.
 The guest side is two shell scripts in `internal/guest`: `packmule-guest` (root,
 manages slots and settings) and `packmule-worker` (runs build jobs). packmule
 installs them into each VM and updates them when they change.
+
+The docs site at [docs.packmule.run](https://docs.packmule.run) is a static
+Cloudflare Worker. `docs/` holds the HTML page, `llms.txt` and the images.
+`scripts/build-docs.sh` copies them to `site/public` and adds `index.md` and
+`llms-full.txt` from this README. Keep the README snapshot in
+`docs/index.html` and `docs/assets` in step by hand. To deploy, run
+`npm install` and `npm run deploy` in `site/`, logged in with `cf auth login`.
 
 ## FAQ
 
