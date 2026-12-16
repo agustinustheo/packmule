@@ -42,6 +42,7 @@
     .pager small { display: block; font: .75rem monospace; }
     .pager .next { text-align: right; margin-left: auto; }
     #loading { position: fixed; inset: 0; background: var(--paper); display: grid; place-items: center; z-index: 9; transition: opacity .35s; }
+    #loading[hidden] { display: none; }
     #loading div { text-align: center; }
     #loading img { width: min(60vw, 16rem); animation: trot .45s ease-in-out infinite alternate; }
     #loading p { font: bold 1rem monospace; margin: .6rem 0 0; }
@@ -67,11 +68,14 @@
     // The loading mule shows once per browser session, for about a second.
     (() => {
       const el = document.getElementById("loading");
-      if (sessionStorage.getItem("loading-mule")) return;
-      sessionStorage.setItem("loading-mule", "1");
+      let seen = true;
+      try { seen = sessionStorage.getItem("loading-mule") === "1"; sessionStorage.setItem("loading-mule", "1"); } catch {}
+      if (seen) return;
       el.hidden = false;
       const start = Date.now();
-      addEventListener("load", () => setTimeout(() => el.classList.add("done"), Math.max(0, 1100 - (Date.now() - start))));
+      const done = () => el.classList.add("done");
+      addEventListener("load", () => setTimeout(done, Math.max(0, 1100 - (Date.now() - start))));
+      setTimeout(done, 3000); // never keep the page hidden for long, even if something fails to load
     })();
   </script>
   <header>
