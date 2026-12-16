@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/agustinustheo/corral/internal/guest"
+	"github.com/agustinustheo/packmule/internal/guest"
 )
 
 func git(t *testing.T, dir string, args ...string) string {
@@ -136,7 +136,7 @@ func setupFakeBox(t *testing.T) (sshPath string) {
 		t.Skip("setsid is not installed")
 	}
 	dir := t.TempDir()
-	worker := filepath.Join(dir, "corral-worker")
+	worker := filepath.Join(dir, "packmule-worker")
 	write(t, worker, guest.WorkerScript())
 	os.Chmod(worker, 0o755)
 	home := filepath.Join(dir, "home")
@@ -181,12 +181,12 @@ func TestRunSendsSnapshotAndCommand(t *testing.T) {
 	if code != 3 {
 		t.Fatalf("exit code = %d, want the command's 3\nstderr: %s", code, errOut)
 	}
-	for _, want := range []string{"/corral/worktrees/", "/sub/dir\n", "uncommitted\nu\n", "M  a.txt", "A  sub/dir/untracked.txt", "it's 42"} {
+	for _, want := range []string{"/packmule/worktrees/", "/sub/dir\n", "uncommitted\nu\n", "M  a.txt", "A  sub/dir/untracked.txt", "it's 42"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("stdout lacks %q:\n%s", want, out)
 		}
 	}
-	if strings.Contains(errOut, "__CORRAL_STARTED_") {
+	if strings.Contains(errOut, "__PACKMULE_STARTED_") {
 		t.Errorf("the start marker leaked to stderr:\n%s", errOut)
 	}
 }
@@ -239,5 +239,17 @@ func TestRunFallsBackToLocal(t *testing.T) {
 	})
 	if err != nil || code != 4 || !strings.Contains(stdout.String(), "local") {
 		t.Fatalf("code %d err %v out %q err %q", code, err, stdout.String(), stderr.String())
+	}
+}
+
+func TestTargetPins(t *testing.T) {
+	a := Target{Host: "127.0.0.1", Port: 2222, HostKey: "ssh-ed25519 AAAA"}
+	b := a
+	b.HostKey = "ssh-ed25519 BBBB"
+	if strings.Join(sshArgs(a, "known"), " ") == strings.Join(sshArgs(b, "known"), " ") {
+		t.Fatal("distinct pins at the same endpoint use identical SSH options")
+	}
+	if !strings.Contains(firstLine([]byte("@@@@@\nHost key verification failed.\n"), nil), "host key verification failed") {
+		t.Fatal("missing host key diagnostic")
 	}
 }

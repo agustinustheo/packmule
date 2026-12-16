@@ -7,18 +7,19 @@ import (
 	"io"
 	"log"
 	"os"
+	"reflect"
 	"sort"
 	"strconv"
 	"strings"
 	"text/tabwriter"
 	"time"
 
-	"github.com/agustinustheo/corral/internal/config"
-	"github.com/agustinustheo/corral/internal/fleet"
-	"github.com/agustinustheo/corral/internal/guest"
-	"github.com/agustinustheo/corral/internal/lima"
-	"github.com/agustinustheo/corral/internal/state"
-	"github.com/agustinustheo/corral/internal/vmspec"
+	"github.com/agustinustheo/packmule/internal/config"
+	"github.com/agustinustheo/packmule/internal/fleet"
+	"github.com/agustinustheo/packmule/internal/guest"
+	"github.com/agustinustheo/packmule/internal/lima"
+	"github.com/agustinustheo/packmule/internal/state"
+	"github.com/agustinustheo/packmule/internal/vmspec"
 )
 
 func (a *app) logger() *log.Logger {
@@ -52,7 +53,7 @@ func (a *app) converge(ctx context.Context, cfg *config.Config, verbose bool) er
 		}
 		if !changed {
 			if !res.Verdict.Allow {
-				fmt.Fprintf(a.stderr, "corral: this host takes no new work now (%s). New VMs and runners start when that changes, if the agent runs.\n", res.Verdict.Reason)
+				fmt.Fprintf(a.stderr, "packmule: this host takes no new work now (%s). New VMs and runners start when that changes, if the agent runs.\n", res.Verdict.Reason)
 			}
 			return nil
 		}
@@ -62,7 +63,7 @@ func (a *app) converge(ctx context.Context, cfg *config.Config, verbose bool) er
 
 func (a *app) refuseIfAgent(st *state.Store, what string) bool {
 	if st.AgentRunning() {
-		fmt.Fprintf(a.stderr, "corral: an agent is running on this host and %s within one interval. Watch it with `corral status`.\n", what)
+		fmt.Fprintf(a.stderr, "packmule: an agent is running on this host and %s within one interval. Watch it with `packmule status`.\n", what)
 		return true
 	}
 	return false
@@ -110,7 +111,7 @@ func (a *app) cmdAgent(ctx context.Context, args []string) (int, error) {
 		return 1, err
 	}
 	if !ok {
-		return 1, fmt.Errorf("another corral agent already runs with state directory %s", cfg.Host.StateDir)
+		return 1, fmt.Errorf("another packmule agent already runs with state directory %s", cfg.Host.StateDir)
 	}
 	defer lock.Release()
 	logger := a.logger()
@@ -122,20 +123,29 @@ func (a *app) cmdAgent(ctx context.Context, args []string) (int, error) {
 	if err != nil {
 		return 1, err
 	}
+	// Only a persistent agent can accept reservations after this pass.
+	if hasCoordinatedPools(cfg) {
+		m.Coordinator = coordinatorFor(cfg)
+	}
 	logger.Printf("agent started for host %s with %d pools; config %s", cfg.Host.Name, len(cfg.Pools), cfg.Path)
 	for {
 		if _, err := m.Pass(ctx); err != nil && ctx.Err() == nil {
 			logger.Printf("pass failed: %v", err)
 		}
-		select {
-		case <-ctx.Done():
+		if stop := waitNextPass(ctx, m, cfg.Host.Interval.D()); stop {
 			logger.Printf("agent stopping; waiting for VM actions in progress")
+			m.DrainCoordinator()
 			m.WaitIdle()
 			return 0, nil
-		case <-time.After(cfg.Host.Interval.D()):
+		}
+		// Background operations still use this config and Lima driver.
+		if m.Busy() {
+			continue
 		}
 		if fresh, err := config.Load(a.configPath); err != nil {
 			logger.Printf("config not reloaded: %v", err)
+		} else if reflect.DeepEqual(cfg, fresh) {
+			continue // Keep cached credentials across frequent heartbeats.
 		} else if fresh.Host.StateDir != cfg.Host.StateDir {
 			logger.Printf("config not reloaded: fleet identity or state directory changed; restart the agent to use it")
 		} else {
@@ -144,6 +154,54 @@ func (a *app) cmdAgent(ctx context.Context, args []string) (int, error) {
 			m.Lima = limactlFor(cfg, limaLog)
 			if hasRunnerPools(cfg) && m.GH == nil {
 				m.GH = githubFor(cfg)
+			}
+			if hasCoordinatedPools(cfg) {
+				m.Coordinator = coordinatorFor(cfg)
+			} else {
+				m.Coordinator = nil
+			}
+		}
+	}
+}
+
+func waitNextPass(ctx context.Context, m *fleet.Manager, interval time.Duration) (stop bool) {
+	if !m.HasCoordinatedPools() {
+		select {
+		case <-ctx.Done():
+			return true
+		case <-time.After(interval):
+			return false
+		}
+	}
+	if m.HasActiveCoordination() {
+		select {
+		case <-ctx.Done():
+			return true
+		case <-m.WakeCh():
+		case <-time.After(min(interval, 2*time.Second)):
+		}
+		return false
+	}
+	passTimer := time.NewTimer(interval)
+	defer passTimer.Stop()
+	hbInterval := 2 * time.Second
+	if hbInterval > interval {
+		hbInterval = interval
+	}
+	hbTicker := time.NewTicker(hbInterval)
+	defer hbTicker.Stop()
+	wakeCh := m.WakeCh()
+	for {
+		select {
+		case <-ctx.Done():
+			return true
+		case <-passTimer.C:
+			return false
+		case <-wakeCh:
+			return false
+		case <-hbTicker.C:
+			if m.HeartbeatOnly(ctx) {
+				return false
 			}
 		}
 	}
@@ -188,6 +246,9 @@ func (a *app) cmdStatus(ctx context.Context, args []string) (int, error) {
 		if p.Pinned {
 			scale = fmt.Sprintf("fixed %d", p.Min)
 		}
+		if p.Coordinated {
+			scale += " (coordinated)"
+		}
 		fmt.Fprintf(w, "%s\t%s\t%d running\t%d\t%d of %d\t%s\t%s\n", p.Name, p.Kind, p.Running, p.Slots, p.Busy, p.Capacity, scale, p.Base)
 	}
 	w.Flush()
@@ -209,7 +270,7 @@ func (a *app) cmdStatus(ctx context.Context, args []string) (int, error) {
 		w.Flush()
 	}
 	if len(rep.Strays) > 0 {
-		fmt.Fprintf(a.stdout, "\nThese corral VMs belong to no pool in the config: %s. Inspect them with LIMA_HOME=%q limactl list.\n", strings.Join(rep.Strays, ", "), cfg.Lima.Home)
+		fmt.Fprintf(a.stdout, "\nThese packmule VMs belong to no pool in the config: %s. Inspect them with LIMA_HOME=%q limactl list.\n", strings.Join(rep.Strays, ", "), cfg.Lima.Home)
 	}
 	return 0, nil
 }
@@ -296,7 +357,7 @@ func parseScale(spec string) (state.Override, bool, error) {
 
 func (a *app) cmdScale(ctx context.Context, args []string) (int, error) {
 	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" {
-		fmt.Fprint(a.stderr, `Usage: corral scale POOL=SPEC...
+		fmt.Fprint(a.stderr, `Usage: packmule scale POOL=SPEC...
 
 SPEC is one of:
   3        keep exactly 3 VMs
@@ -305,9 +366,9 @@ SPEC is one of:
   auto     go back to the vms and slots of the config
 
 Examples:
-  corral scale build=3
-  corral scale runner=2x4 build=1
-  corral scale runner=auto
+  packmule scale build=3
+  packmule scale runner=2x4 build=1
+  packmule scale runner=auto
 `)
 		return 2, nil
 	}
@@ -352,7 +413,7 @@ Examples:
 		p, _ := cfg.Pool(name)
 		eff, pinned := fleet.EffectivePool(*p, overrides[name])
 		if pinned {
-			fmt.Fprintf(a.stdout, "Pool %s: %d VMs with %d slots each, until `corral scale %s=auto`.\n", name, eff.VMs.Min, eff.Slots, name)
+			fmt.Fprintf(a.stdout, "Pool %s: %d VMs with %d slots each, until `packmule scale %s=auto`.\n", name, eff.VMs.Min, eff.Slots, name)
 		} else {
 			fmt.Fprintf(a.stdout, "Pool %s: %d to %d VMs with %d slots each.\n", name, eff.VMs.Min, eff.VMs.Max, eff.Slots)
 		}
@@ -415,7 +476,7 @@ func (a *app) cmdDown(ctx context.Context, args []string) (int, error) {
 	}
 	code, err := a.cmdScale(ctx, scaleArgs)
 	if err == nil && code == 0 {
-		fmt.Fprintf(a.stdout, "Start them again with `corral scale %s`.\n", strings.Join(withSuffix(names, "=auto"), " "))
+		fmt.Fprintf(a.stdout, "Start them again with `packmule scale %s`.\n", strings.Join(withSuffix(names, "=auto"), " "))
 	}
 	return code, err
 }
@@ -443,7 +504,7 @@ func (a *app) cmdDestroy(ctx context.Context, args []string) (int, error) {
 		return 1, err
 	}
 	if st.AgentRunning() {
-		return 1, fmt.Errorf("an agent is running and would recreate the VMs. Stop it first (`corral service uninstall` or stop the process). Nothing was deleted")
+		return 1, fmt.Errorf("an agent is running and would recreate the VMs. Stop it first (`packmule service uninstall` or stop the process). Nothing was deleted")
 	}
 	names, err := a.selectPools(cfg, fs.Args())
 	if err != nil {
@@ -491,7 +552,7 @@ func (a *app) cmdDestroy(ctx context.Context, args []string) (int, error) {
 	failed := 0
 	for _, name := range doomed {
 		if err := m.RemoveVM(ctx, name); err != nil {
-			fmt.Fprintf(a.stderr, "corral: %s: %v\n", name, err)
+			fmt.Fprintf(a.stderr, "packmule: %s: %v\n", name, err)
 			failed++
 			continue
 		}
@@ -527,7 +588,7 @@ func shellDriver(ctx context.Context, cfg *config.Config, name string) (*lima.Li
 
 func (a *app) cmdShell(ctx context.Context, args []string) (int, error) {
 	if len(args) == 0 {
-		return 2, fmt.Errorf("usage: corral shell VM [COMMAND...]")
+		return 2, fmt.Errorf("usage: packmule shell VM [COMMAND...]")
 	}
 	cfg, err := a.load()
 	if err != nil {
@@ -542,7 +603,7 @@ func (a *app) cmdShell(ctx context.Context, args []string) (int, error) {
 
 func (a *app) cmdLogs(ctx context.Context, args []string) (int, error) {
 	if len(args) == 0 || len(args) > 2 {
-		return 2, fmt.Errorf("usage: corral logs VM [SLOT]")
+		return 2, fmt.Errorf("usage: packmule logs VM [SLOT]")
 	}
 	cfg, err := a.load()
 	if err != nil {

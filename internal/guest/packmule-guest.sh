@@ -1,15 +1,15 @@
 #!/bin/bash
-# corral-guest: the part of corral that runs inside each VM, as root.
-# The host calls it through `limactl shell <vm> -- sudo corral-guest ...`.
+# packmule-guest: the part of packmule that runs inside each VM, as root.
+# The host calls it through `limactl shell <vm> -- sudo packmule-guest ...`.
 set -euo pipefail
 export LC_ALL=C
 
-etc=/etc/corral
-lib=/var/lib/corral
+etc=/etc/packmule
+lib=/var/lib/packmule
 dist=/opt/actions-runner-dist
 
 die() {
-  printf 'corral-guest: %s\n' "$*" >&2
+  printf 'packmule-guest: %s\n' "$*" >&2
   exit 1
 }
 
@@ -35,7 +35,7 @@ has_proc() {
 }
 
 builder_jobs() {
-  local dir=/home/builder/.corral/jobs count=0 f pid
+  local dir=/home/builder/.packmule/jobs count=0 f pid
   if [[ -d $dir ]]; then
     for f in "$dir"/*; do
       [[ -e $f ]] || continue
@@ -55,7 +55,7 @@ cmd_status() {
   slots=$(slot_count)
   k=$(kind)
   [[ -f $etc/paused ]] && paused=1
-  [[ -f /run/corral/ready ]] && ready=1
+  [[ -f /run/packmule/ready ]] && ready=1
   printf 'kind=%s slots=%s paused=%s ready=%s runner_version=%s version=%s settings=%s\n' "$k" "$slots" "$paused" "$ready" \
     "$(cat "$dist/version" 2>/dev/null || printf 'none')" '@VERSION@' \
     "$(tr -dc '0-9a-f' < "$etc/settings" 2>/dev/null || printf 'none')"
@@ -106,10 +106,10 @@ wipe_user() {
     usermod -aG docker "$user"
   fi
   if [[ -f $etc/sudo ]]; then
-    printf '%s ALL=(ALL) NOPASSWD:ALL\n' "$user" > "/etc/sudoers.d/corral-$user"
-    chmod 440 "/etc/sudoers.d/corral-$user"
+    printf '%s ALL=(ALL) NOPASSWD:ALL\n' "$user" > "/etc/sudoers.d/packmule-$user"
+    chmod 440 "/etc/sudoers.d/packmule-$user"
   else
-    rm -f "/etc/sudoers.d/corral-$user"
+    rm -f "/etc/sudoers.d/packmule-$user"
   fi
 }
 
@@ -245,5 +245,5 @@ case ${1:-} in
   runner-update) shift; cmd_runner_update "$@" ;;
   configure) shift; cmd_configure "$@" ;;
   version) printf '%s\n' '@VERSION@' ;;
-  *) die "usage: corral-guest status|slot-start|slot-stop|slot-log|runner-update|configure|version" ;;
+  *) die "usage: packmule-guest status|slot-start|slot-stop|slot-log|runner-update|configure|version" ;;
 esac

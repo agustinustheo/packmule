@@ -5,13 +5,13 @@ import (
 	"sort"
 	"strconv"
 
-	"github.com/agustinustheo/corral/internal/config"
-	"github.com/agustinustheo/corral/internal/hostload"
-	"github.com/agustinustheo/corral/internal/lima"
-	"github.com/agustinustheo/corral/internal/vmspec"
+	"github.com/agustinustheo/packmule/internal/config"
+	"github.com/agustinustheo/packmule/internal/hostload"
+	"github.com/agustinustheo/packmule/internal/lima"
+	"github.com/agustinustheo/packmule/internal/vmspec"
 )
 
-// VMReport is one VM in `corral status`.
+// VMReport is one VM in `packmule status`.
 type VMReport struct {
 	VMView
 	CPUs     int    `json:"cpus"`
@@ -19,27 +19,28 @@ type VMReport struct {
 	Endpoint string `json:"endpoint,omitempty"`
 }
 
-// PoolReport is one pool in `corral status`.
+// PoolReport is one pool in `packmule status`.
 type PoolReport struct {
-	Name     string     `json:"name"`
-	Kind     string     `json:"kind"`
-	Min      int        `json:"min"`
-	Max      int        `json:"max"`
-	Slots    int        `json:"slots"`
-	Pinned   bool       `json:"pinned"`
-	Base     string     `json:"base"`
-	VMs      []VMReport `json:"vms"`
-	Running  int        `json:"running"`
-	Busy     int        `json:"busy"`
-	Capacity int        `json:"capacity"`
+	Name        string     `json:"name"`
+	Kind        string     `json:"kind"`
+	Coordinated bool       `json:"coordinated,omitempty"`
+	Min         int        `json:"min"`
+	Max         int        `json:"max"`
+	Slots       int        `json:"slots"`
+	Pinned      bool       `json:"pinned"`
+	Base        string     `json:"base"`
+	VMs         []VMReport `json:"vms"`
+	Running     int        `json:"running"`
+	Busy        int        `json:"busy"`
+	Capacity    int        `json:"capacity"`
 }
 
-// Report is the whole `corral status` output.
+// Report is the whole `packmule status` output.
 type Report struct {
 	Host    string           `json:"host"`
 	Verdict hostload.Verdict `json:"verdict"`
 	Pools   []PoolReport     `json:"pools"`
-	// Strays are corral VMs whose pool is no longer in the config.
+	// Strays are packmule VMs whose pool is no longer in the config.
 	Strays []string `json:"strays,omitempty"`
 }
 
@@ -74,7 +75,7 @@ func (m *Manager) Status(ctx context.Context) (*Report, error) {
 		if err != nil {
 			return nil, err
 		}
-		pr := PoolReport{Name: pool.Name, Kind: pool.Kind, Min: pool.VMs.Min, Max: pool.VMs.Max, Slots: pool.Slots, Pinned: pinned, Base: "none"}
+		pr := PoolReport{Name: pool.Name, Kind: pool.Kind, Coordinated: pool.IsCoordinatedRunner(), Min: pool.VMs.Min, Max: pool.VMs.Max, Slots: pool.Slots, Pinned: pinned, Base: "none"}
 		vms, base := poolInstances(pool.Name, insts)
 		if base != nil {
 			pr.Base = "ready"

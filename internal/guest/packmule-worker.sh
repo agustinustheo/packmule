@@ -1,8 +1,8 @@
 #!/bin/bash
-# corral-worker: runs one `corral run` job in a build box, as the builder user.
+# packmule-worker: runs one `packmule run` job in a build box, as the builder user.
 #
-#   corral-worker init <mirror-id>...
-#   corral-worker run --checkout <id> --repo <mirror-id> --ref <ref> \
+#   packmule-worker init <mirror-id>...
+#   packmule-worker run --checkout <id> --repo <mirror-id> --ref <ref> \
 #     --snapshot <commit> --base <commit|-> --token <token> --prefix <dir> \
 #     [--subs64 <list>] [--wait <seconds>] -- <base64 command>
 #
@@ -17,16 +17,16 @@ exec 1>&2
 # The Git commands of this script must not run hooks from the checkout.
 export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null
 
-state=$HOME/corral
+state=$HOME/packmule
 mirrors=$state/mirrors
 worktrees=$state/worktrees
-jobs=$HOME/.corral/jobs
+jobs=$HOME/.packmule/jobs
 mkdir -p "$mirrors" "$worktrees" "$state/locks" "$jobs"
 
 fail() {
   local code=$1
   shift
-  printf 'corral: %s\n' "$*" >&2
+  printf 'packmule: %s\n' "$*" >&2
   exit "$code"
 }
 
@@ -47,7 +47,7 @@ if [[ ${1:-} == init ]]; then
   exit 0
 fi
 
-[[ ${1:-} == run ]] || fail 2 "usage: corral-worker init|run"
+[[ ${1:-} == run ]] || fail 2 "usage: packmule-worker init|run"
 shift
 checkout='' repo='' ref='' snapshot='' base='' token='' prefix='' subs64='' wait=60
 while [[ $# -gt 0 ]]; do
@@ -97,9 +97,9 @@ cleanup() {
 }
 trap cleanup EXIT
 
-[[ -f /etc/corral/paused ]] && fail 77 "this build box takes no new jobs now (its host is busy)."
+[[ -f /etc/packmule/paused ]] && fail 77 "this build box takes no new jobs now (its host is busy)."
 
-slots=$(tr -dc '0-9' < /etc/corral/slots 2>/dev/null || true)
+slots=$(tr -dc '0-9' < /etc/packmule/slots 2>/dev/null || true)
 [[ $slots =~ ^[1-9][0-9]*$ ]] || slots=1
 
 slot_fd=
@@ -171,10 +171,10 @@ if ! setup; then
 fi
 
 cd "$worktree${prefix:+/$prefix}" || fail 78 "directory '$prefix' does not exist in the snapshot. Nothing ran."
-printf 'corral: running on %s, slot %s.\n' "$(hostname)" "$slot"
-printf '__CORRAL_STARTED_%s__\n' "$token"
+printf 'packmule: running on %s, slot %s.\n' "$(hostname)" "$slot"
+printf '__PACKMULE_STARTED_%s__\n' "$token"
 exec 1>&3 3>&-
-export CORRAL_JOB=1
+export PACKMULE_JOB=1
 # The job runs in its own session. When the client goes away, ssh closes our
 # standard input, and the watcher stops the whole job.
 set +e

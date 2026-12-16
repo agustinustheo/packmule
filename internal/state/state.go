@@ -1,4 +1,4 @@
-// Package state keeps corral's files on the host: keys, overrides and locks.
+// Package state keeps packmule's files on the host: keys, overrides and locks.
 package state
 
 import (
@@ -34,13 +34,13 @@ func (s *Store) path(parts ...string) string {
 // ClientKey returns the path of this host's SSH client key, creating it once.
 func (s *Store) ClientKey() (string, error) {
 	p := s.path("keys", "id_ed25519")
-	return p, ensureKey(p, "corral client")
+	return p, ensureKey(p, "packmule client")
 }
 
 // HostKey returns the private and public SSH host key of a pool, creating it once.
 func (s *Store) HostKey(pool string) (private, public string, err error) {
 	p := s.path("keys", "host-"+pool)
-	if err := ensureKey(p, "corral "+pool); err != nil {
+	if err := ensureKey(p, "packmule "+pool); err != nil {
 		return "", "", err
 	}
 	priv, err := os.ReadFile(p)
@@ -106,7 +106,7 @@ type Override struct {
 // Pinned reports whether the override fixes the VM count.
 func (o Override) Pinned() bool { return o.Min != nil && o.Max != nil && *o.Min == *o.Max }
 
-// Overrides returns the overrides set with `corral scale`.
+// Overrides returns the overrides set with `packmule scale`.
 func (s *Store) Overrides() (map[string]Override, error) {
 	out := map[string]Override{}
 	b, err := os.ReadFile(s.path("overrides.json"))
@@ -180,4 +180,21 @@ func (s *Store) AgentRunning() bool {
 		return false
 	}
 	return true
+}
+
+// Locked probes an exclusive lock without creating its file or changing the PID.
+func (s *Store) Locked(name string) (bool, error) {
+	f, err := os.Open(s.path(name + ".lock"))
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	defer f.Close()
+	err = syscall.Flock(int(f.Fd()), syscall.LOCK_SH|syscall.LOCK_NB)
+	if errors.Is(err, syscall.EWOULDBLOCK) {
+		return true, nil
+	}
+	return false, err
 }

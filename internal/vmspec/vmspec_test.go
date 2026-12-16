@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/agustinustheo/corral/internal/config"
+	"github.com/agustinustheo/packmule/internal/config"
 	"gopkg.in/yaml.v3"
 )
 
@@ -26,7 +26,7 @@ pools:
     kind: runner
     vms: {min: 0, max: 2}
     docker: true
-    runner: {repo: acme/app, labels: [corral], version: 2.330.0}
+    runner: {repo: acme/app, labels: [packmule], version: 2.330.0}
 `
 
 func load(t *testing.T) *config.Config {
@@ -40,14 +40,14 @@ func load(t *testing.T) *config.Config {
 }
 
 func TestNames(t *testing.T) {
-	if got := VMName("build", 3); got != "corral-build-3" {
+	if got := VMName("build", 3); got != "packmule-build-3" {
 		t.Fatalf("VMName = %q", got)
 	}
-	pool, n, ok := ParseVMName("corral-build-12")
+	pool, n, ok := ParseVMName("packmule-build-12")
 	if !ok || pool != "build" || n != 12 {
 		t.Fatalf("ParseVMName = %q %d %v", pool, n, ok)
 	}
-	for _, bad := range []string{"corral-build-base", "corral-build-0", "build-1", "corral--1", "corral-Build-1"} {
+	for _, bad := range []string{"packmule-build-base", "packmule-build-0", "build-1", "packmule--1", "packmule-Build-1"} {
 		if _, _, ok := ParseVMName(bad); ok {
 			t.Errorf("ParseVMName(%q) accepted a name that is not a pool VM", bad)
 		}
@@ -110,7 +110,7 @@ func TestProvisionScript(t *testing.T) {
 	cfg := load(t)
 	build, _ := ProvisionScript(&cfg.Pools[0])
 	runner, _ := ProvisionScript(&cfg.Pools[1])
-	for _, want := range []string{"useradd --create-home --shell /bin/bash builder", "Port 2222", "nft -f /etc/corral/egress.nft", " python3", "user-provision.sh"} {
+	for _, want := range []string{"useradd --create-home --shell /bin/bash builder", "Port 2222", "nft -f /etc/packmule/egress.nft", " python3", "user-provision.sh"} {
 		if !strings.Contains(build, want) {
 			t.Errorf("build box script lacks %q", want)
 		}
@@ -137,7 +137,7 @@ func TestEgressOpen(t *testing.T) {
 	p := cfg.Pools[0]
 	p.Egress = config.EgressOpen
 	s, _ := ProvisionScript(&p)
-	if strings.Contains(s, "nft -f /etc/corral/egress.nft") {
+	if strings.Contains(s, "nft -f /etc/packmule/egress.nft") {
 		t.Error("egress open must not load the egress rules")
 	}
 }
@@ -168,7 +168,7 @@ func TestTemplateValidatesWithLima(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		f := filepath.Join(t.TempDir(), "corral-"+cfg.Pools[i].Name+".yaml")
+		f := filepath.Join(t.TempDir(), "packmule-"+cfg.Pools[i].Name+".yaml")
 		if err := os.WriteFile(f, body, 0o600); err != nil {
 			t.Fatal(err)
 		}

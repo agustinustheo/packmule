@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/agustinustheo/corral/internal/config"
+	"github.com/agustinustheo/packmule/internal/config"
 )
 
 func TestParseProcStat(t *testing.T) {

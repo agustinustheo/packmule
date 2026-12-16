@@ -1,0 +1,537 @@
+package fleet
+
+import (
+	"bytes"
+	"context"
+	"log"
+	"net/http/httptest"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/agustinustheo/packmule/internal/config"
+	"github.com/agustinustheo/packmule/internal/coordinator"
+	"github.com/agustinustheo/packmule/internal/github"
+	"github.com/agustinustheo/packmule/internal/hostload"
+	"github.com/agustinustheo/packmule/internal/state"
+)
+
+type coordHarness struct {
+	srv    *coordinator.Server
+	agent  *coordinator.Client
+	router *coordinator.Client
+	now    time.Time
+	mu     sync.Mutex
+}
+
+func newCoordHarness(t *testing.T) *coordHarness {
+	t.Helper()
+	h := &coordHarness{now: time.Date(2026, 2, 3, 4, 5, 6, 0, time.UTC)}
+	srv, err := coordinator.NewServer(coordinator.ServerConfig{
+		AgentToken:            "agent-tok-test",
+		RouterToken:           "router-tok-test",
+		HostTTL:               60 * time.Second,
+		DefaultReservationTTL: 5 * time.Minute,
+		MinReservationTTL:     10 * time.Second,
+		MaxReservationTTL:     15 * time.Minute,
+		Now:                   h.Now,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := httptest.NewServer(srv)
+	t.Cleanup(ts.Close)
+	h.srv = srv
+	h.agent = &coordinator.Client{BaseURL: ts.URL, Token: func(context.Context) (string, error) { return "agent-tok-test", nil }}
+	h.router = &coordinator.Client{BaseURL: ts.URL, Token: func(context.Context) (string, error) { return "router-tok-test", nil }}
+	return h
+}
+
+func (h *coordHarness) Now() time.Time {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.now
+}
+
+func (h *coordHarness) Advance(d time.Duration) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.now = h.now.Add(d)
+}
+
+func newCoordinatedManager(t *testing.T, h *coordHarness, yml string) (*Manager, *fakeLima, *fakeGitHub, *bytes.Buffer) {
+	t.Helper()
+	cfg, err := config.Parse([]byte(yml))
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := state.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	fl, gh := newFakeLima(), &fakeGitHub{}
+	var logs bytes.Buffer
+	m := &Manager{
+		Cfg:         cfg,
+		Lima:        fl,
+		GH:          gh,
+		Coordinator: h.agent,
+		Store:       st,
+		Sampler:     fixedLoad{plenty},
+		Log:         log.New(&logs, "", 0),
+		Wait:        true,
+		Now:         h.Now,
+	}
+	return m, fl, gh, &logs
+}
+
+func coordinatedYAML(coordURL string) string {
+	return `
+host: {name: host1}
+coordinator:
+  url: ` + coordURL + `
+pools:
+  - name: ci
+    kind: runner
+    vms: {min: 0, max: 2}
+    slots: 2
+    idle_timeout: 5m
+    runner:
+      repo: acme/app
+      labels: [packmule]
+      coordinated: true
+`
+}
+
+func TestCoordinatedScaleFromZeroOnlineGateAndLifecycle(t *testing.T) {
+	h := newCoordHarness(t)
+	m, fl, gh, logs := newCoordinatedManager(t, h, coordinatedYAML(h.agent.BaseURL))
+	ctx := context.Background()
+
+	// Even if GitHub has queued jobs, coordinated pool MUST NOT poll QueuedJobs or start VMs unrequested.
+	gh.queued = []github.Job{{Status: "queued", Labels: []string{"self-hosted", "packmule"}}}
+	pass(t, m)
+	if gh.queuedCalls != 0 {
+		t.Fatalf("coordinated pool must not poll QueuedJobs, got %d calls", gh.queuedCalls)
+	}
+	if len(fl.calls) != 0 || len(gh.jits) != 0 {
+		t.Fatalf("idle scale-from-zero pool must create no VMs or generic runners: lima=%v jits=%v", fl.calls, gh.jits)
+	}
+
+	// Coordinator sees 4 cold available slots.
+	st, err := h.agent.Status(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(st.Hosts) != 1 || st.Hosts[0].Pools[0].AvailableSlots != 4 || st.Hosts[0].Pools[0].WarmAvailableSlots != 0 {
+		t.Fatalf("unexpected status: %+v", st.Hosts)
+	}
+
+	// Router reserves 1 slot.
+	res, _, err := h.router.Reserve(ctx, coordinator.ReserveRequest{
+		IdempotencyKey: "run-1-job-test",
+		Repo:           "acme/app",
+		Labels:         []string{"self-hosted", "packmule"},
+		TTLSeconds:     180,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Pass 1: scales VM 1 from zero via existing planner.
+	pass(t, m)
+	joined := strings.Join(fl.calls, "|")
+	if !strings.Contains(joined, "clone packmule-ci-base packmule-ci-1") || !strings.Contains(joined, "start packmule-ci-1") {
+		t.Fatalf("expected scale from zero of packmule-ci-1, calls=%v\nlogs:\n%s", fl.calls, logs)
+	}
+
+	// Pass 2: VM 1 is ready -> registers ONE JIT runner with the unique reservation label; slot 2 stays empty.
+	// GitHub runner is still offline -> must NOT report ready yet!
+	gh.runners = []github.Runner{{ID: 1, Name: "host1-ci-1-1-pending", Status: "offline"}}
+	pass(t, m)
+	if len(gh.jits) != 1 {
+		t.Fatalf("must register exactly 1 reserved JIT runner, got %v", gh.jits)
+	}
+	if !slices.Equal(gh.jitLabels[0], []string{res.Label}) {
+		t.Fatalf("JIT labels %v missing unique reservation label %q", gh.jitLabels[0], res.Label)
+	}
+	got, err := h.router.GetReservation(ctx, res.ID)
+	if err != nil || got.State != coordinator.StateProvisioning {
+		t.Fatalf("offline runner must stay provisioning, got state=%q err=%v", got.State, err)
+	}
+
+	// GitHub marks runner online -> next pass reports ready!
+	gh.mu.Lock()
+	gh.runners = []github.Runner{{ID: 1, Name: gh.jits[0], Status: "online"}}
+	gh.mu.Unlock()
+	pass(t, m)
+	got, err = h.router.GetReservation(ctx, res.ID)
+	if err != nil || got.State != coordinator.StateReady {
+		t.Fatalf("online runner must report ready, got state=%q err=%v\nlogs:\n%s", got.State, err, logs)
+	}
+
+	// Verify capacity accounting: 1 reserved, 1 warm idle, 3 total available.
+	st, _ = h.agent.Status(ctx)
+	ps := st.Hosts[0].Pools[0]
+	if ps.AvailableSlots != 3 || ps.WarmAvailableSlots != 1 || ps.InFlightReservations != 1 || ps.BusySlots != 0 {
+		t.Fatalf("ready accounting wrong: %+v", ps)
+	}
+
+	// Job starts on slot 1 -> state becomes running, busy=1, inFlight=0, available still 3.
+	fl.mu.Lock()
+	fl.vms["packmule-ci-1"].slots[1].worker = true
+	fl.mu.Unlock()
+	pass(t, m)
+	got, _ = h.router.GetReservation(ctx, res.ID)
+	if got.State != coordinator.StateRunning {
+		t.Fatalf("expected running, got %q", got.State)
+	}
+	st, _ = h.agent.Status(ctx)
+	ps = st.Hosts[0].Pools[0]
+	if ps.AvailableSlots != 3 || ps.BusySlots != 1 || ps.InFlightReservations != 0 {
+		t.Fatalf("running accounting wrong: %+v", ps)
+	}
+
+	// Job completes -> state becomes completed, available=4, warm=2.
+	fl.mu.Lock()
+	fl.vms["packmule-ci-1"].slots[1].worker = false
+	fl.vms["packmule-ci-1"].slots[1].listener = false
+	fl.vms["packmule-ci-1"].slots[1].ran = true
+	fl.mu.Unlock()
+	pass(t, m)
+	got, _ = h.router.GetReservation(ctx, res.ID)
+	if got.State != coordinator.StateCompleted {
+		t.Fatalf("expected completed, got %q", got.State)
+	}
+	st, _ = h.agent.Status(ctx)
+	ps = st.Hosts[0].Pools[0]
+	if ps.AvailableSlots != 4 || ps.WarmAvailableSlots != 2 || ps.BusySlots != 0 {
+		t.Fatalf("completed accounting wrong: %+v", ps)
+	}
+
+	// Advance past idle_timeout (5m) -> scales back down to 0!
+	h.Advance(6 * time.Minute)
+	fl.calls = nil
+	pass(t, m)
+	if !slices.Contains(fl.calls, "stop packmule-ci-1") {
+		t.Fatalf("expected idle VM to stop, calls=%v", fl.calls)
+	}
+}
+
+func TestCoordinatedCancelCleanupAndProtectRunningJob(t *testing.T) {
+	h := newCoordHarness(t)
+	yml := `
+host: {name: host1}
+coordinator:
+  url: ` + h.agent.BaseURL + `
+pools:
+  - name: ci
+    kind: runner
+    vms: {min: 1, max: 1}
+    slots: 1
+    runner:
+      repo: acme/app
+      labels: [packmule]
+      coordinated: true
+`
+	m, fl, gh, _ := newCoordinatedManager(t, h, yml)
+	ctx := context.Background()
+
+	// Boot warm min=1 VM.
+	pass(t, m)
+	pass(t, m)
+
+	// 1) Reserve, bring online, then cancel before job starts -> must delete runner and slot-stop.
+	res1, _, err := h.router.Reserve(ctx, coordinator.ReserveRequest{
+		IdempotencyKey: "cancel-idle", Repo: "acme/app", Labels: []string{"self-hosted", "packmule"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	gh.runners = []github.Runner{{ID: 1, Status: "online"}}
+	pass(t, m)
+	if got, _ := h.router.GetReservation(ctx, res1.ID); got.State != coordinator.StateReady {
+		t.Fatalf("want ready, got %q", got.State)
+	}
+	if _, _, err := h.router.CancelReservation(ctx, res1.ID); err != nil {
+		t.Fatal(err)
+	}
+	fl.calls = nil
+	pass(t, m)
+	if !slices.Contains(gh.deleted, int64(1)) || !slices.Contains(fl.calls, "slot-stop packmule-ci-1 1") {
+		t.Fatalf("cancelled idle runner must be deleted and stopped: deleted=%v calls=%v", gh.deleted, fl.calls)
+	}
+
+	// Slot is now free again!
+	// 2) Reserve again, bring online, cancel RIGHT as GitHub rejects delete with 422 (job landed!).
+	res2, _, err := h.router.Reserve(ctx, coordinator.ReserveRequest{
+		IdempotencyKey: "cancel-race-busy", Repo: "acme/app", Labels: []string{"self-hosted", "packmule"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	gh.mu.Lock()
+	gh.runners = []github.Runner{{ID: 2, Status: "online"}}
+	gh.mu.Unlock()
+	pass(t, m)
+	if got, _ := h.router.GetReservation(ctx, res2.ID); got.State != coordinator.StateReady {
+		t.Fatalf("want ready for res2, got %q", got.State)
+	}
+	if _, _, err := h.router.CancelReservation(ctx, res2.ID); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate GitHub returning 422 Runner is busy on DeleteRunner!
+	gh.mu.Lock()
+	gh.deleteErr = map[int64]error{2: &github.APIError{Method: "DELETE", Status: 422, Message: "Runner is busy"}}
+	gh.mu.Unlock()
+	fl.calls = nil
+	pass(t, m)
+	if slices.Contains(fl.calls, "slot-stop packmule-ci-1 1") {
+		t.Fatalf("MUST NOT stop slot when GitHub reports runner busy! calls=%v", fl.calls)
+	}
+	// Now Worker appears locally -> must protect job and clear cleanupPending while BusySlots holds the slot.
+	fl.mu.Lock()
+	fl.vms["packmule-ci-1"].slots[1].worker = true
+	fl.mu.Unlock()
+	pass(t, m)
+	if slices.Contains(fl.calls, "slot-stop packmule-ci-1 1") {
+		t.Fatalf("MUST NOT stop slot with running worker! calls=%v", fl.calls)
+	}
+	st, _ := h.agent.Status(ctx)
+	if st.Hosts[0].Pools[0].BusySlots != 1 || st.Hosts[0].Pools[0].AvailableSlots != 0 {
+		t.Fatalf("running job must occupy slot: %+v", st.Hosts[0].Pools[0])
+	}
+}
+
+func TestCoordinatedSlotStartFailureFailsReservationImmediately(t *testing.T) {
+	h := newCoordHarness(t)
+	yml := `
+host: {name: host1}
+coordinator:
+  url: ` + h.agent.BaseURL + `
+pools:
+  - name: ci
+    kind: runner
+    vms: {min: 1, max: 1}
+    slots: 1
+    runner:
+      repo: acme/app
+      labels: [packmule]
+      coordinated: true
+`
+	m, fl, _, _ := newCoordinatedManager(t, h, yml)
+	ctx := context.Background()
+	pass(t, m)
+	pass(t, m)
+
+	fl.failSlot = true
+	res, _, err := h.router.Reserve(ctx, coordinator.ReserveRequest{
+		IdempotencyKey: "fail-slot", Repo: "acme/app", Labels: []string{"self-hosted", "packmule"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pass(t, m)
+	got, err := h.router.GetReservation(ctx, res.ID)
+	if err != nil || got.State != coordinator.StateFailed {
+		t.Fatalf("failed slot-start must mark reservation failed immediately, got %q %v", got.State, err)
+	}
+	// Backoff slot must report unavailable=1 so available=0.
+	st, _ := h.agent.Status(ctx)
+	if st.Hosts[0].Pools[0].AvailableSlots != 0 || st.Hosts[0].Pools[0].UnavailableSlots != 1 {
+		t.Fatalf("backoff slot must be unavailable: %+v", st.Hosts[0].Pools[0])
+	}
+}
+
+func TestPlanProtectsReservedVMsAndSkipsGenericFill(t *testing.T) {
+	pool := runnerPool(0, 2, 2)
+	pool.Runner.Coordinated = true
+
+	// Reserved VM must not be stopped even when idle past IdleTimeout or StopWhenBusy or Outdated.
+	vm := runnerVM(1, "idle", "empty")
+	vm.IdleFor = time.Hour
+	vm.Outdated = true
+	vm.Reserved = 1
+
+	plan := Decide(Input{
+		Pool:         pool,
+		Pinned:       true,
+		VMs:          []VMView{vm},
+		Queued:       1,
+		Verdict:      hostload.Verdict{Reason: "busy"},
+		StopWhenBusy: true,
+	})
+	if len(plan.Stop)+len(plan.Delete)+len(plan.Fill) != 0 {
+		t.Fatalf("reserved VM must not be stopped/deleted/filled: %+v", plan)
+	}
+
+	// Coordinated pool with empty warm VM must not produce generic Fill actions.
+	vm2 := runnerVM(1, "empty", "empty")
+	plan2 := Decide(Input{Pool: pool, VMs: []VMView{vm2}, Verdict: allow})
+	if len(plan2.Fill) != 0 {
+		t.Fatalf("coordinated pool must not fill generic runners: %+v", plan2.Fill)
+	}
+}
+
+func TestStandaloneAndCoordinatedPoolsCoexist(t *testing.T) {
+	h := newCoordHarness(t)
+	yml := `
+host: {name: host1}
+coordinator:
+  url: ` + h.agent.BaseURL + `
+pools:
+  - name: solo
+    kind: runner
+    vms: {min: 1, max: 1}
+    slots: 1
+    runner:
+      repo: acme/solo
+      labels: [solo]
+  - name: routed
+    kind: runner
+    vms: {min: 1, max: 1}
+    slots: 1
+    runner:
+      repo: acme/routed
+      labels: [routed]
+      coordinated: true
+`
+	m, _, gh, _ := newCoordinatedManager(t, h, yml)
+	pass(t, m)
+	pass(t, m)
+	// Only solo pool polls QueuedJobs (2 passes -> 2 calls, never 4).
+	if gh.queuedCalls != 2 {
+		t.Fatalf("expected 2 QueuedJobs calls (solo only), got %d", gh.queuedCalls)
+	}
+	// Only solo pool registers a generic runner.
+	if len(gh.jits) != 1 || !strings.HasPrefix(gh.jits[0], "host1-solo-") {
+		t.Fatalf("expected only solo generic runner, got %v", gh.jits)
+	}
+}
+
+func TestCoordinatedAgentRestartRecovery(t *testing.T) {
+	h := newCoordHarness(t)
+	yml := `
+host: {name: host1}
+coordinator:
+  url: ` + h.agent.BaseURL + `
+pools:
+  - name: ci
+    kind: runner
+    vms: {min: 1, max: 1}
+    slots: 1
+    runner:
+      repo: acme/app
+      labels: [packmule]
+      coordinated: true
+`
+	m1, fl, gh, _ := newCoordinatedManager(t, h, yml)
+	ctx := context.Background()
+	pass(t, m1)
+	pass(t, m1)
+
+	res, _, err := h.router.Reserve(ctx, coordinator.ReserveRequest{
+		IdempotencyKey: "restart-rec", Repo: "acme/app", Labels: []string{"self-hosted", "packmule"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	gh.runners = []github.Runner{{ID: 1, Status: "online"}}
+	pass(t, m1)
+	if got, _ := h.router.GetReservation(ctx, res.ID); got.State != coordinator.StateReady {
+		t.Fatalf("want ready before restart, got %q", got.State)
+	}
+
+	// Simulate agent restart: fresh Manager with empty in-memory reservation map, same Lima + GitHub + Coordinator.
+	m2 := &Manager{
+		Cfg:         m1.Cfg,
+		Lima:        fl,
+		GH:          gh,
+		Coordinator: h.agent,
+		Store:       m1.Store,
+		Sampler:     fixedLoad{plenty},
+		Log:         log.New(&bytes.Buffer{}, "", 0),
+		Wait:        true,
+		Now:         h.Now,
+	}
+	// Job starts right after restart.
+	fl.mu.Lock()
+	fl.vms["packmule-ci-1"].slots[1].worker = true
+	fl.mu.Unlock()
+	pass(t, m2)
+	// Wait another pass so reconciled state updates coordinator.
+	pass(t, m2)
+	if got, _ := h.router.GetReservation(ctx, res.ID); got.State != coordinator.StateRunning {
+		t.Fatalf("restarted agent must re-attach and report running, got %q", got.State)
+	}
+	if len(gh.deleted) != 0 {
+		t.Fatalf("restarted agent must not delete active runner, deleted=%v", gh.deleted)
+	}
+}
+
+func TestCoordinatorRestartDropsUndispatchedWork(t *testing.T) {
+	h := newCoordHarness(t)
+	m, _, gh, _ := newCoordinatedManager(t, h, coordinatedYAML(h.agent.BaseURL))
+	pass(t, m)
+	_, _, err := h.router.Reserve(t.Context(), coordinator.ReserveRequest{Repo: "acme/app", Labels: []string{"packmule"}, IdempotencyKey: "restart"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pass(t, m) // VM is booted, but JIT registration has not started yet.
+	m.Coordinator = newCoordHarness(t).agent
+	pass(t, m)
+	if len(gh.jits) != 0 || len(m.reservations) != 0 {
+		t.Fatalf("lost lease retained: registrations=%v reservations=%v", gh.jits, m.reservations)
+	}
+}
+
+func TestCoordinatedScalePastUnavailableSlot(t *testing.T) {
+	pool := runnerPool(0, 2, 1)
+	pool.Runner.Coordinated = true
+	for _, reason := range []string{"backoff", "unresponsive", "listener", "cleanup"} {
+		t.Run(reason, func(t *testing.T) {
+			vm := runnerVM(1, "empty")
+			switch reason {
+			case "unresponsive":
+				vm.Guest = nil
+			case "listener":
+				vm = runnerVM(1, "idle")
+			case "cleanup":
+				vm.Reserved = 1
+			}
+			p := Decide(Input{Pool: pool, VMs: []VMView{vm}, Queued: 1, Verdict: allow, InBackoff: func(string, int) bool { return reason == "backoff" }})
+			if !slices.Equal(p.Create, []int{2}) {
+				t.Fatalf("expected second VM: %+v", p)
+			}
+		})
+	}
+}
+
+func TestCoordinatedBusyBeforeGuestRefreshAndDrain(t *testing.T) {
+	h := newCoordHarness(t)
+	m, _, gh, _ := newCoordinatedManager(t, h, coordinatedYAML(h.agent.BaseURL))
+	pass(t, m)
+	cs := &coordPoolState{pool: runnerPool(0, 1, 1), views: []VMView{runnerVM(1, "empty")}}
+	lr := &localReservation{ID: "r", Pool: "ci", VM: cs.views[0].Name, Slot: 1, RunnerID: 1, State: coordinator.StateRunning, NeedsReport: true}
+	m.reservations[lr.ID] = lr
+	if !m.HasActiveCoordination() {
+		t.Fatal("unsent update must trigger fast retry")
+	}
+	r, _ := m.buildPoolReport(cs, allow, true)
+	if r.BusySlots != 1 || r.WarmIdleSlots != 0 {
+		t.Fatalf("stale guest snapshot advertised busy slot: %+v", r)
+	}
+	lr.State = coordinator.StateReady
+	lr.Cancel = true
+	cs.views[0].Guest = nil
+	m.processPoolCancellations(t.Context(), cs)
+	if lr.State != coordinator.StateReady || len(gh.deleted) != 0 {
+		t.Fatal("missing guest observation caused premature cleanup")
+	}
+	m.DrainCoordinator()
+	if _, code, _ := h.router.Reserve(t.Context(), coordinator.ReserveRequest{IdempotencyKey: "drained", Repo: "acme/app", Labels: []string{"packmule"}}); code != 409 {
+		t.Fatalf("drained host still accepts reservations: %d", code)
+	}
+}

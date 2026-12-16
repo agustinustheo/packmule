@@ -15,19 +15,19 @@ import (
 	"strings"
 	"text/template"
 
-	"github.com/agustinustheo/corral/internal/config"
-	"github.com/agustinustheo/corral/internal/hostload"
-	"github.com/agustinustheo/corral/internal/lima"
-	"github.com/agustinustheo/corral/internal/state"
-	"github.com/agustinustheo/corral/internal/vmspec"
+	"github.com/agustinustheo/packmule/internal/config"
+	"github.com/agustinustheo/packmule/internal/hostload"
+	"github.com/agustinustheo/packmule/internal/lima"
+	"github.com/agustinustheo/packmule/internal/state"
+	"github.com/agustinustheo/packmule/internal/vmspec"
 )
 
-var initTemplate = template.Must(template.New("init").Parse(`# corral config. Reference: https://github.com/agustinustheo/corral#config
+var initTemplate = template.Must(template.New("init").Parse(`# packmule config. Reference: https://github.com/agustinustheo/packmule#config
 id: "{{.ID}}"  # Keep this ID to keep managing the same VMs.
 host:
   # name: {{.Host}}          # goes into runner names; defaults to the host name
   reserve_memory: 3GiB       # no new work while less memory than this is free
-  max_cpu_percent: 75        # no new work while the host is busier than this outside corral VMs
+  max_cpu_percent: 75        # no new work while the host is busier than this outside packmule VMs
 {{- if .Mac}}
   idle_seconds: 600          # no new work until nobody touched this Mac for 10 minutes
   stop_vms_when_busy: true   # stop idle VMs while the owner uses the Mac
@@ -38,7 +38,7 @@ lima:
 
 pools:
   # Build boxes: run any command on a snapshot of your checkout with
-  # ` + "`corral run -- <command>`" + `.
+  # ` + "`packmule run -- <command>`" + `.
   - name: build
     kind: buildbox
     vms: {min: 1, max: 2}
@@ -50,11 +50,11 @@ pools:
     buildbox:
       listen: 127.0.0.1      # use a LAN or Tailscale address to share with other machines
       port: 2222
-      # authorized_keys: [~/.ssh/laptop-corral.pub]
+      # authorized_keys: [~/.ssh/laptop-packmule.pub]
     # provision: |
     #   su - builder -c 'curl -fsSL https://raw.githubusercontent.com/nvm-sh/nvm/v0.40.3/install.sh | bash'
 {{if .Repo}}
-  # GitHub Actions runners. Jobs with runs-on: [self-hosted, corral] land here.
+  # GitHub Actions runners. Jobs with runs-on: [self-hosted, packmule] land here.
   - name: runner
     kind: runner
     vms: {min: 0, max: 2}
@@ -67,7 +67,7 @@ pools:
     idle_timeout: 15m
     runner:
       repo: {{.Repo}}
-      labels: [corral]
+      labels: [packmule]
       recycle: slot          # use vm with slots: 1 to get a fresh VM for every job
 {{- else}}
   # GitHub Actions runners. Fill in the repository and uncomment this pool.
@@ -81,10 +81,10 @@ pools:
   #   docker: true
   #   runner:
   #     repo: owner/name
-  #     labels: [corral]
+  #     labels: [packmule]
 {{- end}}
 
-# Build boxes on other machines. Get the entries with ` + "`corral targets`" + ` there.
+# Build boxes on other machines. Get the entries with ` + "`packmule targets`" + ` there.
 # remote:
 #   targets: []
 #   fallback: fail           # or local: run here when no build box is free
@@ -123,7 +123,7 @@ func (a *app) cmdInit(args []string) (int, error) {
 	if err := os.WriteFile(a.configPath, []byte(b.String()), 0o644); err != nil {
 		return 1, err
 	}
-	fmt.Fprintf(a.stdout, "Wrote %s.\nNext: check it, run `corral doctor`, then `corral up`.\n", a.configPath)
+	fmt.Fprintf(a.stdout, "Wrote %s.\nNext: check it, run `packmule doctor`, then `packmule up`.\n", a.configPath)
 	return 0, nil
 }
 
@@ -157,7 +157,7 @@ func (a *app) cmdDoctor(ctx context.Context, args []string) (int, error) {
 	case err != nil:
 		add(false, "Lima: %v", err)
 	case lima.MajorVersion(ver) < 2:
-		add(false, "Lima: version %s is too old. corral needs Lima 2.0 or newer", ver)
+		add(false, "Lima: version %s is too old. packmule needs Lima 2.0 or newer", ver)
 	default:
 		add(true, "Lima: version %s", ver)
 	}
@@ -192,7 +192,7 @@ func (a *app) cmdDoctor(ctx context.Context, args []string) (int, error) {
 		if st.AgentRunning() {
 			add(true, "agent: running")
 		} else {
-			warn("agent: not running. Start it with `corral agent` or `corral service install`")
+			warn("agent: not running. Start it with `packmule agent` or `packmule service install`")
 		}
 	}
 
@@ -248,7 +248,7 @@ func (a *app) cmdDoctor(ctx context.Context, args []string) (int, error) {
 					continue
 				}
 				if !r.Private && !p.Runner.AllowPublicRepos {
-					add(false, "pool %s: %s is public. corral starts no runners for it unless runner.allow_public_repos is true", p.Name, repo)
+					add(false, "pool %s: %s is public. packmule starts no runners for it unless runner.allow_public_repos is true", p.Name, repo)
 				} else {
 					add(true, "pool %s: %s is reachable (private: %v)", p.Name, repo, r.Private)
 				}
@@ -258,6 +258,16 @@ func (a *app) cmdDoctor(ctx context.Context, args []string) (int, error) {
 			} else {
 				add(true, "pool %s: the token may manage runners of %s", p.Name, p.Runner.Scope())
 			}
+		}
+	}
+	if hasCoordinatedPools(cfg) {
+		cc := coordinatorFor(cfg)
+		if err := cc.Healthz(ctx); err != nil {
+			add(false, "coordinator %s: unreachable: %v", cfg.Coordinator.URL, err)
+		} else if _, err := cc.Status(ctx); err != nil {
+			add(false, "coordinator %s: agent auth failed: %v", cfg.Coordinator.URL, err)
+		} else {
+			add(true, "coordinator %s: reachable and agent token accepted", cfg.Coordinator.URL)
 		}
 	}
 	return a.printChecks(checks)
@@ -296,7 +306,7 @@ func qemuArch() string {
 }
 
 const systemdUnit = `[Unit]
-Description=corral agent: Lima VMs for CI runners and build boxes
+Description=packmule agent: Lima VMs for CI runners and build boxes
 After=network-online.target
 
 [Service]
@@ -314,7 +324,7 @@ const launchdPlist = `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-  <key>Label</key><string>io.github.corral.agent</string>
+  <key>Label</key><string>run.packmule.agent</string>
   <key>ProgramArguments</key>
   <array>
     <string>{{.Exe}}</string>
@@ -335,7 +345,7 @@ const launchdPlist = `<?xml version="1.0" encoding="UTF-8"?>
 
 func (a *app) cmdService(ctx context.Context, args []string) (int, error) {
 	if len(args) != 1 {
-		return 2, fmt.Errorf("usage: corral service install|uninstall|status")
+		return 2, fmt.Errorf("usage: packmule service install|uninstall|status")
 	}
 	home, _ := os.UserHomeDir()
 	exe, err := os.Executable()
@@ -346,16 +356,16 @@ func (a *app) cmdService(ctx context.Context, args []string) (int, error) {
 	cfgPath, _ := filepath.Abs(a.configPath)
 	data := map[string]string{
 		"Exe": exe, "Config": cfgPath, "Path": os.Getenv("PATH"),
-		"Log": filepath.Join(home, "Library", "Logs", "corral-agent.log"),
+		"Log": filepath.Join(home, "Library", "Logs", "packmule-agent.log"),
 	}
 	var unitPath, body string
 	var tmpl string
 	switch runtime.GOOS {
 	case "linux":
-		unitPath = filepath.Join(home, ".config", "systemd", "user", "corral-agent.service")
+		unitPath = filepath.Join(home, ".config", "systemd", "user", "packmule-agent.service")
 		tmpl = systemdUnit
 	case "darwin":
-		unitPath = filepath.Join(home, "Library", "LaunchAgents", "io.github.corral.agent.plist")
+		unitPath = filepath.Join(home, "Library", "LaunchAgents", "run.packmule.agent.plist")
 		tmpl = launchdPlist
 	default:
 		return 1, fmt.Errorf("services are supported on Linux (systemd) and macOS (launchd), not %s", runtime.GOOS)
@@ -379,11 +389,11 @@ func (a *app) cmdService(ctx context.Context, args []string) (int, error) {
 		if runtime.GOOS == "linux" {
 			if err := runAll(ctx, a.stderr, [][]string{
 				{"systemctl", "--user", "daemon-reload"},
-				{"systemctl", "--user", "enable", "--now", "corral-agent.service"},
+				{"systemctl", "--user", "enable", "--now", "packmule-agent.service"},
 			}); err != nil {
 				return 1, err
 			}
-			fmt.Fprintf(a.stdout, "Installed and started %s.\nLogs: journalctl --user -u corral-agent -f\nTo keep it running after you log out: sudo loginctl enable-linger %s\n", unitPath, os.Getenv("USER"))
+			fmt.Fprintf(a.stdout, "Installed and started %s.\nLogs: journalctl --user -u packmule-agent -f\nTo keep it running after you log out: sudo loginctl enable-linger %s\n", unitPath, os.Getenv("USER"))
 		} else {
 			uid := strconv.Itoa(os.Getuid())
 			_ = exec.CommandContext(ctx, "launchctl", "bootout", "gui/"+uid, unitPath).Run()
@@ -395,7 +405,7 @@ func (a *app) cmdService(ctx context.Context, args []string) (int, error) {
 		return 0, nil
 	case "uninstall":
 		if runtime.GOOS == "linux" {
-			_ = exec.CommandContext(ctx, "systemctl", "--user", "disable", "--now", "corral-agent.service").Run()
+			_ = exec.CommandContext(ctx, "systemctl", "--user", "disable", "--now", "packmule-agent.service").Run()
 		} else {
 			_ = exec.CommandContext(ctx, "launchctl", "bootout", "gui/"+strconv.Itoa(os.Getuid()), unitPath).Run()
 		}
@@ -405,7 +415,7 @@ func (a *app) cmdService(ctx context.Context, args []string) (int, error) {
 		if runtime.GOOS == "linux" {
 			_ = exec.CommandContext(ctx, "systemctl", "--user", "daemon-reload").Run()
 		}
-		fmt.Fprintf(a.stdout, "Removed the agent service. The VMs keep their state; stop them with `corral down`.\n")
+		fmt.Fprintf(a.stdout, "Removed the agent service. The VMs keep their state; stop them with `packmule down`.\n")
 		return 0, nil
 	case "status":
 		if _, err := os.Stat(unitPath); err != nil {
@@ -413,11 +423,11 @@ func (a *app) cmdService(ctx context.Context, args []string) (int, error) {
 			return 0, nil
 		}
 		if runtime.GOOS == "linux" {
-			return execPassthrough(ctx, "systemctl", []string{"--user", "status", "--no-pager", "corral-agent.service"})
+			return execPassthrough(ctx, "systemctl", []string{"--user", "status", "--no-pager", "packmule-agent.service"})
 		}
-		return execPassthrough(ctx, "launchctl", []string{"print", "gui/" + strconv.Itoa(os.Getuid()) + "/io.github.corral.agent"})
+		return execPassthrough(ctx, "launchctl", []string{"print", "gui/" + strconv.Itoa(os.Getuid()) + "/run.packmule.agent"})
 	default:
-		return 2, fmt.Errorf("usage: corral service install|uninstall|status")
+		return 2, fmt.Errorf("usage: packmule service install|uninstall|status")
 	}
 }
 

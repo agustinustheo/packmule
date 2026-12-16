@@ -1,7 +1,7 @@
 .PHONY: build test lint smoke
 
 build:
-	go build -o bin/corral ./cmd/corral
+	go build -o bin/packmule ./cmd/packmule
 
 test:
 	go test ./...

@@ -1,0 +1,97 @@
+name: Route Packmule Runner
+description: Reserve a coordinated Packmule runner with policy-based routing and Blacksmith fallback.
+
+inputs:
+  policy:
+    description: >-
+      Routing policy: "packmule-preferred" (default; immediate overflow to
+      fallback_runner when full/unreachable, bounded provisioning wait),
+      "packmule-only" (retry for local capacity until timeout, fail explicitly,
+      never use external runner), or "blacksmith-only" (immediate fallback, no
+      coordinator access or secrets required).
+    required: false
+    default: packmule-preferred
+  coordinator_url:
+    description: Base URL of the Packmule coordinator (http:// or https://). Not used for blacksmith-only.
+    required: false
+    default: ""
+  coordinator_token:
+    description: Router bearer token for the Packmule coordinator (distinct from agent token). Pass via secrets.
+    required: false
+    default: ""
+  labels:
+    description: Comma-separated labels or JSON array of required runner labels.
+    required: false
+    default: self-hosted,packmule
+  fallback_runner:
+    description: Fallback runner label or JSON array (e.g. blacksmith-4vcpu-ubuntu-2404).
+    required: false
+    default: blacksmith-4vcpu-ubuntu-2404
+  repo:
+    description: Repository scope (owner/name). Defaults to github.repository.
+    required: false
+    default: ""
+  job_key:
+    description: Defaults to github.job. Set a different key per matrix leg and per routing step to avoid sharing one single-use runner.
+    required: false
+    default: ""
+  warm_only:
+    description: Only reserve already idle slots on running VMs.
+    required: false
+    default: "false"
+  provision_timeout_seconds:
+    description: Maximum seconds to wait for provisioning (or capacity in packmule-only) before timing out.
+    required: false
+    default: "90"
+  reservation_ttl_seconds:
+    description: Requested lease duration in seconds. Coordinator defaults clamp it to 30–900 seconds.
+    required: false
+    default: "300"
+  poll_interval_seconds:
+    description: Seconds between reservation status polls (and capacity retries in packmule-only).
+    required: false
+    default: "2"
+  http_timeout_seconds:
+    description: Per-request HTTP timeout in seconds.
+    required: false
+    default: "5"
+
+outputs:
+  runner:
+    description: JSON value for the downstream job’s runs-on expression.
+    value: ${{ steps.route.outputs.runner }}
+  target:
+    description: Selected target ("packmule" or "fallback").
+    value: ${{ steps.route.outputs.target }}
+  policy:
+    description: Validated routing policy that was applied.
+    value: ${{ steps.route.outputs.policy }}
+  reservation_id:
+    description: Packmule reservation ID when target is "packmule", empty otherwise.
+    value: ${{ steps.route.outputs.reservation_id }}
+  reason:
+    description: Short fallback reason when target is "fallback", empty when target is "packmule".
+    value: ${{ steps.route.outputs.reason }}
+
+runs:
+  using: composite
+  steps:
+    - id: route
+      shell: bash
+      env:
+        PACKMULE_ROUTE_ACTION_PATH: ${{ github.action_path }}
+        INPUT_POLICY: ${{ inputs.policy }}
+        INPUT_COORDINATOR_URL: ${{ inputs.coordinator_url }}
+        INPUT_COORDINATOR_TOKEN: ${{ inputs.coordinator_token }}
+        INPUT_LABELS: ${{ inputs.labels }}
+        INPUT_FALLBACK_RUNNER: ${{ inputs.fallback_runner }}
+        INPUT_REPO: ${{ inputs.repo }}
+        INPUT_WARM_ONLY: ${{ inputs.warm_only }}
+        INPUT_JOB_KEY: ${{ inputs.job_key }}
+        INPUT_PROVISION_TIMEOUT_SECONDS: ${{ inputs.provision_timeout_seconds }}
+        INPUT_RESERVATION_TTL_SECONDS: ${{ inputs.reservation_ttl_seconds }}
+        INPUT_POLL_INTERVAL_SECONDS: ${{ inputs.poll_interval_seconds }}
+        INPUT_HTTP_TIMEOUT_SECONDS: ${{ inputs.http_timeout_seconds }}
+      run: |
+        set -euo pipefail
+        exec python3 "$PACKMULE_ROUTE_ACTION_PATH/route.py"

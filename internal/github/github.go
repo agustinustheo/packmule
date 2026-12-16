@@ -1,4 +1,4 @@
-// Package github is the small part of the GitHub REST API that corral uses.
+// Package github is the small part of the GitHub REST API that packmule uses.
 package github
 
 import (
@@ -93,7 +93,7 @@ func (c *Client) do(ctx context.Context, method, path string, body, out any) err
 	req.Header.Set("Authorization", "Bearer "+tok)
 	req.Header.Set("Accept", "application/vnd.github+json")
 	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
-	req.Header.Set("User-Agent", "corral")
+	req.Header.Set("User-Agent", "packmule")
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
@@ -158,6 +158,13 @@ func (c *Client) GenerateJITConfig(ctx context.Context, scope, name string, labe
 		return nil, fmt.Errorf("GitHub returned an empty runner registration for %s", name)
 	}
 	return &out, nil
+}
+
+// GetRunner checks a known registration without enumerating the whole fleet.
+func (c *Client) GetRunner(ctx context.Context, scope string, id int64) (Runner, error) {
+	var r Runner
+	err := c.do(ctx, http.MethodGet, fmt.Sprintf("%s/actions/runners/%d", scope, id), nil, &r)
+	return r, err
 }
 
 // ListRunners returns all self-hosted runners of a scope.
@@ -231,7 +238,7 @@ func (c *Client) QueuedJobs(ctx context.Context, repo string, maxRuns int) ([]Jo
 	return jobs, nil
 }
 
-// Repository is the part of a repository corral checks.
+// Repository is the part of a repository packmule checks.
 type Repository struct {
 	FullName string `json:"full_name"`
 	Private  bool   `json:"private"`

@@ -5,16 +5,16 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"os/exec"
 	"strconv"
-	"strings"
 
-	"github.com/agustinustheo/corral/internal/config"
-	"github.com/agustinustheo/corral/internal/lima"
-	"github.com/agustinustheo/corral/internal/remoterun"
-	"github.com/agustinustheo/corral/internal/state"
-	"github.com/agustinustheo/corral/internal/vmspec"
+	"github.com/agustinustheo/packmule/internal/config"
+	"github.com/agustinustheo/packmule/internal/lima"
+	"github.com/agustinustheo/packmule/internal/remoterun"
+	"github.com/agustinustheo/packmule/internal/state"
+	"github.com/agustinustheo/packmule/internal/vmspec"
 )
 
 func execPassthrough(ctx context.Context, name string, args []string) (int, error) {
@@ -121,10 +121,7 @@ func (a *app) cmdRun(ctx context.Context, args []string) (int, error) {
 				return 1, err
 			}
 		}
-		host, portStr, _ := strings.Cut(t.Address, ":")
-		if i := strings.LastIndex(t.Address, ":"); i >= 0 {
-			host, portStr = strings.Trim(t.Address[:i], "[]"), t.Address[i+1:]
-		}
+		host, portStr, _ := net.SplitHostPort(t.Address)
 		port, _ := strconv.Atoi(portStr)
 		targets = append(targets, remoterun.Target{
 			Name: t.Name, Host: host, Port: port, User: t.User,
@@ -139,7 +136,7 @@ func (a *app) cmdRun(ctx context.Context, args []string) (int, error) {
 			}
 		}
 		if len(only) == 0 {
-			return 2, fmt.Errorf("no running build box is named %q. See `corral status` and remote.targets", *target)
+			return 2, fmt.Errorf("no running build box is named %q. See `packmule status` and remote.targets", *target)
 		}
 		targets = only
 	}
@@ -191,7 +188,7 @@ func (a *app) cmdTargets(ctx context.Context, args []string) (int, error) {
 	}
 	found := false
 	fmt.Fprintf(a.stdout, "# Build boxes of %s. Add these to remote.targets on the other machine,\n", cfg.Host.Name)
-	fmt.Fprintf(a.stdout, "# and add that machine's `corral key` to buildbox.authorized_keys here.\n")
+	fmt.Fprintf(a.stdout, "# and add that machine's `packmule key` to buildbox.authorized_keys here.\n")
 	fmt.Fprintln(a.stdout, "remote:\n  targets:")
 	for i := range cfg.Pools {
 		p := &cfg.Pools[i]
@@ -208,11 +205,11 @@ func (a *app) cmdTargets(ctx context.Context, args []string) (int, error) {
 			host = *address
 		}
 		if host == "127.0.0.1" || host == "::1" {
-			fmt.Fprintf(a.stderr, "corral: pool %s listens on %s, so other machines cannot reach it. Set buildbox.listen to a LAN or Tailscale address, or pass --address after you forward the ports.\n", p.Name, host)
+			fmt.Fprintf(a.stderr, "packmule: pool %s listens on %s, so other machines cannot reach it. Set buildbox.listen to a LAN or Tailscale address, or pass --address after you forward the ports.\n", p.Name, host)
 		}
 		for n := 1; n <= p.VMs.Max; n++ {
-			fmt.Fprintf(a.stdout, "    - name: %s-%s\n      address: %s:%d\n      host_key: %s\n",
-				cfg.Host.Name, vmspec.VMName(p.Name, n), host, vmspec.BuilderPort(p, n), pub)
+			fmt.Fprintf(a.stdout, "    - name: %s-%s\n      address: %q\n      host_key: %s\n",
+				cfg.Host.Name, vmspec.VMName(p.Name, n), net.JoinHostPort(host, strconv.Itoa(vmspec.BuilderPort(p, n))), pub)
 		}
 	}
 	if !found {
@@ -223,7 +220,7 @@ func (a *app) cmdTargets(ctx context.Context, args []string) (int, error) {
 
 func (a *app) cmdKey(args []string) (int, error) {
 	if len(args) > 0 {
-		return 2, fmt.Errorf("usage: corral key")
+		return 2, fmt.Errorf("usage: packmule key")
 	}
 	cfg, err := a.load()
 	if err != nil {

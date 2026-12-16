@@ -5,10 +5,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/agustinustheo/corral/internal/config"
-	"github.com/agustinustheo/corral/internal/guest"
-	"github.com/agustinustheo/corral/internal/hostload"
-	"github.com/agustinustheo/corral/internal/lima"
+	"github.com/agustinustheo/packmule/internal/config"
+	"github.com/agustinustheo/packmule/internal/guest"
+	"github.com/agustinustheo/packmule/internal/hostload"
+	"github.com/agustinustheo/packmule/internal/lima"
 )
 
 func runnerPool(minVMs, maxVMs, slots int) config.Pool {
@@ -44,11 +44,11 @@ func runnerVM(n int, slots ...string) VMView {
 		}
 		st.SlotStates = append(st.SlotStates, sl)
 	}
-	return VMView{Name: "corral-ci-" + itoa(n), N: n, Status: lima.StatusRunning, Guest: st}
+	return VMView{Name: "packmule-ci-" + itoa(n), N: n, Status: lima.StatusRunning, Guest: st}
 }
 
 func buildVM(n, jobs, slots int) VMView {
-	return VMView{Name: "corral-build-" + itoa(n), N: n, Status: lima.StatusRunning,
+	return VMView{Name: "packmule-build-" + itoa(n), N: n, Status: lima.StatusRunning,
 		Guest: &guest.Status{Kind: "buildbox", Slots: slots, Jobs: jobs, Ready: true}}
 }
 
@@ -74,8 +74,8 @@ func TestRunnerScaleUpStopsAtMax(t *testing.T) {
 
 func TestRunnerStartsStoppedVMBeforeCreating(t *testing.T) {
 	plan := Decide(Input{Pool: runnerPool(0, 3, 1), Queued: 2, Verdict: allow,
-		VMs: []VMView{stoppedVM("corral-ci-", 2)}})
-	if !reflect.DeepEqual(plan.Start, []string{"corral-ci-2"}) || !reflect.DeepEqual(plan.Create, []int{1}) {
+		VMs: []VMView{stoppedVM("packmule-ci-", 2)}})
+	if !reflect.DeepEqual(plan.Start, []string{"packmule-ci-2"}) || !reflect.DeepEqual(plan.Create, []int{1}) {
 		t.Fatalf("start = %v create = %v", plan.Start, plan.Create)
 	}
 }
@@ -89,7 +89,7 @@ func TestRunnerKeepsMinimum(t *testing.T) {
 
 func TestInFlightVMCountsAsCapacity(t *testing.T) {
 	plan := Decide(Input{Pool: runnerPool(0, 3, 1), Queued: 1, Verdict: allow,
-		VMs: []VMView{{Name: "corral-ci-1", N: 1, Status: lima.StatusStopped, InFlight: true}}})
+		VMs: []VMView{{Name: "packmule-ci-1", N: 1, Status: lima.StatusStopped, InFlight: true}}})
 	if len(plan.Create)+len(plan.Start) != 0 {
 		t.Fatalf("a VM that is starting already covers the queued job: %+v", plan)
 	}
@@ -98,7 +98,7 @@ func TestInFlightVMCountsAsCapacity(t *testing.T) {
 func TestRunnerFillsEmptySlots(t *testing.T) {
 	plan := Decide(Input{Pool: runnerPool(1, 1, 3), Verdict: allow,
 		VMs: []VMView{runnerVM(1, "busy", "empty", "idle")}})
-	want := []SlotRef{{VM: "corral-ci-1", Slot: 2}}
+	want := []SlotRef{{VM: "packmule-ci-1", Slot: 2}}
 	if !reflect.DeepEqual(plan.Fill, want) {
 		t.Fatalf("fill = %v, want %v", plan.Fill, want)
 	}
@@ -107,7 +107,7 @@ func TestRunnerFillsEmptySlots(t *testing.T) {
 func TestRunnerFillsSlotsAddedByScale(t *testing.T) {
 	plan := Decide(Input{Pool: runnerPool(1, 1, 3), Verdict: allow,
 		VMs: []VMView{runnerVM(1, "idle")}})
-	want := []SlotRef{{VM: "corral-ci-1", Slot: 2}, {VM: "corral-ci-1", Slot: 3}}
+	want := []SlotRef{{VM: "packmule-ci-1", Slot: 2}, {VM: "packmule-ci-1", Slot: 3}}
 	if !reflect.DeepEqual(plan.Fill, want) {
 		t.Fatalf("fill = %v, want %v", plan.Fill, want)
 	}
@@ -117,7 +117,7 @@ func TestRunnerBackoffSkipsSlot(t *testing.T) {
 	plan := Decide(Input{Pool: runnerPool(1, 1, 2), Verdict: allow,
 		VMs:       []VMView{runnerVM(1, "empty", "empty")},
 		InBackoff: func(vm string, slot int) bool { return slot == 1 }})
-	if !reflect.DeepEqual(plan.Fill, []SlotRef{{VM: "corral-ci-1", Slot: 2}}) {
+	if !reflect.DeepEqual(plan.Fill, []SlotRef{{VM: "packmule-ci-1", Slot: 2}}) {
 		t.Fatalf("fill = %v", plan.Fill)
 	}
 }
@@ -134,14 +134,14 @@ func TestRecycleVMReplacesUsedVM(t *testing.T) {
 	pool := runnerPool(1, 2, 1)
 	pool.Runner.Recycle = config.RecycleVM
 	plan := Decide(Input{Pool: pool, Verdict: allow, VMs: []VMView{runnerVM(1, "used")}})
-	if !reflect.DeepEqual(plan.Recycle, []string{"corral-ci-1"}) || len(plan.Fill) != 0 {
+	if !reflect.DeepEqual(plan.Recycle, []string{"packmule-ci-1"}) || len(plan.Fill) != 0 {
 		t.Fatalf("recycle = %v fill = %v", plan.Recycle, plan.Fill)
 	}
 }
 
 func TestRecycleSlotReusesVM(t *testing.T) {
 	plan := Decide(Input{Pool: runnerPool(1, 2, 1), Verdict: allow, VMs: []VMView{runnerVM(1, "used")}})
-	if len(plan.Recycle) != 0 || !reflect.DeepEqual(plan.Fill, []SlotRef{{VM: "corral-ci-1", Slot: 1}}) {
+	if len(plan.Recycle) != 0 || !reflect.DeepEqual(plan.Fill, []SlotRef{{VM: "packmule-ci-1", Slot: 1}}) {
 		t.Fatalf("recycle = %v fill = %v", plan.Recycle, plan.Fill)
 	}
 }
@@ -156,7 +156,7 @@ func TestScaleDownWaitsForIdleTimeout(t *testing.T) {
 	}
 	vm.IdleFor = 11 * time.Minute
 	plan = Decide(Input{Pool: pool, Verdict: allow, VMs: []VMView{vm}})
-	if !reflect.DeepEqual(plan.Stop, []string{"corral-ci-1"}) {
+	if !reflect.DeepEqual(plan.Stop, []string{"packmule-ci-1"}) {
 		t.Fatalf("stop = %v", plan.Stop)
 	}
 }
@@ -175,7 +175,7 @@ func TestPinnedScaleDownSkipsIdleTimeout(t *testing.T) {
 	pool := buildPool(1, 1, 2)
 	plan := Decide(Input{Pool: pool, Pinned: true, Verdict: allow,
 		VMs: []VMView{buildVM(1, 0, 2), buildVM(2, 0, 2), buildVM(3, 0, 2)}})
-	if !reflect.DeepEqual(plan.Stop, []string{"corral-build-3", "corral-build-2"}) {
+	if !reflect.DeepEqual(plan.Stop, []string{"packmule-build-3", "packmule-build-2"}) {
 		t.Fatalf("scale to 1 must stop the highest numbers first, got %v", plan.Stop)
 	}
 }
@@ -186,7 +186,7 @@ func TestScaleDownDeleteMode(t *testing.T) {
 	vm := runnerVM(1, "idle")
 	vm.IdleFor = time.Hour
 	plan := Decide(Input{Pool: pool, Verdict: allow, VMs: []VMView{vm}})
-	if !reflect.DeepEqual(plan.Delete, []string{"corral-ci-1"}) || len(plan.Stop) != 0 {
+	if !reflect.DeepEqual(plan.Delete, []string{"packmule-ci-1"}) || len(plan.Stop) != 0 {
 		t.Fatalf("delete = %v stop = %v", plan.Delete, plan.Stop)
 	}
 }
@@ -194,7 +194,7 @@ func TestScaleDownDeleteMode(t *testing.T) {
 func TestHostBusyStartsNothing(t *testing.T) {
 	busy := hostload.Verdict{Reason: "memory"}
 	plan := Decide(Input{Pool: runnerPool(1, 3, 2), Queued: 5, Verdict: busy,
-		VMs: []VMView{runnerVM(1, "empty", "idle"), stoppedVM("corral-ci-", 2)}})
+		VMs: []VMView{runnerVM(1, "empty", "idle"), stoppedVM("packmule-ci-", 2)}})
 	if len(plan.Create)+len(plan.Start)+len(plan.Fill) != 0 {
 		t.Fatalf("a busy host must start nothing: %+v", plan)
 	}
@@ -207,7 +207,7 @@ func TestHostBusyStopsIdleVMsWhenAsked(t *testing.T) {
 	busy := hostload.Verdict{Reason: "user", UserActive: true}
 	plan := Decide(Input{Pool: runnerPool(1, 3, 1), Verdict: busy, StopWhenBusy: true,
 		VMs: []VMView{runnerVM(1, "idle"), runnerVM(2, "busy")}})
-	if !reflect.DeepEqual(plan.Stop, []string{"corral-ci-1"}) {
+	if !reflect.DeepEqual(plan.Stop, []string{"packmule-ci-1"}) {
 		t.Fatalf("only the idle VM stops, got %v", plan.Stop)
 	}
 }
@@ -215,13 +215,13 @@ func TestHostBusyStopsIdleVMsWhenAsked(t *testing.T) {
 func TestBuildboxPausesWhenHostBusy(t *testing.T) {
 	busy := hostload.Verdict{Reason: "cpu"}
 	plan := Decide(Input{Pool: buildPool(1, 2, 2), Verdict: busy, VMs: []VMView{buildVM(1, 1, 2)}})
-	if !reflect.DeepEqual(plan.Pause, map[string]bool{"corral-build-1": true}) {
+	if !reflect.DeepEqual(plan.Pause, map[string]bool{"packmule-build-1": true}) {
 		t.Fatalf("pause = %v", plan.Pause)
 	}
 	vm := buildVM(1, 0, 2)
 	vm.Guest.Paused = true
 	plan = Decide(Input{Pool: buildPool(1, 2, 2), Verdict: allow, VMs: []VMView{vm}})
-	if !reflect.DeepEqual(plan.Pause, map[string]bool{"corral-build-1": false}) {
+	if !reflect.DeepEqual(plan.Pause, map[string]bool{"packmule-build-1": false}) {
 		t.Fatalf("resume = %v", plan.Pause)
 	}
 }
@@ -241,7 +241,7 @@ func TestOutdatedIdleVMIsReplaced(t *testing.T) {
 	vm := buildVM(1, 0, 2)
 	vm.Outdated = true
 	plan := Decide(Input{Pool: buildPool(1, 1, 2), Verdict: allow, VMs: []VMView{vm}})
-	if !reflect.DeepEqual(plan.Delete, []string{"corral-build-1"}) {
+	if !reflect.DeepEqual(plan.Delete, []string{"packmule-build-1"}) {
 		t.Fatalf("delete = %v", plan.Delete)
 	}
 	if len(plan.Create) != 0 {
@@ -257,14 +257,14 @@ func TestOutdatedIdleVMIsReplaced(t *testing.T) {
 
 func TestBrokenVMIsDeleted(t *testing.T) {
 	plan := Decide(Input{Pool: buildPool(0, 1, 1), Verdict: allow,
-		VMs: []VMView{{Name: "corral-build-1", N: 1, Status: lima.StatusBroken}}})
-	if !reflect.DeepEqual(plan.Delete, []string{"corral-build-1"}) {
+		VMs: []VMView{{Name: "packmule-build-1", N: 1, Status: lima.StatusBroken}}})
+	if !reflect.DeepEqual(plan.Delete, []string{"packmule-build-1"}) {
 		t.Fatalf("delete = %v", plan.Delete)
 	}
 }
 
 func TestUnreachableVMIsLeftAlone(t *testing.T) {
-	vm := VMView{Name: "corral-ci-1", N: 1, Status: lima.StatusRunning, IdleFor: time.Hour}
+	vm := VMView{Name: "packmule-ci-1", N: 1, Status: lima.StatusRunning, IdleFor: time.Hour}
 	plan := Decide(Input{Pool: runnerPool(0, 1, 1), Pinned: true, Verdict: allow, VMs: []VMView{vm}})
 	if !plan.Empty() {
 		t.Fatalf("a VM that did not answer may run a job; nothing may happen to it: %+v", plan)

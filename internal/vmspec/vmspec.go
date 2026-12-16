@@ -13,19 +13,19 @@ import (
 	"strconv"
 	"text/template"
 
-	"github.com/agustinustheo/corral/internal/config"
+	"github.com/agustinustheo/packmule/internal/config"
 	"gopkg.in/yaml.v3"
 )
 
-// Prefix starts the name of every VM corral manages.
-const Prefix = "corral-"
+// Prefix starts the name of every VM packmule manages.
+const Prefix = "packmule-"
 
 // Template parameters stored in each Lima instance.
 const (
-	ParamOwner = "CorralOwner"
-	ParamPool  = "CorralPool"
-	ParamKind  = "CorralKind"
-	ParamSpec  = "CorralSpec"
+	ParamOwner = "PackmuleOwner"
+	ParamPool  = "PackmulePool"
+	ParamKind  = "PackmuleKind"
+	ParamSpec  = "PackmuleSpec"
 )
 
 // BuilderGuestPort is the guest SSH port of build boxes.
@@ -42,7 +42,7 @@ func BaseName(pool string) string { return Prefix + pool + "-base" }
 // VMName is the name of VM number n of a pool, counting from 1.
 func VMName(pool string, n int) string { return Prefix + pool + "-" + strconv.Itoa(n) }
 
-var vmNameRe = regexp.MustCompile(`^corral-([a-z][a-z0-9]{0,15})-([1-9][0-9]*)$`)
+var vmNameRe = regexp.MustCompile(`^packmule-([a-z][a-z0-9]{0,15})-([1-9][0-9]*)$`)
 
 // ParseVMName returns the pool and number of a pool VM name.
 func ParseVMName(name string) (pool string, n int, ok bool) {
@@ -91,16 +91,16 @@ func ProvisionScript(p *config.Pool) (string, error) {
 
 const readinessScript = `#!/bin/bash
 for _ in $(seq 1 1200); do
-  if [ -f /run/corral/failed ]; then
-    cat /run/corral/failed >&2
+  if [ -f /run/packmule/failed ]; then
+    cat /run/packmule/failed >&2
     exit 1
   fi
-  if [ -f /run/corral/ready ]; then
+  if [ -f /run/packmule/ready ]; then
     exit 0
   fi
   sleep 3
 done
-echo "corral provisioning did not finish within an hour" >&2
+echo "packmule provisioning did not finish within an hour" >&2
 exit 1
 `
 
@@ -173,9 +173,9 @@ func Base(cfg *config.Config, p *config.Pool) ([]byte, string, error) {
 		Provision:          []provision{{Mode: "system", Script: script}},
 		Probes: []probe{{
 			Mode:        "readiness",
-			Description: "corral provisioning to finish",
+			Description: "packmule provisioning to finish",
 			Script:      readinessScript,
-			Hint:        "See /run/corral/failed and `sudo journalctl -u cloud-final` in the VM.",
+			Hint:        "See /run/packmule/failed and `sudo journalctl -u cloud-final` in the VM.",
 		}},
 		Param: map[string]string{ParamPool: p.Name, ParamKind: p.Kind},
 	}
@@ -193,7 +193,7 @@ func Base(cfg *config.Config, p *config.Pool) ([]byte, string, error) {
 	if err != nil {
 		return nil, "", err
 	}
-	header := []byte("# Written by corral. Changes here are lost when corral rebuilds the VM.\n")
+	header := []byte("# Written by packmule. Changes here are lost when packmule rebuilds the VM.\n")
 	return append(header, out...), hash, nil
 }
 

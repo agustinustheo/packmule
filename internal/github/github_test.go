@@ -44,7 +44,7 @@ func TestGenerateJITConfig(t *testing.T) {
 			fmt.Fprint(w, `{"runner":{"id":7,"name":"host1-ci-1-1-99"},"encoded_jit_config":"QUJD"}`)
 		},
 	})
-	jit, err := c.GenerateJITConfig(context.Background(), "repos/acme/app", "host1-ci-1-1-99", []string{"self-hosted", "corral"}, 1, "_work")
+	jit, err := c.GenerateJITConfig(context.Background(), "repos/acme/app", "host1-ci-1-1-99", []string{"self-hosted", "packmule"}, 1, "_work")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -78,10 +78,10 @@ func TestQueuedJobsLooksAtInProgressRuns(t *testing.T) {
 			}
 		},
 		"GET /repos/acme/app/actions/runs/1/jobs": func(w http.ResponseWriter, r *http.Request) {
-			fmt.Fprint(w, `{"jobs":[{"id":10,"status":"queued","labels":["self-hosted","corral"]}]}`)
+			fmt.Fprint(w, `{"jobs":[{"id":10,"status":"queued","labels":["self-hosted","packmule"]}]}`)
 		},
 		"GET /repos/acme/app/actions/runs/2/jobs": func(w http.ResponseWriter, r *http.Request) {
-			fmt.Fprint(w, `{"jobs":[{"id":20,"status":"completed","labels":["ubuntu-latest"]},{"id":21,"status":"queued","labels":["self-hosted","corral"]},{"id":22,"status":"in_progress","labels":["self-hosted"]}]}`)
+			fmt.Fprint(w, `{"jobs":[{"id":20,"status":"completed","labels":["ubuntu-latest"]},{"id":21,"status":"queued","labels":["self-hosted","packmule"]},{"id":22,"status":"in_progress","labels":["self-hosted"]}]}`)
 		},
 	})
 	jobs, err := c.QueuedJobs(context.Background(), "acme/app", 20)
@@ -115,13 +115,13 @@ func TestListRunnersPages(t *testing.T) {
 }
 
 func TestMatchesLabels(t *testing.T) {
-	runner := []string{"self-hosted", "linux", "x64", "corral"}
+	runner := []string{"self-hosted", "linux", "x64", "packmule"}
 	cases := []struct {
 		job  []string
 		want bool
 	}{
-		{[]string{"self-hosted", "corral"}, true},
-		{[]string{"Self-Hosted", "CORRAL"}, true},
+		{[]string{"self-hosted", "packmule"}, true},
+		{[]string{"Self-Hosted", "PACKMULE"}, true},
 		{[]string{"self-hosted", "gpu"}, false},
 		{[]string{"ubuntu-latest"}, false},
 		{nil, false},
@@ -134,17 +134,17 @@ func TestMatchesLabels(t *testing.T) {
 }
 
 func TestTokenSourcePrefersEnv(t *testing.T) {
-	t.Setenv("CORRAL_TEST_TOKEN", " abc ")
-	tok, err := TokenSource("CORRAL_TEST_TOKEN", []string{"false"})(context.Background())
+	t.Setenv("PACKMULE_TEST_TOKEN", " abc ")
+	tok, err := TokenSource("PACKMULE_TEST_TOKEN", []string{"false"})(context.Background())
 	if err != nil || tok != "abc" {
 		t.Fatalf("tok = %q, %v", tok, err)
 	}
-	t.Setenv("CORRAL_TEST_TOKEN", "")
-	tok, err = TokenSource("CORRAL_TEST_TOKEN", []string{"echo", "fromcmd"})(context.Background())
+	t.Setenv("PACKMULE_TEST_TOKEN", "")
+	tok, err = TokenSource("PACKMULE_TEST_TOKEN", []string{"echo", "fromcmd"})(context.Background())
 	if err != nil || tok != "fromcmd" {
 		t.Fatalf("tok = %q, %v", tok, err)
 	}
-	if _, err := TokenSource("CORRAL_TEST_TOKEN", []string{"false"})(context.Background()); err == nil {
+	if _, err := TokenSource("PACKMULE_TEST_TOKEN", []string{"false"})(context.Background()); err == nil {
 		t.Fatal("a failing token command must be an error")
 	}
 }

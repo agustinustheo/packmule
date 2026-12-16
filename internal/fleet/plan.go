@@ -6,10 +6,10 @@ import (
 	"sort"
 	"time"
 
-	"github.com/agustinustheo/corral/internal/config"
-	"github.com/agustinustheo/corral/internal/guest"
-	"github.com/agustinustheo/corral/internal/hostload"
-	"github.com/agustinustheo/corral/internal/lima"
+	"github.com/agustinustheo/packmule/internal/config"
+	"github.com/agustinustheo/packmule/internal/guest"
+	"github.com/agustinustheo/packmule/internal/hostload"
+	"github.com/agustinustheo/packmule/internal/lima"
 )
 
 // VMView is what the planner knows about one pool VM.
@@ -24,6 +24,13 @@ type VMView struct {
 	Guest *guest.Status
 	// IdleFor is the time since the VM last ran a job.
 	IdleFor time.Duration
+	// Reserved includes active reservations until guest cleanup, even when
+	// the guest snapshot has not yet caught up with GitHub.
+	Reserved int
+}
+
+func (v VMView) activeWork() bool {
+	return (v.Guest != nil && v.Guest.Busy() > 0) || v.Reserved > 0
 }
 
 // Input is everything the planner looks at for one pool.
@@ -88,7 +95,7 @@ func Decide(in Input) Plan {
 			acted[vm.Name] = true
 			plan.note("%s is broken in Lima; deleting it", vm.Name)
 		case vm.Status == lima.StatusRunning:
-			if vm.Outdated && vm.Guest != nil && vm.Guest.Busy() == 0 {
+			if vm.Outdated && vm.Guest != nil && !vm.activeWork() {
 				plan.Delete = append(plan.Delete, vm.Name)
 				acted[vm.Name] = true
 				plan.note("%s was built from an older config; replacing it", vm.Name)
@@ -113,7 +120,22 @@ func Decide(in Input) Plan {
 	case config.KindRunner:
 		busy := 0
 		for _, vm := range running {
-			if vm.Guest != nil {
+			if pool.IsCoordinatedRunner() && in.Queued > 0 {
+				// Queued counts only unbound requests. A slot in backoff or
+				// awaiting cleanup cannot satisfy an additional request.
+				if vm.Guest == nil || vm.Outdated {
+					busy += pool.Slots
+					continue
+				}
+				occupied := 0
+				for n := 1; n <= pool.Slots; n++ {
+					s, _ := findSlot(vm.Guest, n)
+					if s.Listener || s.Worker || (in.InBackoff != nil && in.InBackoff(vm.Name, n)) {
+						occupied++
+					}
+				}
+				busy += max(occupied, vm.Reserved)
+			} else if vm.Guest != nil {
 				busy += vm.Guest.Busy()
 			}
 		}
@@ -137,7 +159,7 @@ func Decide(in Input) Plan {
 			if pool.Kind == config.KindBuildbox && vm.Guest != nil && !vm.Guest.Paused {
 				plan.Pause[vm.Name] = true
 			}
-			if in.StopWhenBusy && vm.Guest != nil && vm.Guest.Busy() == 0 {
+			if in.StopWhenBusy && vm.Guest != nil && !vm.activeWork() {
 				plan.Stop = append(plan.Stop, vm.Name)
 				acted[vm.Name] = true
 			}
@@ -175,7 +197,7 @@ func Decide(in Input) Plan {
 		excess := capacity - desired
 		for i := len(running) - 1; i >= 0 && excess > 0; i-- {
 			vm := running[i]
-			if vm.Guest == nil || vm.Guest.Busy() > 0 {
+			if vm.Guest == nil || vm.activeWork() {
 				continue
 			}
 			if !in.Pinned && vm.IdleFor < pool.IdleTimeout.D() {
@@ -198,6 +220,7 @@ func Decide(in Input) Plan {
 		plan.note("no runners start: %s", in.RunnerBlock)
 		return plan
 	}
+	coordinated := pool.IsCoordinatedRunner()
 	for _, vm := range running {
 		if acted[vm.Name] || vm.Guest == nil || !vm.Guest.Ready {
 			continue
@@ -212,9 +235,20 @@ func Decide(in Input) Plan {
 				continue
 			}
 			if recycleVM && s.Used {
-				plan.Recycle = append(plan.Recycle, vm.Name)
-				acted[vm.Name] = true
+				if vm.Reserved == 0 {
+					if coordinated && capacity > desired {
+						plan.Delete = append(plan.Delete, vm.Name)
+					} else {
+						plan.Recycle = append(plan.Recycle, vm.Name)
+					}
+					acted[vm.Name] = true
+				}
 				break
+			}
+			if coordinated {
+				// Coordinated pools only register JIT runners for explicit
+				// reservations, never generic idle runners.
+				continue
 			}
 			if in.InBackoff != nil && in.InBackoff(vm.Name, slot) {
 				continue

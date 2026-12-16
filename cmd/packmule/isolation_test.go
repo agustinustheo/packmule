@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/agustinustheo/corral/internal/config"
+	"github.com/agustinustheo/packmule/internal/config"
 )
 
 func TestFleetIdentity(t *testing.T) {
@@ -96,15 +96,15 @@ if [ "$1" = list ] && [ -f "$LIMA_HOME/list" ]; then cat "$LIMA_HOME/list"; fi
 			t.Fatal(err)
 		}
 	}
-	write(filepath.Join(os.Getenv("LIMA_HOME"), "list"), `{"name":"corral-build-base"}`)
+	write(filepath.Join(os.Getenv("LIMA_HOME"), "list"), `{"name":"packmule-build-base"}`)
 	invoke(false, "destroy", "--yes")
 	list := filepath.Join(cfg.Lima.Home, "list")
-	for _, vm := range []string{`{"name":"corral-build-base"}`, `{"name":"corral-build-1","param":{"CorralOwner":"foreign"}}`} {
+	for _, vm := range []string{`{"name":"packmule-build-base"}`, `{"name":"packmule-build-1","param":{"PackmuleOwner":"foreign"}}`} {
 		write(list, vm)
 		invoke(true, "up")
 		invoke(true, "destroy", "--yes")
-		invoke(true, "shell", "corral-build-1")
-		invoke(true, "logs", "corral-build-1")
+		invoke(true, "shell", "packmule-build-1")
+		invoke(true, "logs", "packmule-build-1")
 	}
 	checkCalls := func(want ...string) {
 		t.Helper()
@@ -127,8 +127,28 @@ if [ "$1" = list ] && [ -f "$LIMA_HOME/list" ]; then cat "$LIMA_HOME/list"; fi
 		}
 	}
 	checkCalls()
-	write(list, fmt.Sprintf(`{"name":"corral-build-1","param":{"CorralOwner":%q}}`, cfg.Lima.Owner))
-	invoke(false, "shell", "corral-build-1")
+	write(list, fmt.Sprintf(`{"name":"packmule-build-1","param":{"PackmuleOwner":%q}}`, cfg.Lima.Owner))
+	invoke(false, "shell", "packmule-build-1")
 	invoke(false, "destroy", "--yes")
 	checkCalls("shell", "delete")
+}
+
+func TestTargetsIPv6RoundTrip(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "server.yaml")
+	if err := os.WriteFile(path, []byte("host: {name: server, state_dir: state}\npools: [{name: build, kind: buildbox, vms: {max: 1}}]\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var out strings.Builder
+	code, err := run([]string{"--config", path, "targets", "--address", "2001:db8::1"}, &out, io.Discard)
+	if err != nil || code != 0 {
+		t.Fatalf("targets: %d %v", code, err)
+	}
+	cfg, err := config.Parse([]byte(out.String()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cfg.Remote.Targets) == 0 || cfg.Remote.Targets[0].Address != "[2001:db8::1]:2222" {
+		t.Fatal(out.String())
+	}
 }

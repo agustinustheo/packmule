@@ -1,4 +1,4 @@
-module github.com/agustinustheo/corral
+module github.com/agustinustheo/packmule
 
 go 1.27.5
 

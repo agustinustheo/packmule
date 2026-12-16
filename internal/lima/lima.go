@@ -14,7 +14,8 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/agustinustheo/corral/internal/vmspec"
+	"github.com/agustinustheo/packmule/internal/state"
+	"github.com/agustinustheo/packmule/internal/vmspec"
 )
 
 // Status values reported by limactl.
@@ -53,7 +54,7 @@ func (i Instance) Params() map[string]string {
 	return i.Param
 }
 
-// Driver is what corral needs from Lima. Tests use a fake.
+// Driver is what packmule needs from Lima. Tests use a fake.
 type Driver interface {
 	List(ctx context.Context) ([]Instance, error)
 	Create(ctx context.Context, name string, template []byte) error
@@ -69,6 +70,7 @@ type Driver interface {
 
 // Limactl runs the real limactl binary.
 type Limactl struct {
+	StateDir     string
 	Home         string
 	Owner        string
 	Path         string
@@ -119,6 +121,10 @@ func (l *Limactl) Version(ctx context.Context) (string, error) {
 
 // List returns all Lima instances.
 func (l *Limactl) List(ctx context.Context) ([]Instance, error) {
+	return l.list(ctx, true)
+}
+
+func (l *Limactl) list(ctx context.Context, retry bool) ([]Instance, error) {
 	c := l.cmd(ctx, "list", "--json")
 	var stderr bytes.Buffer
 	c.Stderr = &stderr
@@ -130,12 +136,31 @@ func (l *Limactl) List(ctx context.Context) ([]Instance, error) {
 	if err != nil {
 		return nil, err
 	}
+	visible := insts[:0]
 	for _, in := range insts {
-		if l.Owner == "" || in.Params()[vmspec.ParamOwner] != l.Owner {
+		owner := in.Params()[vmspec.ParamOwner]
+		// Lima exposes the destination directory before copying lima.yaml.
+		// Hide only the incomplete destination of a live clone in this fleet.
+		if _, _, ok := vmspec.ParseVMName(in.Name); ok && in.Status == StatusBroken && owner == "" && l.StateDir != "" {
+			store := state.Store{Dir: l.StateDir}
+			cloning, err := store.Locked("clone-" + in.Name)
+			if err != nil {
+				return nil, err
+			}
+			if cloning {
+				continue
+			}
+			// Clone may have finished while list was collecting its snapshot.
+			if retry {
+				return l.list(ctx, false)
+			}
+		}
+		if l.Owner == "" || owner != l.Owner {
 			return nil, fmt.Errorf("refusing to manage %s in %s: VM does not belong to this config", in.Name, l.Home)
 		}
+		visible = append(visible, in)
 	}
-	return insts, nil
+	return visible, nil
 }
 
 // ParseList reads the output of `limactl list --json`: one object per line.
@@ -159,7 +184,7 @@ func ParseList(out []byte) ([]Instance, error) {
 
 // Create writes the template to a file and creates the instance from it.
 func (l *Limactl) Create(ctx context.Context, name string, template []byte) error {
-	dir, err := os.MkdirTemp("", "corral-lima-")
+	dir, err := os.MkdirTemp("", "packmule-lima-")
 	if err != nil {
 		return err
 	}
@@ -173,6 +198,18 @@ func (l *Limactl) Create(ctx context.Context, name string, template []byte) erro
 
 // Clone copies a stopped instance. Sets are yq expressions applied to the copy.
 func (l *Limactl) Clone(ctx context.Context, from, to string, sets []string) error {
+	store, err := state.Open(l.StateDir)
+	if err != nil {
+		return err
+	}
+	lock, ok, err := store.TryLock("clone-" + to)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return fmt.Errorf("already cloning %s", to)
+	}
+	defer lock.Release()
 	args := []string{"clone", "--tty=false"}
 	for _, s := range sets {
 		args = append(args, "--set", s)

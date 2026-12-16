@@ -1,4 +1,4 @@
-// Package config reads and checks corral.yaml.
+// Package config reads and checks packmule.yaml.
 package config
 
 import (
@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -43,15 +44,16 @@ const (
 	EgressOpen     = "open"
 )
 
-// Config is the whole corral.yaml file.
+// Config is the whole packmule.yaml file.
 type Config struct {
 	// ID changes on init, including when a deleted config is recreated.
-	ID     string `yaml:"id"`
-	Host   Host   `yaml:"host"`
-	Lima   Lima   `yaml:"lima"`
-	GitHub GitHub `yaml:"github"`
-	Pools  []Pool `yaml:"pools"`
-	Remote Remote `yaml:"remote"`
+	ID          string      `yaml:"id"`
+	Host        Host        `yaml:"host"`
+	Lima        Lima        `yaml:"lima"`
+	GitHub      GitHub      `yaml:"github"`
+	Coordinator Coordinator `yaml:"coordinator"`
+	Pools       []Pool      `yaml:"pools"`
+	Remote      Remote      `yaml:"remote"`
 
 	// Path is the file the config was read from.
 	Path string `yaml:"-"`
@@ -64,7 +66,7 @@ type Host struct {
 	// ReserveMemory is the memory the host keeps for its owner. No new work
 	// starts while less than this is available.
 	ReserveMemory Size `yaml:"reserve_memory"`
-	// MaxCPUPercent is the highest host CPU use, outside corral VMs, at which
+	// MaxCPUPercent is the highest host CPU use, outside packmule VMs, at which
 	// new work still starts.
 	MaxCPUPercent float64 `yaml:"max_cpu_percent"`
 	// IdleSeconds makes new work wait until nobody used the keyboard or mouse
@@ -97,6 +99,16 @@ type Lima struct {
 type GitHub struct {
 	APIURL       string   `yaml:"api_url"`
 	TokenEnv     string   `yaml:"token_env"`
+	TokenCommand []string `yaml:"token_command"`
+}
+
+// Coordinator configures opt-in coordinated runner pools on this host.
+type Coordinator struct {
+	// URL is the coordinator base URL (http:// or https://).
+	URL string `yaml:"url"`
+	// TokenEnv is the environment variable holding the agent bearer token.
+	TokenEnv string `yaml:"token_env"`
+	// TokenCommand is an optional command that prints the agent bearer token.
 	TokenCommand []string `yaml:"token_command"`
 }
 
@@ -158,9 +170,12 @@ type RunnerSpec struct {
 	// AllowPublicRepos lets runners serve public repositories. Anyone can open
 	// a pull request there, so it is off by default.
 	AllowPublicRepos bool `yaml:"allow_public_repos"`
+	// Coordinated replaces independent GitHub queue polling with coordinator
+	// reservations and heartbeat capacity reporting.
+	Coordinated bool `yaml:"coordinated"`
 }
 
-// BuildboxSpec configures SSH build boxes for `corral run`.
+// BuildboxSpec configures SSH build boxes for `packmule run`.
 type BuildboxSpec struct {
 	// Listen is the host address of the builder SSH port. 127.0.0.1 keeps it
 	// on this machine; use a LAN or Tailscale address to share it.
@@ -168,11 +183,11 @@ type BuildboxSpec struct {
 	// Port is the host port of the first VM. VM n uses Port+n-1.
 	Port int `yaml:"port"`
 	// AuthorizedKeys are public keys, or files holding them, that may run
-	// jobs. The corral client key of this host is always allowed.
+	// jobs. The packmule client key of this host is always allowed.
 	AuthorizedKeys []string `yaml:"authorized_keys"`
 }
 
-// Remote lists build boxes on other machines for `corral run`.
+// Remote lists build boxes on other machines for `packmule run`.
 type Remote struct {
 	Targets []Target `yaml:"targets"`
 	// Local adds the build boxes of this host before the targets. Default true.
@@ -190,7 +205,7 @@ type Target struct {
 	Address string `yaml:"address"`
 	User    string `yaml:"user"`
 	Key     string `yaml:"key"`
-	// HostKey is the public SSH host key, from `corral targets` on that host.
+	// HostKey is the public SSH host key, from `packmule targets` on that host.
 	HostKey string `yaml:"host_key"`
 }
 
@@ -205,12 +220,12 @@ var (
 	packageRe  = regexp.MustCompile(`^[a-z0-9][a-z0-9+.:=~-]*$`)
 )
 
-// DefaultPath is where corral looks for its config.
+// DefaultPath is where packmule looks for its config.
 func DefaultPath() string {
-	if p := os.Getenv("CORRAL_CONFIG"); p != "" {
+	if p := os.Getenv("PACKMULE_CONFIG"); p != "" {
 		return p
 	}
-	return filepath.Join(configHome(), "corral", "corral.yaml")
+	return filepath.Join(configHome(), "packmule", "packmule.yaml")
 }
 
 func configHome() string {
@@ -234,7 +249,7 @@ func Load(path string) (*Config, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return nil, fmt.Errorf("no config at %s. Run `corral init` to write one, or pass --config", path)
+			return nil, fmt.Errorf("no config at %s. Run `packmule init` to write one, or pass --config", path)
 		}
 		return nil, err
 	}
@@ -267,7 +282,7 @@ func Load(path string) (*Config, error) {
 	cfg.Host.StateDir = filepath.Join(root, short)
 	// Lima puts Unix sockets below the instance directory. Keep paths short
 	// even when the state root is deep.
-	cfg.Lima.Home = filepath.Join(home, ".corral", short)
+	cfg.Lima.Home = filepath.Join(home, ".packmule", short)
 	return cfg, nil
 }
 
@@ -318,7 +333,7 @@ func (c *Config) applyDefaults() {
 		c.Host.Interval = Duration(15 * time.Second)
 	}
 	if c.Host.StateDir == "" {
-		c.Host.StateDir = filepath.Join(stateHome(), "corral")
+		c.Host.StateDir = filepath.Join(stateHome(), "packmule")
 	}
 	c.Host.StateDir = ExpandHome(c.Host.StateDir)
 	if c.Lima.Limactl == "" {
@@ -342,6 +357,10 @@ func (c *Config) applyDefaults() {
 	}
 	if len(c.GitHub.TokenCommand) == 0 {
 		c.GitHub.TokenCommand = []string{"gh", "auth", "token"}
+	}
+	c.Coordinator.URL = strings.TrimRight(strings.TrimSpace(c.Coordinator.URL), "/")
+	if c.Coordinator.TokenEnv == "" {
+		c.Coordinator.TokenEnv = "PACKMULE_COORDINATOR_AGENT_TOKEN"
 	}
 	for i := range c.Pools {
 		p := &c.Pools[i]
@@ -462,6 +481,12 @@ func (c *Config) Validate() error {
 			add("lima.dns entry %q is not an IP address", d)
 		}
 	}
+	if c.Coordinator.URL != "" {
+		u, err := url.Parse(c.Coordinator.URL)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+			add("coordinator.url %q must be an http:// or https:// URL with a host", c.Coordinator.URL)
+		}
+	}
 
 	seen := map[string]bool{}
 	ports := map[string]string{}
@@ -563,6 +588,9 @@ func (c *Config) Validate() error {
 			if r.Group < 1 {
 				add("%s: runner.group must be a runner group ID, 1 is the default group", where)
 			}
+			if r.Coordinated && c.Coordinator.URL == "" {
+				add("%s: runner.coordinated requires coordinator.url", where)
+			}
 		case KindBuildbox:
 			if p.Runner != nil {
 				add("%s: a buildbox pool must not have a runner section", where)
@@ -588,12 +616,19 @@ func (c *Config) Validate() error {
 	if c.Remote.Fallback != "fail" && c.Remote.Fallback != "local" {
 		add("remote.fallback must be fail or local")
 	}
+	targetNames := map[string]bool{}
 	for i, t := range c.Remote.Targets {
-		if _, _, err := net.SplitHostPort(t.Address); err != nil {
+		if targetNames[t.Name] {
+			add("duplicate remote target name %q", t.Name)
+		}
+		targetNames[t.Name] = true
+		host, port, err := net.SplitHostPort(t.Address)
+		n, portErr := strconv.ParseUint(port, 10, 16)
+		if err != nil || host == "" || portErr != nil || n == 0 {
 			add("remote.targets[%d]: address %q must be host:port", i, t.Address)
 		}
 		if t.HostKey == "" {
-			add("remote.targets[%d]: host_key is required; copy it from `corral targets` on that host", i)
+			add("remote.targets[%d]: host_key is required; copy it from `packmule targets` on that host", i)
 		}
 	}
 	if len(errs) > 0 {
@@ -644,3 +679,21 @@ func (r *RunnerSpec) QueueRepos() []string {
 	}
 	return out
 }
+
+// IsCoordinatedRunner reports whether this pool uses coordinator reservations
+// instead of independent GitHub queue polling.
+func (p *Pool) IsCoordinatedRunner() bool {
+	return p.Kind == KindRunner && p.Runner != nil && p.Runner.Coordinated
+}
+
+// ValidHostName reports whether s is a valid Packmule host name.
+func ValidHostName(s string) bool { return hostName.MatchString(s) }
+
+// ValidPoolName reports whether s is a valid Packmule pool name.
+func ValidPoolName(s string) bool { return poolName.MatchString(s) }
+
+// ValidRepoName reports whether s is a valid GitHub owner/name repository.
+func ValidRepoName(s string) bool { return repoName.MatchString(s) }
+
+// ValidLabelName reports whether s is a valid GitHub runner label.
+func ValidLabelName(s string) bool { return labelName.MatchString(s) }

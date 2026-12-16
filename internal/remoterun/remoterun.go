@@ -20,10 +20,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/agustinustheo/corral/internal/guest"
+	"github.com/agustinustheo/packmule/internal/guest"
 )
 
-// Exit codes of corral-worker before the job starts.
+// Exit codes of packmule-worker before the job starts.
 const (
 	codeBadRequest   = 2
 	codeWorktreeBusy = 75
@@ -62,7 +62,7 @@ type Options struct {
 var ErrNothingRan = errors.New("nothing ran")
 
 func (o *Options) say(format string, args ...any) {
-	fmt.Fprintf(o.Stderr, "corral: "+format+"\n", args...)
+	fmt.Fprintf(o.Stderr, "packmule: "+format+"\n", args...)
 }
 
 // Run runs the command on the first build box that takes it and returns the
@@ -83,7 +83,7 @@ func Run(ctx context.Context, o Options) (int, error) {
 			o.say("this directory is not in a Git checkout. Running here.")
 			return runLocal(ctx, o)
 		}
-		return codeBadRequest, fmt.Errorf("corral run sends the current Git checkout, and %s is not in one: %w", o.Dir, ErrNothingRan)
+		return codeBadRequest, fmt.Errorf("packmule run sends the current Git checkout, and %s is not in one: %w", o.Dir, ErrNothingRan)
 	}
 	prefix, _ := gitOut(ctx, o.Dir, nil, "rev-parse", "--show-prefix")
 	prefix = strings.TrimSuffix(prefix, "/")
@@ -102,15 +102,20 @@ func Run(ctx context.Context, o Options) (int, error) {
 	job.prefix = prefix
 	job.command = shellJoin(o.Command)
 
-	known, err := os.CreateTemp("", "corral-known-hosts-")
+	known, err := os.CreateTemp("", "packmule-known-hosts-")
 	if err != nil {
 		return codeBadRequest, err
 	}
 	defer os.Remove(known.Name())
 	for _, t := range o.Targets {
-		fmt.Fprintf(known, "[%s]:%d %s\n", t.Host, t.Port, t.HostKey)
+		if _, err := fmt.Fprintf(known, "packmule-%s %s\n", sha(t.HostKey), t.HostKey); err != nil {
+			known.Close()
+			return codeBadRequest, err
+		}
 	}
-	known.Close()
+	if err := known.Close(); err != nil {
+		return codeBadRequest, err
+	}
 
 	deadline := time.Now().Add(o.Timeout)
 	for round := 0; ; round++ {
@@ -264,7 +269,7 @@ func Snapshot(ctx context.Context, dir string) (snapshot, base string, err error
 	if err != nil {
 		return "", "", err
 	}
-	tmp, err := os.CreateTemp("", "corral-index-")
+	tmp, err := os.CreateTemp("", "packmule-index-")
 	if err != nil {
 		return "", "", err
 	}
@@ -280,8 +285,8 @@ func Snapshot(ctx context.Context, dir string) (snapshot, base string, err error
 	}
 	env := []string{
 		"GIT_INDEX_FILE=" + tmpName,
-		"GIT_AUTHOR_NAME=corral", "GIT_AUTHOR_EMAIL=corral@localhost",
-		"GIT_COMMITTER_NAME=corral", "GIT_COMMITTER_EMAIL=corral@localhost",
+		"GIT_AUTHOR_NAME=packmule", "GIT_AUTHOR_EMAIL=packmule@localhost",
+		"GIT_COMMITTER_NAME=packmule", "GIT_COMMITTER_EMAIL=packmule@localhost",
 	}
 	if _, err := gitOut(ctx, dir, env, "add", "--all", "--", "."); err != nil {
 		return "", "", err
@@ -290,7 +295,7 @@ func Snapshot(ctx context.Context, dir string) (snapshot, base string, err error
 	if err != nil {
 		return "", "", err
 	}
-	args := []string{"commit-tree", tree, "-m", "corral snapshot"}
+	args := []string{"commit-tree", tree, "-m", "packmule snapshot"}
 	if base != "-" {
 		args = append(args, "-p", base)
 	}
@@ -323,6 +328,9 @@ func sshArgs(t Target, known string) []string {
 		"-o", "IdentitiesOnly=yes",
 		"-o", "ConnectTimeout=10",
 		"-o", "StrictHostKeyChecking=yes",
+		// Pin each target separately, even when multiple tunnels reuse an endpoint.
+		"-o", "HostKeyAlias=packmule-" + sha(t.HostKey),
+		"-o", "GlobalKnownHostsFile=/dev/null",
 		"-o", "UserKnownHostsFile=" + known,
 		"-o", "HostKeyAlgorithms=ssh-ed25519",
 		"-o", "ServerAliveInterval=30",
@@ -358,7 +366,7 @@ func tryTarget(ctx context.Context, o Options, t Target, j *job, known string, w
 				refs = append(refs, s+":refs/tracking/"+j.checkout+"/"+name)
 			}
 		}
-		url := fmt.Sprintf("ssh://%s@%s:%d/~/corral/mirrors/%s.git", t.User, bracket(t.Host), t.Port, r.mirror)
+		url := fmt.Sprintf("ssh://%s@%s:%d/~/packmule/mirrors/%s.git", t.User, bracket(t.Host), t.Port, r.mirror)
 		if err := push(ctx, r.dir, gitSSH, url, refs); err != nil {
 			what := "the snapshot"
 			if r.path != "" {
@@ -407,7 +415,7 @@ func tryTarget(ctx context.Context, o Options, t Target, j *job, known string, w
 	if err := c.Start(); err != nil {
 		return codeSSHFailed, false, err
 	}
-	marker := "__CORRAL_STARTED_" + j.token + "__"
+	marker := "__PACKMULE_STARTED_" + j.token + "__"
 	var pre bytes.Buffer
 	sc := bufio.NewReader(stderr)
 	for {
@@ -485,6 +493,9 @@ func bracket(host string) string {
 }
 
 func firstLine(out []byte, err error) string {
+	if bytes.Contains(out, []byte("Host key verification failed")) {
+		return "SSH host key verification failed. Check the host_key against packmule targets on the server"
+	}
 	s := strings.TrimSpace(string(out))
 	if s == "" {
 		return err.Error()

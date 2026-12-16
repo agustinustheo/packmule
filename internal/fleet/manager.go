@@ -14,18 +14,20 @@ import (
 	"sync"
 	"time"
 
-	"github.com/agustinustheo/corral/internal/config"
-	"github.com/agustinustheo/corral/internal/github"
-	"github.com/agustinustheo/corral/internal/guest"
-	"github.com/agustinustheo/corral/internal/hostload"
-	"github.com/agustinustheo/corral/internal/lima"
-	"github.com/agustinustheo/corral/internal/state"
-	"github.com/agustinustheo/corral/internal/vmspec"
+	"github.com/agustinustheo/packmule/internal/config"
+	"github.com/agustinustheo/packmule/internal/coordinator"
+	"github.com/agustinustheo/packmule/internal/github"
+	"github.com/agustinustheo/packmule/internal/guest"
+	"github.com/agustinustheo/packmule/internal/hostload"
+	"github.com/agustinustheo/packmule/internal/lima"
+	"github.com/agustinustheo/packmule/internal/state"
+	"github.com/agustinustheo/packmule/internal/vmspec"
 )
 
 // GitHubAPI is what the manager needs from GitHub. Tests use a fake.
 type GitHubAPI interface {
 	GenerateJITConfig(ctx context.Context, scope, name string, labels []string, group int, workFolder string) (*github.JITConfig, error)
+	GetRunner(ctx context.Context, scope string, id int64) (github.Runner, error)
 	ListRunners(ctx context.Context, scope string) ([]github.Runner, error)
 	DeleteRunner(ctx context.Context, scope string, id int64) error
 	QueuedJobs(ctx context.Context, repo string, maxRuns int) ([]github.Job, error)
@@ -33,34 +35,44 @@ type GitHubAPI interface {
 	LatestRunnerVersion(ctx context.Context) (string, error)
 }
 
+// CoordinatorClient is what the manager needs from a Packmule coordinator.
+type CoordinatorClient interface {
+	Heartbeat(ctx context.Context, req coordinator.HeartbeatRequest) (*coordinator.HeartbeatResponse, error)
+}
+
 // Manager runs passes that make the VMs match the config.
 type Manager struct {
-	Cfg     *config.Config
-	Lima    lima.Driver
-	GH      GitHubAPI
-	Store   *state.Store
-	Sampler hostload.Sampler
-	Log     *log.Logger
+	Cfg         *config.Config
+	Lima        lima.Driver
+	GH          GitHubAPI
+	Coordinator CoordinatorClient
+	Store       *state.Store
+	Sampler     hostload.Sampler
+	Log         *log.Logger
 	// Wait makes long actions such as creating a VM finish inside the pass.
 	// The agent leaves it off so one slow VM does not hold up the others.
 	Wait bool
 	// Now is the clock. Tests replace it.
 	Now func() time.Time
 
-	mu          sync.Mutex
-	inflight    map[string]string
-	lastBusy    map[string]time.Time
-	backoff     map[string]time.Time
-	baseFail    map[string]time.Time
-	baseLocks   map[string]*sync.Mutex
-	repoChecks  map[string]repoCheck
-	lastNotes   map[string]string
-	lastPrune   map[string]time.Time
-	versionAt   time.Time
-	latestVer   string
-	updating    map[string]bool
-	wg          sync.WaitGroup
-	lastVerdict *hostload.Verdict
+	mu             sync.Mutex
+	inflight       map[string]string
+	lastBusy       map[string]time.Time
+	backoff        map[string]time.Time
+	baseFail       map[string]time.Time
+	baseLocks      map[string]*sync.Mutex
+	repoChecks     map[string]repoCheck
+	lastNotes      map[string]string
+	nextStandalone time.Time
+	lastPrune      map[string]time.Time
+	versionAt      time.Time
+	latestVer      string
+	updating       map[string]bool
+	wg             sync.WaitGroup
+	lastVerdict    *hostload.Verdict
+	reservations   map[string]*localReservation
+	lastReports    map[string]coordinator.PoolReport
+	wakeCh         chan struct{}
 }
 
 type repoCheck struct {
@@ -83,6 +95,9 @@ func (m *Manager) init() {
 	m.lastNotes = map[string]string{}
 	m.lastPrune = map[string]time.Time{}
 	m.updating = map[string]bool{}
+	m.reservations = map[string]*localReservation{}
+	m.lastReports = map[string]coordinator.PoolReport{}
+	m.wakeCh = make(chan struct{}, 1)
 	if m.Now == nil {
 		m.Now = time.Now
 	}
@@ -98,10 +113,10 @@ func (m *Manager) WaitIdle() { m.wg.Wait() }
 func (m *Manager) Busy() bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return len(m.inflight) > 0
+	return len(m.inflight) > 0 || len(m.updating) > 0
 }
 
-// EffectivePool applies a `corral scale` override to a pool.
+// EffectivePool applies a `packmule scale` override to a pool.
 func EffectivePool(p config.Pool, o state.Override) (config.Pool, bool) {
 	if o.Min != nil {
 		p.VMs.Min = *o.Min
@@ -137,14 +152,31 @@ func (m *Manager) Pass(ctx context.Context) (*PassResult, error) {
 	}
 	verdict := m.verdict(ctx, insts)
 	res := &PassResult{Verdict: verdict, Plans: map[string]Plan{}}
+	// Coordinated provisioning wakes the agent more often than host.interval.
+	// Keep standalone GitHub queue polling on the configured cadence.
+	standalone := m.Wait || m.Coordinator == nil || !m.Now().Before(m.nextStandalone)
+	if standalone {
+		m.nextStandalone = m.Now().Add(m.Cfg.Host.Interval.D())
+	}
+	var coordPools []coordPoolInput
 	for i := range m.Cfg.Pools {
 		pool, pinned := EffectivePool(m.Cfg.Pools[i], overrides[m.Cfg.Pools[i].Name])
+		if pool.IsCoordinatedRunner() {
+			coordPools = append(coordPools, coordPoolInput{pool: pool, pinned: pinned})
+			continue
+		}
+		if !standalone {
+			continue
+		}
 		plan, err := m.passPool(ctx, &pool, pinned, insts, verdict)
 		if err != nil {
 			m.Log.Printf("pool %s: %v", pool.Name, err)
 			continue
 		}
 		res.Plans[pool.Name] = plan
+	}
+	if len(coordPools) > 0 {
+		m.passCoordinatedPools(ctx, coordPools, insts, verdict, res)
 	}
 	if m.Wait {
 		m.wg.Wait()
@@ -360,7 +392,7 @@ func (m *Manager) syncGuest(ctx context.Context, pool *config.Pool, vm string, v
 	out, err := m.Lima.Shell(ctx, vm, nil, "sudo", guest.GuestPath, "version")
 	if err != nil || strings.TrimSpace(string(out)) != guest.Version {
 		if _, err := m.Lima.Shell(ctx, vm, strings.NewReader(guest.InstallScript()), "sudo", "bash", "-s"); err != nil {
-			return fmt.Errorf("cannot install the corral scripts: %w", err)
+			return fmt.Errorf("cannot install the packmule scripts: %w", err)
 		}
 	}
 	s, err := m.settings(pool, verdict)
@@ -386,7 +418,7 @@ func (m *Manager) noteQuickExits(vm string, st *guest.Status) {
 			m.mu.Lock()
 			if _, ok := m.backoff[key]; !ok {
 				m.backoff[key] = started.Add(5 * time.Minute)
-				m.Log.Printf("%s: the runner in slot %d stopped within 90 seconds without a job. The slot waits 5 minutes. See `corral logs %s %d`.", vm, s.Number, vm, s.Number)
+				m.Log.Printf("%s: the runner in slot %d stopped within 90 seconds without a job. The slot waits 5 minutes. See `packmule logs %s %d`.", vm, s.Number, vm, s.Number)
 			}
 			m.mu.Unlock()
 		}
@@ -637,6 +669,7 @@ func (m *Manager) long(ctx context.Context, vm, action string, fn func(context.C
 			m.mu.Lock()
 			delete(m.inflight, vm)
 			m.mu.Unlock()
+			m.signalWake()
 		}()
 		if err := fn(ctx); err != nil {
 			m.Log.Printf("%s: %s failed: %v", vm, action, err)
@@ -677,7 +710,7 @@ func (m *Manager) removeIdleRunners(ctx context.Context, pool *config.Pool, v VM
 	return nil
 }
 
-// RemoveVM deletes one corral VM. For a runner VM it first removes the idle
+// RemoveVM deletes one packmule VM. For a runner VM it first removes the idle
 // runners from GitHub, and it refuses while a slot runs a job.
 func (m *Manager) RemoveVM(ctx context.Context, name string) error {
 	m.init()
@@ -796,7 +829,7 @@ func (m *Manager) markBaseFailed(pool string) {
 func (m *Manager) provisionError(ctx context.Context, vm string) string {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	out, _ := m.Lima.Shell(ctx, vm, nil, "sudo", "sh", "-c", "cat /run/corral/failed 2>/dev/null; tail -n 15 /var/log/cloud-init-output.log 2>/dev/null")
+	out, _ := m.Lima.Shell(ctx, vm, nil, "sudo", "sh", "-c", "cat /run/packmule/failed 2>/dev/null; tail -n 15 /var/log/cloud-init-output.log 2>/dev/null")
 	s := strings.TrimSpace(string(out))
 	if s == "" {
 		return ""
@@ -833,20 +866,25 @@ func (m *Manager) create(ctx context.Context, pool *config.Pool, n int, verdict 
 }
 
 func (m *Manager) startRunner(ctx context.Context, pool *config.Pool, ref SlotRef) error {
+	_, _, err := m.startRunnerWithLabels(ctx, pool, ref, pool.Runner.Labels)
+	return err
+}
+
+func (m *Manager) startRunnerWithLabels(ctx context.Context, pool *config.Pool, ref SlotRef, labels []string) (int64, string, error) {
 	_, n, _ := vmspec.ParseVMName(ref.VM)
 	name := runnerName(m.Cfg.Host.Name, pool.Name, n, ref.Slot, m.Now())
 	scope := pool.Runner.Scope()
-	jit, err := m.GH.GenerateJITConfig(ctx, scope, name, pool.Runner.Labels, pool.Runner.Group, "_work")
+	jit, err := m.GH.GenerateJITConfig(ctx, scope, name, labels, pool.Runner.Group, "_work")
 	if err != nil {
-		return fmt.Errorf("cannot register a runner: %w", err)
+		return 0, "", fmt.Errorf("cannot register a runner: %w", err)
 	}
 	stdin := strings.NewReader(jit.EncodedJITConfig + "\n")
 	if _, err := m.Lima.Shell(ctx, ref.VM, stdin, "sudo", guest.GuestPath, "slot-start", strconv.Itoa(ref.Slot), strconv.FormatInt(jit.Runner.ID, 10)); err != nil {
 		if derr := m.GH.DeleteRunner(ctx, scope, jit.Runner.ID); derr != nil {
 			m.Log.Printf("%s: cannot remove runner %s after it failed to start: %v", ref.VM, name, derr)
 		}
-		return fmt.Errorf("cannot start the runner: %w", err)
+		return 0, "", fmt.Errorf("cannot start the runner: %w", err)
 	}
 	m.Log.Printf("%s: slot %d: runner %s is waiting for a job", ref.VM, ref.Slot, name)
-	return nil
+	return jit.Runner.ID, name, nil
 }

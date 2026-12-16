@@ -1,4 +1,4 @@
-// Command corral manages Lima VMs that serve as GitHub Actions runners and as
+// Command packmule manages Lima VMs that serve as GitHub Actions runners and as
 // build boxes for remote builds.
 package main
 
@@ -14,33 +14,35 @@ import (
 	"strings"
 	"syscall"
 
-	"github.com/agustinustheo/corral/internal/config"
-	"github.com/agustinustheo/corral/internal/fleet"
-	"github.com/agustinustheo/corral/internal/github"
-	"github.com/agustinustheo/corral/internal/hostload"
-	"github.com/agustinustheo/corral/internal/lima"
-	"github.com/agustinustheo/corral/internal/state"
+	"github.com/agustinustheo/packmule/internal/config"
+	"github.com/agustinustheo/packmule/internal/fleet"
+	"github.com/agustinustheo/packmule/internal/github"
+	"github.com/agustinustheo/packmule/internal/hostload"
+	"github.com/agustinustheo/packmule/internal/lima"
+	"github.com/agustinustheo/packmule/internal/state"
 )
 
 // version is set at build time with -ldflags "-X main.version=...".
 var version = "dev"
 
-const usage = `corral runs GitHub Actions runners and build boxes in Lima VMs.
+const usage = `packmule runs GitHub Actions runners and build boxes in Lima VMs.
 
 Usage:
-  corral [--config FILE] <command> [arguments]
+  packmule [--config FILE] <command> [arguments]
 
 Set up:
   init       Write a starting config file
   doctor     Check Lima, virtualization, keys, GitHub access and the config
+  disable-sharing  Open a macOS profile to disable Handoff, Universal Control and AirDrop
   service    Install or remove the agent as a login service (install, uninstall, status)
 
 Run the pools:
-  up         Create and start VMs until each pool has what the config asks for
-  agent      Keep the pools right forever: scale with the job queue and the host load
-  scale      Change the number of VMs or slots: corral scale build=3 runner=2x4 runner=auto
-  down       Stop the VMs of all or some pools and keep them stopped
-  destroy    Delete the VMs and base images of all or some pools
+  up           Create and start VMs until each pool has what the config asks for
+  agent        Keep the pools right forever: scale with the job queue and the host load
+  coordinator  Run the HTTP coordinator for opt-in coordinated runner pools
+  scale        Change the number of VMs or slots: packmule scale build=3 runner=2x4 runner=auto
+  down         Stop the VMs of all or some pools and keep them stopped
+  destroy      Delete the VMs and base images of all or some pools
 
 Use them:
   run        Run a command in a build box on a snapshot of this checkout
@@ -49,15 +51,15 @@ Use them:
   key        Print the public SSH key that this machine uses for build boxes
   shell      Open a shell in a VM
   logs       Show the GitHub runner log of a VM slot
-  version    Print the corral version
+  version    Print the packmule version
 
-The config is read from $CORRAL_CONFIG or ~/.config/corral/corral.yaml.
+The config is read from $PACKMULE_CONFIG or ~/.config/packmule/packmule.yaml.
 `
 
 func main() {
 	code, err := run(os.Args[1:], os.Stdout, os.Stderr)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "corral: %v\n", err)
+		fmt.Fprintf(os.Stderr, "packmule: %v\n", err)
 		if code == 0 {
 			code = 1
 		}
@@ -91,7 +93,7 @@ func run(args []string, stdout, stderr io.Writer) (int, error) {
 			fmt.Fprintln(stdout, version)
 			return 0, nil
 		default:
-			return 2, fmt.Errorf("unknown option %s. See `corral --help`", args[0])
+			return 2, fmt.Errorf("unknown option %s. See `packmule --help`", args[0])
 		}
 	}
 	if len(args) == 0 {
@@ -110,12 +112,16 @@ func run(args []string, stdout, stderr io.Writer) (int, error) {
 		return 0, nil
 	case "init":
 		return a.cmdInit(rest)
+	case "disable-sharing":
+		return a.cmdDisableSharing(ctx, rest)
 	case "doctor":
 		return a.cmdDoctor(ctx, rest)
 	case "up":
 		return a.cmdUp(ctx, rest)
 	case "agent":
 		return a.cmdAgent(ctx, rest)
+	case "coordinator":
+		return a.cmdCoordinator(ctx, rest)
 	case "status":
 		return a.cmdStatus(ctx, rest)
 	case "scale":
@@ -137,7 +143,7 @@ func run(args []string, stdout, stderr io.Writer) (int, error) {
 	case "service":
 		return a.cmdService(ctx, rest)
 	default:
-		return 2, fmt.Errorf("unknown command %q. See `corral --help`", cmd)
+		return 2, fmt.Errorf("unknown command %q. See `packmule --help`", cmd)
 	}
 }
 
@@ -148,7 +154,7 @@ func (a *app) load() (*config.Config, error) {
 func newFlags(name, synopsis string) *flag.FlagSet {
 	fs := flag.NewFlagSet(name, flag.ContinueOnError)
 	fs.Usage = func() {
-		fmt.Fprintf(fs.Output(), "Usage: corral %s\n", synopsis)
+		fmt.Fprintf(fs.Output(), "Usage: packmule %s\n", synopsis)
 		fs.PrintDefaults()
 	}
 	return fs
@@ -170,6 +176,7 @@ func limactlFor(cfg *config.Config, logw io.Writer) *lima.Limactl {
 	return &lima.Limactl{
 		Path:         cfg.Lima.Limactl,
 		Home:         cfg.Lima.Home,
+		StateDir:     cfg.Host.StateDir,
 		Owner:        cfg.Lima.Owner,
 		StartTimeout: cfg.Lima.StartTimeout.D().String(),
 		Log:          logw,

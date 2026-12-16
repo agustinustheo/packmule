@@ -40,7 +40,7 @@ func TestParseBuildboxStatus(t *testing.T) {
 }
 
 func TestParseStatusRejectsGarbage(t *testing.T) {
-	for _, bad := range []string{"", "sudo: corral-guest: command not found", "slot=1 listener=1"} {
+	for _, bad := range []string{"", "sudo: packmule-guest: command not found", "slot=1 listener=1"} {
 		if _, err := ParseStatus([]byte(bad)); err == nil {
 			t.Errorf("ParseStatus(%q) accepted bad output", bad)
 		}
@@ -63,7 +63,7 @@ func TestConfigureInputHash(t *testing.T) {
 }
 
 func TestScriptsParse(t *testing.T) {
-	for name, body := range map[string]string{"corral-guest": GuestScript(), "corral-worker": WorkerScript(), "install": InstallScript()} {
+	for name, body := range map[string]string{"packmule-guest": GuestScript(), "packmule-worker": WorkerScript(), "install": InstallScript()} {
 		f := filepath.Join(t.TempDir(), name)
 		os.WriteFile(f, []byte(body), 0o700)
 		if out, err := exec.Command("bash", "-n", f).CombinedOutput(); err != nil {
@@ -71,7 +71,7 @@ func TestScriptsParse(t *testing.T) {
 		}
 	}
 	if !strings.Contains(GuestScript(), "'"+Version+"'") {
-		t.Error("corral-guest does not report its version")
+		t.Error("packmule-guest does not report its version")
 	}
 }
 
@@ -80,7 +80,7 @@ func TestShellcheck(t *testing.T) {
 	if err != nil {
 		t.Skip("shellcheck is not installed")
 	}
-	for name, body := range map[string]string{"corral-guest": GuestScript(), "corral-worker": WorkerScript()} {
+	for name, body := range map[string]string{"packmule-guest": GuestScript(), "packmule-worker": WorkerScript()} {
 		f := filepath.Join(t.TempDir(), name)
 		os.WriteFile(f, []byte(body), 0o700)
 		if out, err := exec.Command(sc, "-S", "warning", f).CombinedOutput(); err != nil {

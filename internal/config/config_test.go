@@ -30,7 +30,7 @@ host: {name: box}
 pools:
   - name: ci
     kind: runner
-    runner: {repo: acme/app, labels: [corral, GPU]}
+    runner: {repo: acme/app, labels: [packmule, GPU]}
   - name: build
     kind: buildbox
 `))
@@ -44,7 +44,7 @@ pools:
 	if ci.Runner.Recycle != RecycleSlot || ci.Runner.Version != "latest" || ci.Runner.Group != 1 {
 		t.Errorf("runner defaults: %+v", ci.Runner)
 	}
-	want := []string{"self-hosted", "linux", GuestArch(), "corral", "GPU"}
+	want := []string{"self-hosted", "linux", GuestArch(), "packmule", "GPU"}
 	if strings.Join(ci.Runner.Labels, ",") != strings.Join(want, ",") {
 		t.Errorf("labels = %v, want %v", ci.Runner.Labels, want)
 	}
@@ -132,5 +132,59 @@ func TestRemoteTargetsNeedHostKey(t *testing.T) {
 	_, err := Parse([]byte("remote:\n  targets:\n    - address: 10.0.0.2:2222\n      key: ~/.ssh/k\n"))
 	if err == nil || !strings.Contains(err.Error(), "host_key is required") {
 		t.Fatalf("got %v", err)
+	}
+}
+
+func TestRemoteTargets(t *testing.T) {
+	const prefix = "remote:\n  local: false\n  targets:\n"
+	const target = "    - {name: worker, address: '[2001:db8::1]:2222', host_key: example}\n"
+	if _, err := Parse([]byte(prefix + target)); err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range []string{target + target, strings.Replace(target, "2222", "0", 1), strings.Replace(target, "2222", "65536", 1), strings.Replace(target, "2222", "ssh", 1)} {
+		if _, err := Parse([]byte(prefix + bad)); err == nil {
+			t.Fatalf("accepted %s", bad)
+		}
+	}
+}
+
+func TestCoordinatorConfig(t *testing.T) {
+	cfg, err := Parse([]byte(`
+coordinator:
+  url: https://100.64.0.1:8787/
+pools:
+  - name: ci
+    kind: runner
+    runner:
+      repo: acme/app
+      labels: [packmule]
+      coordinated: true
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Coordinator.URL != "https://100.64.0.1:8787" {
+		t.Fatalf("url = %q", cfg.Coordinator.URL)
+	}
+	if cfg.Coordinator.TokenEnv != "PACKMULE_COORDINATOR_AGENT_TOKEN" {
+		t.Fatalf("token_env = %q", cfg.Coordinator.TokenEnv)
+	}
+	if !cfg.Pools[0].IsCoordinatedRunner() {
+		t.Fatal("pool should be coordinated")
+	}
+
+	if _, err := Parse([]byte(`
+pools:
+  - name: ci
+    kind: runner
+    runner: {repo: acme/app, coordinated: true}
+`)); err == nil || !strings.Contains(err.Error(), "requires coordinator.url") {
+		t.Fatalf("coordinated without url must fail, got %v", err)
+	}
+
+	for _, bad := range []string{"ftp://127.0.0.1:8787", "http://user:pass@127.0.0.1:8787", "http://127.0.0.1:8787?x=1", "not-a-url"} {
+		if _, err := Parse([]byte("coordinator:\n  url: " + bad + "\n")); err == nil {
+			t.Fatalf("bad coordinator url %q was accepted", bad)
+		}
 	}
 }

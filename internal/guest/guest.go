@@ -1,4 +1,4 @@
-// Package guest holds the scripts corral installs in each VM and the code
+// Package guest holds the scripts packmule installs in each VM and the code
 // that talks to them.
 package guest
 
@@ -13,28 +13,28 @@ import (
 	"strings"
 )
 
-//go:embed corral-guest.sh
+//go:embed packmule-guest.sh
 var guestScript string
 
-//go:embed corral-worker.sh
+//go:embed packmule-worker.sh
 var workerScript string
 
 // Paths of the scripts in the VM.
 const (
-	GuestPath  = "/usr/local/sbin/corral-guest"
-	WorkerPath = "/usr/local/bin/corral-worker"
+	GuestPath  = "/usr/local/sbin/packmule-guest"
+	WorkerPath = "/usr/local/bin/packmule-worker"
 )
 
-// Version identifies the scripts of this corral build.
+// Version identifies the scripts of this packmule build.
 var Version = func() string {
 	sum := sha256.Sum256([]byte(guestScript + "\x00" + workerScript))
 	return hex.EncodeToString(sum[:])[:12]
 }()
 
-// GuestScript returns corral-guest with its version filled in.
+// GuestScript returns packmule-guest with its version filled in.
 func GuestScript() string { return strings.ReplaceAll(guestScript, "@VERSION@", Version) }
 
-// WorkerScript returns corral-worker.
+// WorkerScript returns packmule-worker.
 func WorkerScript() string { return workerScript }
 
 // InstallScript returns a root shell script that installs both scripts.
@@ -55,7 +55,7 @@ func InstallScript() string {
 
 func dir(p string) string { return p[:strings.LastIndex(p, "/")] }
 
-// Settings are written into the VM by `corral-guest configure`.
+// Settings are written into the VM by `packmule-guest configure`.
 type Settings struct {
 	Kind           string
 	Slots          int
@@ -65,7 +65,7 @@ type Settings struct {
 	HostKey        string
 }
 
-// ConfigureInput encodes settings for `corral-guest configure` and returns the
+// ConfigureInput encodes settings for `packmule-guest configure` and returns the
 // hash to pass as its argument.
 func ConfigureInput(s Settings) ([]byte, string) {
 	var b bytes.Buffer
@@ -105,7 +105,7 @@ type Slot struct {
 	Started  int64
 }
 
-// Status is what `corral-guest status` reports.
+// Status is what `packmule-guest status` reports.
 type Status struct {
 	Kind          string
 	Slots         int
@@ -132,7 +132,7 @@ func (s Status) Busy() int {
 	return n
 }
 
-// ParseStatus reads the output of `corral-guest status`.
+// ParseStatus reads the output of `packmule-guest status`.
 func ParseStatus(out []byte) (Status, error) {
 	var st Status
 	seenHeader := false

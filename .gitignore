@@ -1,6 +1,6 @@
 /bin/
-/corral.yaml
-/.corral/
+/packmule.yaml
+/.packmule/
 .env
 .env.*
 *.pem

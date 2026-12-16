@@ -1,4 +1,4 @@
-// Package hostload measures how busy this machine is, so corral starts new
+// Package hostload measures how busy this machine is, so packmule starts new
 // work only when the owner does not need the machine.
 package hostload
 
@@ -7,7 +7,7 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/agustinustheo/corral/internal/config"
+	"github.com/agustinustheo/packmule/internal/config"
 )
 
 // Load is one measurement of the host.
@@ -42,7 +42,7 @@ type Verdict struct {
 	UserActive bool
 }
 
-// Sampler measures the host. vmPIDs are the processes of the corral VMs.
+// Sampler measures the host. vmPIDs are the processes of the packmule VMs.
 type Sampler interface {
 	Sample(ctx context.Context, vmPIDs []int) (Load, error)
 }
@@ -57,7 +57,7 @@ func Decide(l Load, h config.Host) Verdict {
 			config.Size(l.MemAvailable).String(), h.ReserveMemory.String())}
 	}
 	if other := l.OtherCPUPercent(); other >= h.MaxCPUPercent {
-		return Verdict{Reason: fmt.Sprintf("CPU use outside corral VMs is %.0f%%, at or above the %.0f%% limit", other, h.MaxCPUPercent)}
+		return Verdict{Reason: fmt.Sprintf("CPU use outside packmule VMs is %.0f%%, at or above the %.0f%% limit", other, h.MaxCPUPercent)}
 	}
 	if h.IdleSeconds > 0 {
 		if !l.IdleKnown {
