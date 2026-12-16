@@ -123,6 +123,8 @@ shift
 cmd="$*"
 cmd=${cmd//@WORKERPATH@/$FAKE_WORKER}
 export HOME=$FAKE_HOME
+# A real ssh session does not carry the client's Git variables.
+unset GIT_DIR GIT_INDEX_FILE GIT_WORK_TREE GIT_PREFIX GIT_COMMON_DIR
 cd "$HOME"
 exec bash -c "$cmd"
 `
@@ -534,6 +536,31 @@ func TestRunStagedUsesHookIndex(t *testing.T) {
 	t.Setenv("GIT_INDEX_FILE", ".git/next-index")
 	code, out, e, err := runWith(t, sshPath, repo, func(o *Options) { o.Staged = true }, "cat", "a.txt")
 	if err != nil || code != 0 || strings.TrimSpace(out) != "commit -a" {
+		t.Fatalf("%d %v %q\n%s", code, err, out, e)
+	}
+}
+
+// A hook in a linked worktree may run with GIT_DIR set to the worktree's git
+// directory. The submodule there has its own objects, which must be found.
+func TestRunStagedFromHookInWorktree(t *testing.T) {
+	sshPath := setupFakeBox(t)
+	lib := newRepo(t)
+	repo := newRepo(t)
+	git(t, repo, "-c", "protocol.file.allow=always", "submodule", "add", "-q", lib, "lib")
+	git(t, repo, "commit", "-q", "-m", "add lib")
+	wt := filepath.Join(t.TempDir(), "wt")
+	git(t, repo, "worktree", "add", "-q", wt)
+	git(t, wt, "-c", "protocol.file.allow=always", "submodule", "update", "-q", "--init")
+	// A new commit in the worktree's submodule, staged in the worktree.
+	write(t, filepath.Join(wt, "lib", "a.txt"), "new in submodule\n")
+	git(t, filepath.Join(wt, "lib"), "commit", "-q", "-am", "change")
+	git(t, wt, "add", "lib")
+	gitDir := git(t, wt, "rev-parse", "--absolute-git-dir")
+	t.Chdir(wt)
+	t.Setenv("GIT_DIR", gitDir)
+	t.Setenv("GIT_INDEX_FILE", filepath.Join(gitDir, "index"))
+	code, out, e, err := runWith(t, sshPath, wt, func(o *Options) { o.Staged = true }, "cat", "lib/a.txt")
+	if err != nil || code != 0 || strings.TrimSpace(out) != "new in submodule" {
 		t.Fatalf("%d %v %q\n%s", code, err, out, e)
 	}
 }
