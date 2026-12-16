@@ -67,13 +67,69 @@ and installs the background agent.
 
 1. It records your working tree as a commit on top of `HEAD`, including uncommitted and untracked files and skipping ignored files. Your local checkout and index stay untouched.
 2. It repeats this for each initialized submodule.
-3. It pushes those commits to a Git mirror inside the build box. Only new objects travel, because the last base commit stays in the mirror.
-4. The build box checks the snapshot out in a worktree for your checkout and slot, then runs `bash -lc '<your command>'` in the same subdirectory you ran `packmule run` from. Your changes appear as staged changes, so `git diff --cached` shows them.
-5. Output streams back to your terminal, and `packmule run` exits with your command's exit code.
+3. It pushes those commits to a Git mirror inside the build box. Only new objects travel, because the last base commit stays in the mirror. Your upstream branch and `origin/HEAD` go along too (`origin/main` or `origin/master` when `origin/HEAD` is not set), so tools that compare against them work in the box.
+4. The build box checks the snapshot out in a worktree for your checkout and slot.
+5. It runs the dependency setup (see below) when it is needed.
+6. It runs `bash -lc '<your command>'` in the same subdirectory you ran `packmule run` from. Your changes appear as staged changes, so `git diff --cached` shows them.
+7. Output streams back to your terminal, and `packmule run` exits with your command's exit code.
 
 Worktrees persist between jobs, so build caches like `node_modules` and
 `target/` survive. Files not in the snapshot are cleaned out before each run, so
-nothing leaks between jobs except ignored files.
+nothing leaks between jobs except ignored files. Each build box keeps the most
+recently used worktrees (at least 6, and one more than its slots) and deletes
+older ones.
+
+### Files that stay on your machine
+
+`packmule run` never sends untracked files that often hold secrets: `.env`,
+`.env.*` (but not `.env.example`), `*.pem`, `*.key`, `*.p12`, `*.pfx`,
+`id_rsa`, `id_ed25519`, `.npmrc` and `.netrc`, in any directory. It prints the
+files it left out. Tracked files are always sent, because they are already in
+your Git history. Add more globs with `remote.keep_local` in the
+[config](config.md); a glob that starts with `!` sends matching files after all.
+
+### Dependency setup
+
+Before your command runs, the build box installs dependencies in the worktree.
+It runs the setup again only when the setup command or one of its input files
+changed, or when one of its outputs is missing. A failed setup stops the job
+with exit code 79, before your command runs.
+
+Without a config, `packmule run` picks the setup from the lock file at the root
+of the checkout:
+
+| Lock file | Setup command |
+|---|---|
+| `pnpm-lock.yaml` | `pnpm install --frozen-lockfile` |
+| `package-lock.json` | `npm ci` |
+| `yarn.lock` | `yarn install --frozen-lockfile` |
+| `bun.lock`, `bun.lockb` | `bun install --frozen-lockfile` |
+
+Its output is `node_modules`. For anything else, add `.packmule.yaml` to the
+root of the checkout:
+
+```yaml
+setup:
+  command: uv sync --frozen        # runs with bash -lc at the checkout root
+  inputs: [uv.lock, pyproject.toml] # Git globs, such as "packages/*/package.json"
+  outputs: [.venv]                  # must be ignored by Git
+```
+
+`setup: {}` turns the setup off for the checkout, and `packmule run --no-setup`
+skips it for one run. The setup runs with `PACKMULE_SETUP=1`, and your command
+runs with `PACKMULE_JOB=1`.
+
+### Staged changes only
+
+`packmule run --staged -- CMD` sends the Git index instead of the working tree:
+your staged changes, without unstaged or untracked files, and each submodule at
+the commit that the index records. Use it in a pre-commit hook, so the checks
+see exactly what you are about to commit:
+
+```sh
+#!/bin/sh
+exec packmule run --staged -- pnpm lint-staged
+```
 
 If you press Ctrl-C, `packmule run` stops the job in the build box too.
 

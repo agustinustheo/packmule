@@ -4,24 +4,26 @@
 #   packmule-worker init <mirror-id>...
 #   packmule-worker run --checkout <id> --repo <mirror-id> --ref <ref> \
 #     --snapshot <commit> --base <commit|-> --token <token> --prefix <dir> \
-#     [--subs64 <list>] [--wait <seconds>] -- <base64 command>
+#     [--subs64 <list>] [--setup64 <spec>] [--wait <seconds>] -- <base64 command>
 #
 # Exit codes before the job starts: 2 bad request, 75 worktree busy, 76 all
-# slots busy, 77 this build box takes no new jobs, 78 checkout failed. After the
-# start marker, the exit code is the exit code of the job.
+# slots busy, 77 this build box takes no new jobs, 78 checkout failed, 79
+# dependency setup failed. After the start marker, the exit code is the exit
+# code of the job.
 set -euo pipefail
 export LC_ALL=C
 exec 3>&1
 exec 1>&2
 
-# The Git commands of this script must not run hooks from the checkout.
+# The Git commands of this script must not run hooks from the checkout. The
+# setup step and the job run without this override.
 export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null
 
 state=$HOME/packmule
 mirrors=$state/mirrors
 worktrees=$state/worktrees
 jobs=$HOME/.packmule/jobs
-mkdir -p "$mirrors" "$worktrees" "$state/locks" "$jobs"
+mkdir -p "$mirrors" "$worktrees" "$state/locks" "$state/used" "$state/setup" "$jobs"
 
 fail() {
   local code=$1
@@ -49,7 +51,7 @@ fi
 
 [[ ${1:-} == run ]] || fail 2 "usage: packmule-worker init|run"
 shift
-checkout='' repo='' ref='' snapshot='' base='' token='' prefix='' subs64='' wait=60
+checkout='' repo='' ref='' snapshot='' base='' token='' prefix='' subs64='' setup64='' wait=60
 while [[ $# -gt 0 ]]; do
   case $1 in
     --checkout) checkout=$2; shift 2 ;;
@@ -60,6 +62,7 @@ while [[ $# -gt 0 ]]; do
     --token) token=$2; shift 2 ;;
     --prefix) prefix=$2; shift 2 ;;
     --subs64) subs64=$2; shift 2 ;;
+    --setup64) setup64=$2; shift 2 ;;
     --wait) wait=$2; shift 2 ;;
     --) shift; break ;;
     *) fail 2 "unknown worker argument '$1'" ;;
@@ -87,6 +90,20 @@ if [[ -n $subs64 ]]; then
   done < <(printf '%s' "$subs64" | base64 -d)
 fi
 
+setup_cmd='' setup_inputs=() setup_outputs=()
+if [[ -n $setup64 ]]; then
+  while IFS=$'\t' read -r kind value; do
+    case $kind in
+      cmd) setup_cmd=$(printf '%s' "$value" | base64 -d) || fail 2 "setup command is not valid" ;;
+      in) safe_path "$value" || fail 2 "setup input '$value' is not inside the checkout"; setup_inputs+=("$value") ;;
+      out) safe_path "$value" || fail 2 "setup output '$value' is not inside the checkout"; setup_outputs+=("$value") ;;
+      '') ;;
+      *) fail 2 "setup spec is not valid" ;;
+    esac
+  done < <(printf '%s' "$setup64" | base64 -d)
+  [[ -n $setup_cmd ]] || fail 2 "setup spec has no command"
+fi
+
 cleanup() {
   local i
   git -C "$mirrors/$repo.git" update-ref -d "$ref" 2>/dev/null || true
@@ -99,7 +116,7 @@ trap cleanup EXIT
 
 [[ -f /etc/packmule/paused ]] && fail 77 "this build box takes no new jobs now (its host is busy)."
 
-slots=$(tr -dc '0-9' < /etc/packmule/slots 2>/dev/null || true)
+slots=$(tr -dc '0-9' 2>/dev/null < /etc/packmule/slots || true)
 [[ $slots =~ ^[1-9][0-9]*$ ]] || slots=1
 
 slot_fd=
@@ -132,11 +149,32 @@ for ((n = 1; n <= slots; n++)); do
   exec {wfd}>&-
 done
 [[ -n $lane ]] || fail 75 "every worktree of this checkout is busy."
+touch "$state/used/$lane"
+
+# Keep the most recently used worktrees, at least one more than the slots, and
+# delete older ones that no job holds.
+prune() {
+  local keep=$((slots + 1)) dir name t pfd
+  ((keep >= 6)) || keep=6
+  for dir in "$worktrees"/*; do
+    [[ -d $dir ]] || continue
+    name=${dir##*/}
+    t=$(stat -c %Y "$state/used/$name" 2>/dev/null || stat -c %Y "$dir")
+    printf '%s %s\n' "$t" "$name"
+  done | sort -rn | tail -n +$((keep + 1)) | while read -r t name; do
+    [[ $name != "$lane" ]] || continue
+    exec {pfd}>"$state/locks/worktree-$name.lock"
+    if flock -n "$pfd"; then
+      rm -rf "${worktrees:?}/$name" "$state/used/$name" "$state/setup/$name"
+    fi
+    exec {pfd}>&-
+  done
+}
 
 worktree=$worktrees/$lane
 setup() {
   if [[ ! -d $worktree/.git ]]; then
-    rm -rf "$worktree"
+    rm -rf "$worktree" "$state/setup/$lane"
     git clone --quiet --no-checkout "$mirrors/$repo.git" "$worktree"
   fi
   git -C "$worktree" remote set-url origin "$mirrors/$repo.git"
@@ -169,11 +207,45 @@ setup() {
 if ! setup; then
   fail 78 "cannot check out the snapshot in the build box. Nothing ran."
 fi
+prune || true
+
+# The dependency setup runs again only when its command or an input file
+# changed, or an output is missing. The index holds the snapshot, so the blob
+# ids of the inputs stand for their content.
+if [[ -n $setup_cmd ]]; then
+  pathspecs=()
+  for f in "${setup_inputs[@]}"; do
+    pathspecs+=(":(glob)$f")
+  done
+  inputs=''
+  if ((${#pathspecs[@]})); then
+    inputs=$(git -C "$worktree" ls-files -s -- "${pathspecs[@]}") || fail 78 "cannot read the setup inputs. Nothing ran."
+  fi
+  hash=$(printf '%s\0%s' "$setup_cmd" "$inputs" | sha256sum | cut -c1-64)
+  marker=$state/setup/$lane
+  need=1
+  if [[ -f $marker && $(cat "$marker") == "$hash" ]]; then
+    need=
+    for f in "${setup_outputs[@]}"; do
+      [[ -e $worktree/$f ]] || need=1
+    done
+  fi
+  if [[ -n $need ]]; then
+    rm -f "$marker"
+    printf 'packmule: setting up dependencies: %s\n' "$setup_cmd"
+    if ! (cd "$worktree" && unset GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0 &&
+      PACKMULE_SETUP=1 bash -lc "$setup_cmd" < /dev/null); then
+      fail 79 "dependency setup failed: $setup_cmd. Nothing ran. Fix the setup or its inputs, or skip it with --no-setup."
+    fi
+    printf '%s\n' "$hash" > "$marker"
+  fi
+fi
 
 cd "$worktree${prefix:+/$prefix}" || fail 78 "directory '$prefix' does not exist in the snapshot. Nothing ran."
 printf 'packmule: running on %s, slot %s.\n' "$(hostname)" "$slot"
 printf '__PACKMULE_STARTED_%s__\n' "$token"
 exec 1>&3 3>&-
+unset GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0
 export PACKMULE_JOB=1
 # The job runs in its own session. When the client goes away, ssh closes our
 # standard input, and the watcher stops the whole job.

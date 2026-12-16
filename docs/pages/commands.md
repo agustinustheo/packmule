@@ -15,7 +15,7 @@ title: Commands
 | `packmule scale POOL=SPEC...` | `build=3` keeps 3 VMs. `runner=2x4` keeps 2 VMs with 4 slots. `runner=0-4` scales between 0 and 4. `runner=auto` restores the config values. |
 | `packmule down [POOL...]` | Scale pools to 0 VMs and hold them there. |
 | `packmule destroy [--yes] [POOL...]` | Remove runner registrations, then delete the VMs and base images. |
-| `packmule run [--target NAME] [--fallback local\|fail] [--timeout 10m] -- CMD...` | Run a command in a build box. |
+| `packmule run [--target NAME] [--fallback local\|fail] [--timeout 10m] [--staged] [--no-setup] -- CMD...` | Run a command in a build box. `--staged` sends only the staged changes; `--no-setup` skips the dependency setup. |
 | `packmule status [--json]` | Show pools, VMs, jobs, and whether the host accepts work. |
 | `packmule targets [--address HOST]` | Print this host's build boxes as `remote.targets` entries for another machine. |
 | `packmule key` | Print the public key this machine uses to reach build boxes. |

@@ -24,7 +24,7 @@ packmule is a Go CLI that turns spare Macs and Linux machines into [Lima](https:
 VM pools for two jobs:
 
 - **GitHub Actions runners.** Single-use JIT runners start when jobs wait and exit after one job.
-- **Build boxes.** `packmule run -- make test` runs a command in a VM on a snapshot of your Git checkout, on this machine or another host.
+- **Build boxes.** `packmule run -- make test` runs a command in a VM on a snapshot of your Git checkout, on this machine or another host. It installs dependencies there first, keeps secret files such as `.env` local, and with `--staged` checks only what you are about to commit.
 
 packmule pauses new work when the host is busy, so your machine stays usable.
 Standalone runner pools need no Kubernetes, no public IP and no webhooks. An

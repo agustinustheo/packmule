@@ -29,7 +29,8 @@ const (
 	codeWorktreeBusy = 75
 	codeSlotsBusy    = 76
 	codePaused       = 77
-	codeSetupFailed  = 78
+	codeCheckout     = 78
+	codeDepsFailed   = 79
 	codeSSHFailed    = 255
 )
 
@@ -56,6 +57,13 @@ type Options struct {
 	SSH      string
 	// RetryEvery is the pause between two rounds over all targets.
 	RetryEvery time.Duration
+	// Staged sends the Git index (the staged changes) instead of the working
+	// tree, as a pre-commit hook needs.
+	Staged bool
+	// KeepLocal adds globs of untracked files that are never sent.
+	KeepLocal []string
+	// NoSetup skips the dependency setup step in the build box.
+	NoSetup bool
 }
 
 // ErrNothingRan wraps failures that happened before the command started.
@@ -95,12 +103,19 @@ func Run(ctx context.Context, o Options) (int, error) {
 		return codeBadRequest, fmt.Errorf("no build box is set up. Add a buildbox pool or remote.targets to the config: %w", ErrNothingRan)
 	}
 
-	job, err := prepare(ctx, root, o.ClientID)
+	job, err := prepare(ctx, root, o)
 	if err != nil {
 		return codeBadRequest, fmt.Errorf("cannot snapshot the checkout: %v: %w", err, ErrNothingRan)
 	}
 	job.prefix = prefix
 	job.command = shellJoin(o.Command)
+	if !o.NoSetup {
+		spec, err := loadSetup(root)
+		if err != nil {
+			return codeBadRequest, fmt.Errorf("%v: %w", err, ErrNothingRan)
+		}
+		job.setup = spec.encode()
+	}
 
 	known, err := os.CreateTemp("", "packmule-known-hosts-")
 	if err != nil {
@@ -131,7 +146,7 @@ func Run(ctx context.Context, o Options) (int, error) {
 			if errors.Is(err, context.Canceled) {
 				return 130, err
 			}
-			if code == codeSetupFailed || code == codeBadRequest {
+			if code == codeCheckout || code == codeDepsFailed || code == codeBadRequest {
 				return code, fmt.Errorf("%s: %v: %w", t.Name, err, ErrNothingRan)
 			}
 			o.say("%s did not take the job: %v", t.Name, err)
@@ -170,9 +185,11 @@ type job struct {
 	tracking map[string]string
 	prefix   string
 	command  string
+	setup    string // base64 setup spec, or ""
 }
 
-func prepare(ctx context.Context, root, clientID string) (*job, error) {
+func prepare(ctx context.Context, root string, o Options) (*job, error) {
+	clientID := o.ClientID
 	tok := make([]byte, 16)
 	if _, err := rand.Read(tok); err != nil {
 		return nil, err
@@ -193,9 +210,31 @@ func prepare(ctx context.Context, root, clientID string) (*job, error) {
 			}
 		}
 	}
-	for i, p := range paths {
+	keep := append(append([]string{}, defaultKeepLocal...), o.KeepLocal...)
+	var kept []string
+	for _, p := range paths {
 		dir := filepath.Join(root, p)
-		snap, base, err := Snapshot(ctx, dir)
+		var snap, base string
+		var err error
+		if o.Staged {
+			if p == "" {
+				snap, base, err = stagedSnapshot(ctx, dir)
+			} else {
+				// A submodule is sent at the commit its staged gitlink names.
+				var ok bool
+				snap, ok, err = stagedGitlink(ctx, j.repos, p)
+				if err == nil && !ok {
+					continue
+				}
+				base = snap
+			}
+		} else {
+			var k []string
+			snap, base, k, err = snapshot(ctx, dir, keep)
+			for _, f := range k {
+				kept = append(kept, filepath.ToSlash(filepath.Join(p, f)))
+			}
+		}
 		if err != nil {
 			if p == "" {
 				return nil, err
@@ -203,12 +242,15 @@ func prepare(ctx context.Context, root, clientID string) (*job, error) {
 			return nil, fmt.Errorf("submodule %s: %w", p, err)
 		}
 		r := repoSnap{path: p, dir: dir, snapshot: snap, base: base, mirror: mirrorID(ctx, dir, clientID)}
-		if i == 0 {
+		if len(j.repos) == 0 {
 			r.ref = j.ref
 		} else {
-			r.ref = j.ref + "-" + strconv.Itoa(i)
+			r.ref = j.ref + "-" + strconv.Itoa(len(j.repos))
 		}
 		j.repos = append(j.repos, r)
+	}
+	if len(kept) > 0 {
+		o.say("not sending these untracked files, which may hold secrets (see remote.keep_local): %s", strings.Join(kept, ", "))
 	}
 	for _, name := range trackingRefs(ctx, root) {
 		if s, err := gitOut(ctx, root, nil, "rev-parse", "--verify", "--quiet", name+"^{commit}"); err == nil {
@@ -224,7 +266,14 @@ func trackingRefs(ctx context.Context, root string) []string {
 		refs = append(refs, up)
 	}
 	if head, err := gitOut(ctx, root, nil, "symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"); err == nil && head != "" {
-		refs = append(refs, head)
+		return append(refs, head)
+	}
+	// Many clones never set origin/HEAD. Send the usual default branch, so
+	// tools that compare against origin/main still work in the build box.
+	for _, name := range []string{"refs/remotes/origin/main", "refs/remotes/origin/master"} {
+		if _, err := gitOut(ctx, root, nil, "rev-parse", "--verify", "--quiet", name+"^{commit}"); err == nil {
+			return append(refs, name)
+		}
 	}
 	return refs
 }
@@ -257,53 +306,151 @@ func normalizeURL(u string) string {
 	return strings.ToLower(u)
 }
 
+// defaultKeepLocal are untracked files that often hold secrets. packmule run
+// never sends them unless remote.keep_local says so with a "!" glob.
+var defaultKeepLocal = []string{
+	"**/.env", "**/.env.*", "!**/.env.example",
+	"**/*.pem", "**/*.key", "**/*.p12", "**/*.pfx",
+	"**/id_rsa", "**/id_ed25519", "**/.npmrc", "**/.netrc",
+}
+
+func keepPathspecs(globs []string) []string {
+	specs := make([]string, 0, len(globs))
+	for _, g := range globs {
+		if rest, ok := strings.CutPrefix(g, "!"); ok {
+			specs = append(specs, ":(exclude,glob)"+rest)
+		} else {
+			specs = append(specs, ":(glob)"+g)
+		}
+	}
+	return specs
+}
+
 // Snapshot records the working tree of a checkout, with uncommitted and
 // untracked files but without ignored ones, as a commit on top of HEAD. It
 // does not change the checkout or its index. base is HEAD, or "-" without one.
-func Snapshot(ctx context.Context, dir string) (snapshot, base string, err error) {
-	base = "-"
+// Untracked files that match the built-in secret globs stay out.
+func Snapshot(ctx context.Context, dir string) (string, string, error) {
+	snap, base, _, err := snapshot(ctx, dir, defaultKeepLocal)
+	return snap, base, err
+}
+
+func headOf(ctx context.Context, dir string) string {
 	if h, err := gitOut(ctx, dir, nil, "rev-parse", "--verify", "--quiet", "HEAD^{commit}"); err == nil && h != "" {
-		base = h
+		return h
 	}
-	indexPath, err := gitOut(ctx, dir, nil, "rev-parse", "--path-format=absolute", "--git-path", "index")
+	return "-"
+}
+
+var snapEnv = []string{
+	"GIT_AUTHOR_NAME=packmule", "GIT_AUTHOR_EMAIL=packmule@localhost",
+	"GIT_COMMITTER_NAME=packmule", "GIT_COMMITTER_EMAIL=packmule@localhost",
+}
+
+func commitTree(ctx context.Context, dir string, env []string, tree, base string) (string, error) {
+	args := []string{"commit-tree", tree, "-m", "packmule snapshot"}
+	if base != "-" {
+		args = append(args, "-p", base)
+	}
+	return gitOut(ctx, dir, append(env, snapEnv...), args...)
+}
+
+// stagedSnapshot records the index of a checkout, as the next commit would
+// hold it, on top of HEAD.
+func stagedSnapshot(ctx context.Context, dir string) (snapshot, base string, err error) {
+	base = headOf(ctx, dir)
+	tree, err := gitOut(ctx, dir, nil, "write-tree")
 	if err != nil {
 		return "", "", err
+	}
+	snapshot, err = commitTree(ctx, dir, nil, tree, base)
+	return snapshot, base, err
+}
+
+// stagedGitlink finds the commit that the staged snapshot of the closest
+// parent repository records for the submodule at path. ok is false when that
+// snapshot has no such submodule.
+func stagedGitlink(ctx context.Context, parents []repoSnap, path string) (sha string, ok bool, err error) {
+	var parent *repoSnap
+	for i := range parents {
+		p := &parents[i]
+		if p.path == "" || strings.HasPrefix(path, p.path+"/") {
+			if parent == nil || len(p.path) > len(parent.path) {
+				parent = p
+			}
+		}
+	}
+	if parent == nil {
+		return "", false, nil
+	}
+	rel := path
+	if parent.path != "" {
+		rel = strings.TrimPrefix(path, parent.path+"/")
+	}
+	out, err := gitOut(ctx, parent.dir, nil, "ls-tree", "-z", parent.snapshot, "--", rel)
+	if err != nil {
+		return "", false, err
+	}
+	fields := strings.Fields(strings.TrimSuffix(out, "\x00"))
+	if len(fields) < 3 || fields[1] != "commit" {
+		return "", false, nil
+	}
+	if _, err := gitOut(ctx, filepath.Join(parent.dir, rel), nil, "cat-file", "-e", fields[2]+"^{commit}"); err != nil {
+		return "", false, fmt.Errorf("the staged commit %s is not in the checkout", fields[2])
+	}
+	return fields[2], true, nil
+}
+
+func snapshot(ctx context.Context, dir string, keep []string) (snap, base string, kept []string, err error) {
+	base = headOf(ctx, dir)
+	indexPath, err := gitOut(ctx, dir, nil, "rev-parse", "--path-format=absolute", "--git-path", "index")
+	if err != nil {
+		return "", "", nil, err
 	}
 	tmp, err := os.CreateTemp("", "packmule-index-")
 	if err != nil {
-		return "", "", err
+		return "", "", nil, err
 	}
 	tmpName := tmp.Name()
 	tmp.Close()
 	defer os.Remove(tmpName)
 	if data, err := os.ReadFile(indexPath); err == nil {
 		if err := os.WriteFile(tmpName, data, 0o600); err != nil {
-			return "", "", err
+			return "", "", nil, err
 		}
 	} else {
 		os.Remove(tmpName)
 	}
-	env := []string{
-		"GIT_INDEX_FILE=" + tmpName,
-		"GIT_AUTHOR_NAME=packmule", "GIT_AUTHOR_EMAIL=packmule@localhost",
-		"GIT_COMMITTER_NAME=packmule", "GIT_COMMITTER_EMAIL=packmule@localhost",
-	}
+	env := []string{"GIT_INDEX_FILE=" + tmpName}
 	if _, err := gitOut(ctx, dir, env, "add", "--all", "--", "."); err != nil {
-		return "", "", err
+		return "", "", nil, err
+	}
+	if len(keep) > 0 {
+		// Untracked files only: a tracked file is already in Git history.
+		out, err := gitOut(ctx, dir, nil, append([]string{"ls-files", "-z", "--others", "--exclude-standard", "--"}, keepPathspecs(keep)...)...)
+		if err != nil {
+			return "", "", nil, err
+		}
+		for _, f := range strings.Split(out, "\x00") {
+			if f != "" {
+				kept = append(kept, f)
+			}
+		}
+		if len(kept) > 0 {
+			if _, err := gitOut(ctx, dir, env, append([]string{"rm", "--cached", "--quiet", "--ignore-unmatch", "--"}, kept...)...); err != nil {
+				return "", "", nil, err
+			}
+		}
 	}
 	tree, err := gitOut(ctx, dir, env, "write-tree")
 	if err != nil {
-		return "", "", err
+		return "", "", nil, err
 	}
-	args := []string{"commit-tree", tree, "-m", "packmule snapshot"}
-	if base != "-" {
-		args = append(args, "-p", base)
-	}
-	snapshot, err = gitOut(ctx, dir, env, args...)
+	snap, err = commitTree(ctx, dir, env, tree, base)
 	if err != nil {
-		return "", "", err
+		return "", "", nil, err
 	}
-	return snapshot, base, nil
+	return snap, base, kept, nil
 }
 
 func gitOut(ctx context.Context, dir string, env []string, args ...string) (string, error) {
@@ -395,6 +542,9 @@ func tryTarget(ctx context.Context, o Options, t Target, j *job, known string, w
 	if subs.Len() > 0 {
 		args = append(args, "--subs64", base64.StdEncoding.EncodeToString([]byte(subs.String())))
 	}
+	if j.setup != "" {
+		args = append(args, "--setup64", j.setup)
+	}
 	args = append(args, "--", base64.StdEncoding.EncodeToString([]byte(j.command)))
 	// ssh joins its arguments with spaces for the remote shell. Every argument
 	// above is plain, but quoting keeps an odd prefix path safe.
@@ -462,9 +612,14 @@ func tryTarget(ctx context.Context, o Options, t Target, j *job, known string, w
 		return code, false, fmt.Errorf("it is busy")
 	case codePaused:
 		return code, false, fmt.Errorf("its host is busy and takes no new jobs")
-	case codeSetupFailed:
+	case codeCheckout:
 		return code, false, fmt.Errorf("the checkout failed there: %s", reason)
+	case codeDepsFailed:
+		return code, false, fmt.Errorf("the dependency setup failed there: %s", reason)
 	case codeBadRequest:
+		if strings.Contains(reason, "unknown worker argument") {
+			return code, false, fmt.Errorf("its packmule is older than this one (%s). Update packmule on that host", reason)
+		}
 		return code, false, fmt.Errorf("it refused the request: %s", reason)
 	default:
 		return code, false, fmt.Errorf("the job did not start (exit %d): %s", code, reason)

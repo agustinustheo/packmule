@@ -86,10 +86,12 @@ func localTargets(ctx context.Context, cfg *config.Config, st *state.Store) ([]r
 }
 
 func (a *app) cmdRun(ctx context.Context, args []string) (int, error) {
-	fs := newFlags("run", "run [--target NAME] [--fallback local|fail] [--timeout 10m] [--] COMMAND...")
+	fs := newFlags("run", "run [--target NAME] [--fallback local|fail] [--timeout 10m] [--staged] [--no-setup] [--] COMMAND...")
 	target := fs.String("target", "", "use only the build box with this name")
 	fallback := fs.String("fallback", "", "local runs the command here when no build box takes it; fail does not")
 	timeout := fs.Duration("timeout", 0, "how long to wait for a free build box")
+	staged := fs.Bool("staged", false, "send the staged changes (the Git index) instead of the working tree, for a pre-commit hook")
+	noSetup := fs.Bool("no-setup", false, "skip the dependency setup step in the build box")
 	if ok, code := parseFlags(fs, args); !ok {
 		return code, nil
 	}
@@ -157,14 +159,17 @@ func (a *app) cmdRun(ctx context.Context, args []string) (int, error) {
 	}
 	dir, _ := os.Getwd()
 	code, err := remoterun.Run(ctx, remoterun.Options{
-		Targets:  targets,
-		Fallback: fb,
-		Timeout:  to,
-		ClientID: clientID,
-		Command:  command,
-		Dir:      dir,
-		Stdout:   a.stdout,
-		Stderr:   a.stderr,
+		Targets:   targets,
+		Fallback:  fb,
+		Timeout:   to,
+		ClientID:  clientID,
+		Command:   command,
+		Dir:       dir,
+		Stdout:    a.stdout,
+		Stderr:    a.stderr,
+		Staged:    *staged,
+		KeepLocal: cfg.Remote.KeepLocal,
+		NoSetup:   *noSetup,
 	})
 	if err != nil && errors.Is(err, remoterun.ErrNothingRan) {
 		return code, err

@@ -152,8 +152,13 @@ func setupFakeBox(t *testing.T) (sshPath string) {
 
 func runOn(t *testing.T, sshPath, dir string, command ...string) (int, string, string, error) {
 	t.Helper()
+	return runWith(t, sshPath, dir, nil, command...)
+}
+
+func runWith(t *testing.T, sshPath, dir string, mod func(*Options), command ...string) (int, string, string, error) {
+	t.Helper()
 	var stdout, stderr bytes.Buffer
-	code, err := Run(context.Background(), Options{
+	o := Options{
 		Targets:    []Target{{Name: "fake", Host: "box", Port: 22, User: "builder", Key: "/dev/null", HostKey: "ssh-ed25519 AAAA"}},
 		Fallback:   "fail",
 		Timeout:    5 * time.Second,
@@ -164,7 +169,11 @@ func runOn(t *testing.T, sshPath, dir string, command ...string) (int, string, s
 		Stderr:     &stderr,
 		SSH:        sshPath,
 		RetryEvery: time.Second,
-	})
+	}
+	if mod != nil {
+		mod(&o)
+	}
+	code, err := Run(context.Background(), o)
 	return code, stdout.String(), stderr.String(), err
 }
 
@@ -251,5 +260,205 @@ func TestTargetPins(t *testing.T) {
 	}
 	if !strings.Contains(firstLine([]byte("@@@@@\nHost key verification failed.\n"), nil), "host key verification failed") {
 		t.Fatal("missing host key diagnostic")
+	}
+}
+
+func TestSnapshotKeepsSecretsLocal(t *testing.T) {
+	dir := newRepo(t)
+	write(t, filepath.Join(dir, "tracked.env"), "x\n")
+	write(t, filepath.Join(dir, "conf/.env"), "x\n")
+	git(t, dir, "add", "-f", "conf/.env", "tracked.env")
+	git(t, dir, "commit", "-q", "-m", "tracked env")
+	for _, f := range []string{".env", "app/.env.local", "app/.env.example", "certs/server.pem", ".npmrc", "secrets/token.json", "secrets/public.json", "ok.txt"} {
+		write(t, filepath.Join(dir, f), "x\n")
+	}
+	write(t, filepath.Join(dir, "conf/.env"), "changed\n")
+	snap, _, kept, err := snapshot(context.Background(), dir, append(append([]string{}, defaultKeepLocal...), "secrets/*.json", "!secrets/public.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	files := git(t, dir, "ls-tree", "-r", "--name-only", snap)
+	for _, f := range []string{".env", "app/.env.local", "certs/server.pem", ".npmrc", "secrets/token.json"} {
+		if strings.Contains("\n"+files+"\n", "\n"+f+"\n") {
+			t.Errorf("the snapshot holds the untracked secret %s", f)
+		}
+	}
+	for _, f := range []string{"app/.env.example", "secrets/public.json", "ok.txt", "conf/.env", "tracked.env"} {
+		if !strings.Contains("\n"+files+"\n", "\n"+f+"\n") {
+			t.Errorf("the snapshot lacks %s", f)
+		}
+	}
+	if got := git(t, dir, "show", snap+":conf/.env"); got != "changed" {
+		t.Errorf("a tracked .env must be sent with its change, got %q", got)
+	}
+	if len(kept) != 5 {
+		t.Errorf("kept = %v, want the 5 untracked secrets", kept)
+	}
+}
+
+func TestTrackingRefsFallBackToOriginMain(t *testing.T) {
+	dir := newRepo(t)
+	if refs := trackingRefs(context.Background(), dir); len(refs) != 0 {
+		t.Fatalf("refs = %v without any remote ref", refs)
+	}
+	git(t, dir, "update-ref", "refs/remotes/origin/main", "HEAD")
+	refs := trackingRefs(context.Background(), dir)
+	if len(refs) != 1 || refs[0] != "refs/remotes/origin/main" {
+		t.Fatalf("refs = %v, want origin/main when origin/HEAD is unset", refs)
+	}
+	git(t, dir, "update-ref", "refs/remotes/origin/dev", "HEAD")
+	git(t, dir, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/dev")
+	refs = trackingRefs(context.Background(), dir)
+	if len(refs) != 1 || refs[0] != "refs/remotes/origin/dev" {
+		t.Fatalf("refs = %v, want origin/HEAD first", refs)
+	}
+}
+
+func TestRunSendsOriginMain(t *testing.T) {
+	sshPath := setupFakeBox(t)
+	repo := newRepo(t)
+	git(t, repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+	code, out, e, err := runOn(t, sshPath, repo, "git", "rev-parse", "--verify", "origin/main")
+	if err != nil || code != 0 {
+		t.Fatalf("run: %d %v\n%s", code, err, e)
+	}
+	if strings.TrimSpace(out) != git(t, repo, "rev-parse", "HEAD") {
+		t.Fatalf("origin/main in the build box = %q", out)
+	}
+}
+
+func TestRunJobHasNoHooksOverride(t *testing.T) {
+	sshPath := setupFakeBox(t)
+	repo := newRepo(t)
+	code, out, e, err := runOn(t, sshPath, repo, "sh", "-c", `echo "count=${GIT_CONFIG_COUNT-unset} hooks=$(git config core.hooksPath || echo none)"`)
+	if err != nil || code != 0 {
+		t.Fatalf("run: %d %v\n%s", code, err, e)
+	}
+	if !strings.Contains(out, "count=unset hooks=none") {
+		t.Fatalf("the worker's hook override leaked into the job: %q", out)
+	}
+}
+
+func TestRunStaged(t *testing.T) {
+	sshPath := setupFakeBox(t)
+	lib := newRepo(t)
+	repo := newRepo(t)
+	git(t, repo, "-c", "protocol.file.allow=always", "submodule", "add", "-q", lib, "lib")
+	git(t, repo, "commit", "-q", "-m", "add lib")
+	write(t, filepath.Join(repo, "a.txt"), "staged\n")
+	git(t, repo, "add", "a.txt")
+	write(t, filepath.Join(repo, "a.txt"), "unstaged\n")
+	write(t, filepath.Join(repo, "untracked.txt"), "u\n")
+	write(t, filepath.Join(repo, "lib", "a.txt"), "unstaged in submodule\n")
+	code, out, e, err := runWith(t, sshPath, repo, func(o *Options) { o.Staged = true },
+		"sh", "-c", `cat a.txt lib/a.txt; ls; git status --porcelain`)
+	if err != nil || code != 0 {
+		t.Fatalf("run: %d %v\n%s", code, err, e)
+	}
+	if !strings.Contains(out, "staged\none\n") {
+		t.Errorf("want the staged a.txt and the committed lib/a.txt:\n%s", out)
+	}
+	if strings.Contains(out, "untracked.txt") || strings.Contains(out, "unstaged") {
+		t.Errorf("--staged sent unstaged or untracked changes:\n%s", out)
+	}
+	if !strings.Contains(out, "M  a.txt") {
+		t.Errorf("the staged change must show as staged in the build box:\n%s", out)
+	}
+}
+
+func TestRunDependencySetup(t *testing.T) {
+	sshPath := setupFakeBox(t)
+	repo := newRepo(t)
+	write(t, filepath.Join(repo, RepoFile), `setup:
+  command: echo ran >> "$HOME/setup-count" && mkdir -p out && test "$PACKMULE_SETUP" = 1 && test -z "${GIT_CONFIG_COUNT-}"
+  inputs: [deps.txt, "pkgs/**/deps.txt"]
+  outputs: [out]
+`)
+	write(t, filepath.Join(repo, "deps.txt"), "v1\n")
+	write(t, filepath.Join(repo, ".gitignore"), "out/\n")
+	git(t, repo, "commit", "-q", "-am", "ignore out")
+	count := func() int {
+		data, _ := os.ReadFile(filepath.Join(os.Getenv("FAKE_HOME"), "setup-count"))
+		return strings.Count(string(data), "ran")
+	}
+	run := func(cmd string) {
+		t.Helper()
+		if code, _, e, err := runOn(t, sshPath, repo, "sh", "-c", cmd); err != nil || code != 0 {
+			t.Fatalf("run: %d %v\n%s", code, err, e)
+		}
+	}
+	run("test -d out")
+	run("true")
+	if n := count(); n != 1 {
+		t.Fatalf("setup ran %d times for unchanged inputs, want 1", n)
+	}
+	write(t, filepath.Join(repo, "pkgs/a/deps.txt"), "v2\n")
+	run("rm -rf out")
+	if n := count(); n != 2 {
+		t.Fatalf("setup ran %d times after an input changed, want 2", n)
+	}
+	run("test -d out")
+	if n := count(); n != 3 {
+		t.Fatalf("setup ran %d times after its output went missing, want 3", n)
+	}
+	code, _, _, err := runWith(t, sshPath, repo, func(o *Options) { o.NoSetup = true }, "true")
+	if err != nil || code != 0 || count() != 3 {
+		t.Fatalf("--no-setup: %d %v count %d", code, err, count())
+	}
+
+	write(t, filepath.Join(repo, RepoFile), "setup:\n  command: exit 3\n")
+	code, _, e, err := runOn(t, sshPath, repo, "echo", "must not run")
+	if code != codeDepsFailed || err == nil || !strings.Contains(e, "dependency setup failed") {
+		t.Fatalf("failed setup: code %d err %v\n%s", code, err, e)
+	}
+}
+
+func TestLoadSetup(t *testing.T) {
+	dir := t.TempDir()
+	if s, err := loadSetup(dir); err != nil || s != nil {
+		t.Fatalf("empty checkout: %v %v", s, err)
+	}
+	write(t, filepath.Join(dir, "pnpm-lock.yaml"), "")
+	s, err := loadSetup(dir)
+	if err != nil || s == nil || s.Command != "pnpm install --frozen-lockfile" || s.Outputs[0] != "node_modules" {
+		t.Fatalf("pnpm checkout: %+v %v", s, err)
+	}
+	write(t, filepath.Join(dir, RepoFile), "setup: {}\n")
+	if s, err := loadSetup(dir); err != nil || s != nil {
+		t.Fatalf("setup: {} must turn it off: %+v %v", s, err)
+	}
+	write(t, filepath.Join(dir, RepoFile), "setup:\n  command: make deps\n  outputs: [../x]\n")
+	if _, err := loadSetup(dir); err == nil {
+		t.Fatal("an output outside the checkout must be an error")
+	}
+	write(t, filepath.Join(dir, RepoFile), "setup:\n  comand: make deps\n")
+	if _, err := loadSetup(dir); err == nil {
+		t.Fatal("a typo must be an error")
+	}
+}
+
+func TestRunPrunesOldWorktrees(t *testing.T) {
+	sshPath := setupFakeBox(t)
+	worktrees := filepath.Join(os.Getenv("FAKE_HOME"), "packmule", "worktrees")
+	old := time.Now().Add(-time.Hour)
+	for i := 0; i < 8; i++ {
+		d := filepath.Join(worktrees, strings.Repeat("ab", 32)+"-"+string(rune('1'+i)))
+		os.MkdirAll(d, 0o755)
+		os.Chtimes(d, old.Add(time.Duration(i)*time.Minute), old.Add(time.Duration(i)*time.Minute))
+	}
+	repo := newRepo(t)
+	if code, _, e, err := runOn(t, sshPath, repo, "true"); err != nil || code != 0 {
+		t.Fatalf("run: %d %v\n%s", code, err, e)
+	}
+	entries, _ := os.ReadDir(worktrees)
+	if len(entries) != 6 {
+		t.Fatalf("%d worktrees left, want 6", len(entries))
+	}
+	for _, e := range entries {
+		if strings.HasSuffix(e.Name(), "-1") || strings.HasSuffix(e.Name(), "-2") || strings.HasSuffix(e.Name(), "-3") {
+			if strings.HasPrefix(e.Name(), "abab") {
+				t.Errorf("the oldest worktree %s was kept", e.Name())
+			}
+		}
 	}
 }

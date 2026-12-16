@@ -196,6 +196,10 @@ type Remote struct {
 	// takes the job.
 	Fallback string   `yaml:"fallback"`
 	Timeout  Duration `yaml:"timeout"`
+	// KeepLocal lists more globs of untracked files that packmule run never
+	// sends, on top of its built-in list of secret files. A leading "!" sends
+	// matching files after all.
+	KeepLocal []string `yaml:"keep_local"`
 }
 
 // Target is one build box SSH endpoint.
@@ -615,6 +619,11 @@ func (c *Config) Validate() error {
 	}
 	if c.Remote.Fallback != "fail" && c.Remote.Fallback != "local" {
 		add("remote.fallback must be fail or local")
+	}
+	for i, g := range c.Remote.KeepLocal {
+		if strings.TrimPrefix(g, "!") == "" || strings.ContainsAny(g, "\n\x00") {
+			add("remote.keep_local[%d]: %q is not a glob", i, g)
+		}
 	}
 	targetNames := map[string]bool{}
 	for i, t := range c.Remote.Targets {

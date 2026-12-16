@@ -82,6 +82,9 @@ remote:
   local: true                # use this host's build boxes first
   fallback: fail             # or local: run here when no build box takes the job
   timeout: 10m               # how long packmule run waits for a free slot
+  keep_local:                # more untracked files that packmule run never sends
+    - "secrets/**"
+    - "!secrets/README.md"   # "!" sends matching files after all
   targets:                   # build boxes of other machines, from `packmule targets` there
     - name: host2-packmule-build-1
       address: 192.0.2.20:2222
