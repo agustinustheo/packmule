@@ -72,6 +72,7 @@ type Manager struct {
 	updating       map[string]bool
 	wg             sync.WaitGroup
 	lastVerdict    *hostload.Verdict
+	displayAwakeAt time.Time
 	vmBusy         map[string]bool
 	awdlDown       bool
 	awdlFailed     bool
@@ -205,6 +206,15 @@ func (m *Manager) verdict(ctx context.Context, insts []lima.Instance) hostload.V
 	if err != nil {
 		v = hostload.Verdict{Reason: "cannot measure the host load: " + err.Error()}
 	} else {
+		m.mu.Lock()
+		// The idle time starts again when an app stops keeping the display
+		// awake, as it does after keyboard or mouse input.
+		if load.DisplayAwake {
+			m.displayAwakeAt = m.Now()
+		} else if !m.displayAwakeAt.IsZero() && load.IdleKnown {
+			load.UserIdle = min(load.UserIdle, m.Now().Sub(m.displayAwakeAt))
+		}
+		m.mu.Unlock()
 		v = hostload.Decide(load, m.Cfg.Host)
 	}
 	m.mu.Lock()

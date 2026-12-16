@@ -607,3 +607,33 @@ pools:
 		t.Fatalf("a VM that limactl start boots: %s", got)
 	}
 }
+
+// A video or a call keeps the owner active, and the idle time starts again
+// when it stops.
+func TestManagerDisplayAwakeRestartsIdle(t *testing.T) {
+	m, _, _, _ := newManager(t, `
+host: {name: host1}
+pools:
+  - name: build
+    kind: buildbox
+    vms: {min: 1, max: 1}
+`)
+	m.Cfg.Host.IdleSeconds = 600 // macOS only in the config check
+	now := time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC)
+	m.Now = func() time.Time { return now }
+	load := hostload.Load{CPUPercent: 5, MemAvailable: int64(32 * config.GiB), UserIdle: time.Hour, IdleKnown: true, DisplayAwake: true}
+	m.Sampler = fixedLoad{load}
+	if v := m.verdict(context.Background(), nil); v.Allow || !v.UserActive {
+		t.Fatalf("display awake: %+v", v)
+	}
+	load.DisplayAwake = false
+	m.Sampler = fixedLoad{load}
+	now = now.Add(5 * time.Minute)
+	if v := m.verdict(context.Background(), nil); v.Allow || !v.UserActive {
+		t.Fatalf("5 minutes after the call ended, the 600s idle time has not passed: %+v", v)
+	}
+	now = now.Add(6 * time.Minute)
+	if v := m.verdict(context.Background(), nil); !v.Allow {
+		t.Fatalf("11 minutes after the call ended: %+v", v)
+	}
+}

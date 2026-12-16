@@ -2,6 +2,7 @@ package hostload
 
 import (
 	"bufio"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -102,5 +103,34 @@ func TestDecide(t *testing.T) {
 	}
 	if v := Decide(Load{MemAvailable: int64(8 * config.GiB), UserIdle: time.Hour, IdleKnown: true}, h); !v.Allow {
 		t.Fatalf("%+v", v)
+	}
+}
+
+func TestDisplayAwake(t *testing.T) {
+	const out = `Assertion status system-wide:
+   BackgroundTask                 0
+   UserIsActive                   1
+   PreventUserIdleDisplaySleep    %s
+   PreventUserIdleSystemSleep     1
+Listed by owning process:
+   pid 516(powerd): [0x1] 450:05:46 PreventUserIdleSystemSleep named: "Powerd - Prevent sleep while display is on"
+`
+	if parseDisplayAwake(fmt.Sprintf(out, "0")) {
+		t.Fatal("0 assertions: display is not kept awake")
+	}
+	if !parseDisplayAwake(fmt.Sprintf(out, "2")) {
+		t.Fatal("2 assertions: an app keeps the display awake")
+	}
+	if parseDisplayAwake("") {
+		t.Fatal("no output")
+	}
+	h := config.Host{ReserveMemory: config.GiB, MaxCPUPercent: 75, IdleSeconds: 600}
+	l := Load{MemAvailable: int64(8 * config.GiB), UserIdle: time.Hour, IdleKnown: true, DisplayAwake: true}
+	if v := Decide(l, h); v.Allow || !v.UserActive {
+		t.Fatalf("a video or a call means the owner is active: %+v", v)
+	}
+	h.IdleSeconds = 0
+	if v := Decide(l, h); !v.Allow {
+		t.Fatalf("without idle_seconds the display does not matter: %+v", v)
 	}
 }
