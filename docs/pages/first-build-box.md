@@ -119,6 +119,12 @@ setup:
 skips it for one run. The setup runs with `PACKMULE_SETUP=1`, and your command
 runs with `PACKMULE_JOB=1`.
 
+When the build box has [nvm](https://github.com/nvm-sh/nvm) and the checkout
+has a `.nvmrc`, the setup installs that Node version and your command runs with
+it. Corepack downloads the `packageManager` version without asking. The
+worktree has a Git identity (`packmule`) unless the build box sets one, so
+commands that make commits work.
+
 ### Staged changes only
 
 `packmule run --staged -- CMD` sends the Git index instead of the working tree:

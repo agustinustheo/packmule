@@ -187,6 +187,10 @@ setup() {
   if [[ $base != - ]]; then
     git -C "$worktree" reset --quiet --soft "$base"
   fi
+  # Tools that make commits in the job, such as a snapshot with commit-tree,
+  # need an identity. Keep one the build box already has.
+  git -C "$worktree" config user.name > /dev/null || git -C "$worktree" config user.name packmule
+  git -C "$worktree" config user.email > /dev/null || git -C "$worktree" config user.email packmule@localhost
   local i dir
   for i in "${!sub_paths[@]}"; do
     dir=$worktree/${sub_paths[$i]}
@@ -209,6 +213,16 @@ if ! setup; then
 fi
 prune || true
 
+# Corepack must not stop at a download prompt. When the build box has nvm and
+# the checkout has a .nvmrc, the setup installs that Node version and the job
+# uses it.
+export COREPACK_ENABLE_DOWNLOAD_PROMPT=0
+node_setup='' node_use=''
+if [[ -s $HOME/.nvm/nvm.sh && -f $worktree/.nvmrc ]]; then
+  node_setup='. "$HOME/.nvm/nvm.sh" && nvm install > /dev/null && { corepack enable > /dev/null 2>&1 || true; } && '
+  node_use='{ . "$HOME/.nvm/nvm.sh" && nvm use --silent; } > /dev/null 2>&1; '
+fi
+
 # The dependency setup runs again only when its command or an input file
 # changed, or an output is missing. The index holds the snapshot, so the blob
 # ids of the inputs stand for their content.
@@ -221,7 +235,7 @@ if [[ -n $setup_cmd ]]; then
   if ((${#pathspecs[@]})); then
     inputs=$(git -C "$worktree" ls-files -s -- "${pathspecs[@]}") || fail 78 "cannot read the setup inputs. Nothing ran."
   fi
-  hash=$(printf '%s\0%s' "$setup_cmd" "$inputs" | sha256sum | cut -c1-64)
+  hash=$(printf '%s\0%s\0%s' "$node_setup$setup_cmd" "$inputs" "$(cat "$worktree/.nvmrc" 2>/dev/null || true)" | sha256sum | cut -c1-64)
   marker=$state/setup/$lane
   need=1
   if [[ -f $marker && $(cat "$marker") == "$hash" ]]; then
@@ -234,7 +248,7 @@ if [[ -n $setup_cmd ]]; then
     rm -f "$marker"
     printf 'packmule: setting up dependencies: %s\n' "$setup_cmd"
     if ! (cd "$worktree" && unset GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0 &&
-      PACKMULE_SETUP=1 bash -lc "$setup_cmd" < /dev/null); then
+      PACKMULE_SETUP=1 bash -lc "$node_setup$setup_cmd" < /dev/null); then
       fail 79 "dependency setup failed: $setup_cmd. Nothing ran. Fix the setup or its inputs, or skip it with --no-setup."
     fi
     printf '%s\n' "$hash" > "$marker"
@@ -250,7 +264,7 @@ export PACKMULE_JOB=1
 # The job runs in its own session. When the client goes away, ssh closes our
 # standard input, and the watcher stops the whole job.
 set +e
-setsid bash -lc "$command" < /dev/null &
+setsid bash -lc "$node_use$command" < /dev/null &
 child=$!
 # A background command without job control reads /dev/null, so the watcher gets
 # the real standard input through fd 4. It must not hold stdout or stderr, or

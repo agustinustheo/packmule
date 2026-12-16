@@ -462,3 +462,32 @@ func TestRunPrunesOldWorktrees(t *testing.T) {
 		}
 	}
 }
+
+func TestRunJobHasGitIdentity(t *testing.T) {
+	sshPath := setupFakeBox(t)
+	repo := newRepo(t)
+	code, out, e, err := runOn(t, sshPath, repo, "sh", "-c", `env -u GIT_AUTHOR_NAME -u GIT_COMMITTER_NAME -u GIT_AUTHOR_EMAIL -u GIT_COMMITTER_EMAIL git commit-tree -m x HEAD^{tree}`)
+	if err != nil || code != 0 || strings.TrimSpace(out) == "" {
+		t.Fatalf("commit-tree in the job: %d %v %q\n%s", code, err, out, e)
+	}
+}
+
+func TestRunUsesNvmrc(t *testing.T) {
+	sshPath := setupFakeBox(t)
+	home := os.Getenv("FAKE_HOME")
+	write(t, filepath.Join(home, ".nvm", "nvm.sh"), `nvm() { echo "nvm $* $(cat .nvmrc 2>/dev/null || cat ../../.nvmrc)" >> "$HOME/nvm.log"; }`+"\n")
+	repo := newRepo(t)
+	write(t, filepath.Join(repo, ".nvmrc"), "22.23.3\n")
+	write(t, filepath.Join(repo, RepoFile), "setup:\n  command: echo prompt=$COREPACK_ENABLE_DOWNLOAD_PROMPT > \"$HOME/corepack\"\n")
+	code, _, e, err := runOn(t, sshPath, filepath.Join(repo, "sub/dir"), "true")
+	if err != nil || code != 0 {
+		t.Fatalf("run: %d %v\n%s", code, err, e)
+	}
+	log, _ := os.ReadFile(filepath.Join(home, "nvm.log"))
+	if !strings.Contains(string(log), "nvm install 22.23.3") || !strings.Contains(string(log), "nvm use --silent 22.23.3") {
+		t.Fatalf("nvm calls:\n%s", log)
+	}
+	if p, _ := os.ReadFile(filepath.Join(home, "corepack")); strings.TrimSpace(string(p)) != "prompt=0" {
+		t.Fatalf("COREPACK_ENABLE_DOWNLOAD_PROMPT in the setup: %q", p)
+	}
+}
