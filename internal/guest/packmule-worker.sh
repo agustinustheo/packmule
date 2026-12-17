@@ -104,13 +104,39 @@ if [[ -n $setup64 ]]; then
   [[ -n $setup_cmd ]] || fail 2 "setup spec has no command"
 fi
 
+# Keep the most recently used worktrees, at least one more than the slots, and
+# delete older ones that no job holds.
+prune() {
+  local keep=$((slots + 1)) dir name t pfd
+  ((keep >= 6)) || keep=6
+  for dir in "$worktrees"/*; do
+    [[ -d $dir ]] || continue
+    name=${dir##*/}
+    t=$(stat -c %Y "$state/used/$name" 2>/dev/null || stat -c %Y "$dir")
+    printf '%s %s\n' "$t" "$name"
+  done | sort -rn | tail -n +$((keep + 1)) | while read -r t name; do
+    [[ $name != "$lane" ]] || continue
+    exec {pfd}>"$state/locks/worktree-$name.lock"
+    if flock -n "$pfd"; then
+      rm -rf "${worktrees:?}/$name" "$state/used/$name" "$state/setup/$name"
+    fi
+    exec {pfd}>&-
+  done
+}
+
+lane=''
 cleanup() {
   local i
+  rm -f "$jobs/$$"
+  export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null
   git -C "$mirrors/$repo.git" update-ref -d "$ref" 2>/dev/null || true
   for i in "${!sub_refs[@]}"; do
     git -C "$mirrors/${sub_mirrors[$i]}.git" update-ref -d "${sub_refs[$i]}" 2>/dev/null || true
   done
-  rm -f "$jobs/$$"
+  if [[ -n $lane ]]; then
+    git -C "$mirrors/$repo.git" gc --auto --quiet > /dev/null 2>&1 || true
+    prune > /dev/null 2>&1 || true
+  fi
 }
 trap cleanup EXIT
 
@@ -138,7 +164,6 @@ done
 
 # One worktree for each checkout and slot, so jobs from one checkout run side by
 # side and the next job reuses the build output of the last one.
-lane=
 for ((n = 1; n <= slots; n++)); do
   candidate=$checkout-$n
   exec {wfd}>"$state/locks/worktree-$candidate.lock"
@@ -151,67 +176,44 @@ done
 [[ -n $lane ]] || fail 75 "every worktree of this checkout is busy."
 touch "$state/used/$lane"
 
-# Keep the most recently used worktrees, at least one more than the slots, and
-# delete older ones that no job holds.
-prune() {
-  local keep=$((slots + 1)) dir name t pfd
-  ((keep >= 6)) || keep=6
-  for dir in "$worktrees"/*; do
-    [[ -d $dir ]] || continue
-    name=${dir##*/}
-    t=$(stat -c %Y "$state/used/$name" 2>/dev/null || stat -c %Y "$dir")
-    printf '%s %s\n' "$t" "$name"
-  done | sort -rn | tail -n +$((keep + 1)) | while read -r t name; do
-    [[ $name != "$lane" ]] || continue
-    exec {pfd}>"$state/locks/worktree-$name.lock"
-    if flock -n "$pfd"; then
-      rm -rf "${worktrees:?}/$name" "$state/used/$name" "$state/setup/$name"
-    fi
-    exec {pfd}>&-
-  done
+worktree=$worktrees/$lane
+sync_repo() {
+  local dir=$1 mirror=$2 r=$3 snap=$4 b=$5 tracking=${6:-}
+  local fresh=0
+  if [[ ! -e $dir/.git ]]; then
+    rm -rf "$dir"
+    [[ -z $tracking ]] || rm -rf "$state/setup/$lane"
+    git clone --quiet --no-checkout "$mirror" "$dir"
+    fresh=1
+  fi
+  if [[ -n $tracking ]]; then
+    git -C "$dir" fetch --quiet --force --prune "$mirror" "$r" "$tracking"
+  else
+    git -C "$dir" fetch --quiet --force "$mirror" "$r"
+  fi
+  ((fresh)) || git -C "$dir" clean -fdq
+  git -C "$dir" checkout --quiet --force --detach "$snap"
+  if [[ $b != - ]]; then
+    git -C "$dir" reset --quiet --soft "$b"
+  fi
 }
 
-worktree=$worktrees/$lane
 setup() {
-  if [[ ! -d $worktree/.git ]]; then
-    rm -rf "$worktree" "$state/setup/$lane"
-    git clone --quiet --no-checkout "$mirrors/$repo.git" "$worktree"
-  fi
-  git -C "$worktree" remote set-url origin "$mirrors/$repo.git"
-  git -C "$worktree" fetch --quiet --force origin "$ref"
-  git -C "$worktree" fetch --quiet --force --prune origin "+refs/tracking/$checkout/*:refs/remotes/*" || true
-  git -C "$mirrors/$repo.git" gc --auto --quiet || true
-  git -C "$worktree" reset --quiet --hard
-  git -C "$worktree" clean -fdq
-  git -C "$worktree" checkout --quiet --detach "$snapshot"
-  if [[ $base != - ]]; then
-    git -C "$worktree" reset --quiet --soft "$base"
-  fi
+  sync_repo "$worktree" "$mirrors/$repo.git" "$ref" "$snapshot" "$base" "+refs/tracking/$checkout/*:refs/remotes/*"
   # Tools that make commits in the job, such as a snapshot with commit-tree,
   # need an identity. Keep one the build box already has.
-  git -C "$worktree" config user.name > /dev/null || git -C "$worktree" config user.name packmule
-  git -C "$worktree" config user.email > /dev/null || git -C "$worktree" config user.email packmule@localhost
-  local i dir
+  local ident
+  ident=$(git -C "$worktree" config --get-regexp '^user\.(name|email)$' 2>/dev/null || true)
+  [[ $ident == *user.name* ]] || git -C "$worktree" config user.name packmule
+  [[ $ident == *user.email* ]] || git -C "$worktree" config user.email packmule@localhost
+  local i
   for i in "${!sub_paths[@]}"; do
-    dir=$worktree/${sub_paths[$i]}
-    if [[ ! -e $dir/.git ]]; then
-      rm -rf "$dir"
-      git clone --quiet --no-checkout "$mirrors/${sub_mirrors[$i]}.git" "$dir"
-    fi
-    git -C "$dir" remote set-url origin "$mirrors/${sub_mirrors[$i]}.git"
-    git -C "$dir" fetch --quiet --force origin "${sub_refs[$i]}"
-    git -C "$dir" reset --quiet --hard
-    git -C "$dir" clean -fdq
-    git -C "$dir" checkout --quiet --detach "${sub_shas[$i]}"
-    if [[ ${sub_bases[$i]} != - ]]; then
-      git -C "$dir" reset --quiet --soft "${sub_bases[$i]}"
-    fi
+    sync_repo "$worktree/${sub_paths[$i]}" "$mirrors/${sub_mirrors[$i]}.git" "${sub_refs[$i]}" "${sub_shas[$i]}" "${sub_bases[$i]}"
   done
 }
 if ! setup; then
   fail 78 "cannot check out the snapshot in the build box. Nothing ran."
 fi
-prune || true
 
 # Corepack must not stop at a download prompt. When the build box has nvm and
 # the checkout has a .nvmrc, the setup installs that Node version and the job

@@ -171,7 +171,7 @@ func (a *app) cmdRun(ctx context.Context, args []string) (int, error) {
 		return 1, err
 	}
 	dir, _ := os.Getwd()
-	code, err := remoterun.Run(ctx, remoterun.Options{
+	return remoterun.Run(ctx, remoterun.Options{
 		Targets:   targets,
 		Fallback:  fb,
 		Timeout:   to,
@@ -184,10 +184,6 @@ func (a *app) cmdRun(ctx context.Context, args []string) (int, error) {
 		KeepLocal: cfg.Remote.KeepLocal,
 		NoSetup:   *noSetup,
 	})
-	if err != nil && errors.Is(err, remoterun.ErrNothingRan) {
-		return code, err
-	}
-	return code, err
 }
 
 func (a *app) cmdTargets(ctx context.Context, args []string) (int, error) {

@@ -301,7 +301,7 @@ func TestSnapshotKeepsSecretsLocal(t *testing.T) {
 		write(t, filepath.Join(dir, f), "x\n")
 	}
 	write(t, filepath.Join(dir, "conf/.env"), "changed\n")
-	snap, _, kept, err := snapshot(context.Background(), dir, append(append([]string{}, defaultKeepLocal...), "secrets/*.json", "!secrets/public.json"))
+	snap, _, kept, err := snapshot(context.Background(), dir, append(append([]string{}, defaultKeepLocal...), "secrets/*.json", "!secrets/public.json"), "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -326,18 +326,19 @@ func TestSnapshotKeepsSecretsLocal(t *testing.T) {
 
 func TestTrackingRefsFallBackToOriginMain(t *testing.T) {
 	dir := newRepo(t)
+	head := git(t, dir, "rev-parse", "HEAD")
 	if refs := trackingRefs(context.Background(), dir); len(refs) != 0 {
 		t.Fatalf("refs = %v without any remote ref", refs)
 	}
 	git(t, dir, "update-ref", "refs/remotes/origin/main", "HEAD")
 	refs := trackingRefs(context.Background(), dir)
-	if len(refs) != 1 || refs[0] != "refs/remotes/origin/main" {
+	if len(refs) != 1 || refs["origin/main"] != head {
 		t.Fatalf("refs = %v, want origin/main when origin/HEAD is unset", refs)
 	}
 	git(t, dir, "update-ref", "refs/remotes/origin/dev", "HEAD")
 	git(t, dir, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/dev")
 	refs = trackingRefs(context.Background(), dir)
-	if len(refs) != 1 || refs[0] != "refs/remotes/origin/dev" {
+	if len(refs) != 1 || refs["origin/dev"] != head {
 		t.Fatalf("refs = %v, want origin/HEAD first", refs)
 	}
 }
