@@ -187,10 +187,18 @@ func TestBaseBuildCoversOneCreateOnly(t *testing.T) {
 	m, _, _, _ := newManager(t, memYAML)
 	m.init()
 	m.inflight = map[string]string{"packmule-build-1": "create", "packmule-build-2": "create"}
-	base := lima.Instance{Name: vmspec.BaseName("build"), Status: lima.StatusRunning, Memory: int64(4 * config.GiB)}
-	running, starting, _ := m.vmMemory([]lima.Instance{base})
-	if running != int64(4*config.GiB) || starting != int64(4*config.GiB) {
-		t.Fatalf("the base VM stands for one create, the other still counts: running %d, starting %d", running, starting)
+	m.RSS = func(int) int64 { return int64(1 * config.GiB) }
+	base := lima.Instance{Name: vmspec.BaseName("build"), Status: lima.StatusRunning, Memory: int64(4 * config.GiB), VMType: "qemu", DriverPID: 42}
+	running, starting, unused := m.vmMemory([]lima.Instance{base})
+	if running != int64(4*config.GiB) || starting != int64(4*config.GiB) || unused != int64(3*config.GiB) {
+		t.Fatalf("the base VM stands for one create, the other still counts: running %d, starting %d, unused %d", running, starting, unused)
+	}
+	// On vz what the base VM still takes is unknown: both creates count as
+	// starting, so the reserve stays.
+	base.VMType, base.DriverPID = "vz", 0
+	running, starting, _ = m.vmMemory([]lima.Instance{base})
+	if running != 0 || starting != int64(8*config.GiB) {
+		t.Fatalf("a vz base VM leaves its creates counted: running %d, starting %d", running, starting)
 	}
 }
 

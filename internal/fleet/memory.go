@@ -51,14 +51,21 @@ func (m *Manager) vmMemory(insts []lima.Instance) (running, starting, unused int
 			starting += m.poolMemory(in.Name)
 		case in.Status == lima.StatusRunning || in.DriverPID > 0:
 			// Also a Broken VM whose process still lives.
-			running += in.Memory
+			var used int64
 			if in.VMType == "qemu" && in.DriverPID > 0 {
-				if used := rss(in.DriverPID); used > 0 {
-					unused += max(0, in.Memory-used)
-				}
+				used = rss(in.DriverPID)
 			}
 			if pool, ok := strings.CutSuffix(strings.TrimPrefix(in.Name, vmspec.Prefix), "-base"); ok {
+				if used <= 0 {
+					// What a base VM still takes is unknown (vz): leave the
+					// create it builds for counted as starting instead.
+					continue
+				}
 				baseRuns[pool] = true
+			}
+			running += in.Memory
+			if used > 0 {
+				unused += max(0, in.Memory-used)
 			}
 		case a == "start" || a == "create" || a == "recycle":
 			starting += m.poolMemory(in.Name)
