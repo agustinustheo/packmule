@@ -238,8 +238,9 @@ func Decide(in Input) Plan {
 	// A closed build box the pool does not need, as after packmule down,
 	// stops like any other VM the pool has too many of.
 	spare := capacity - recovering
-	// Like scale-down, keep the lowest numbers.
-	sort.Slice(closed, func(i, j int) bool { return closed[i].N > closed[j].N })
+	// Like scale-down, keep the lowest numbers: the first ones fill what
+	// the pool needs, the rest stop.
+	sort.Slice(closed, func(i, j int) bool { return closed[i].N < closed[j].N })
 	for _, vm := range closed {
 		idle := vm.Guest != nil && !vm.activeWork()
 		if spare >= desired && idle && (in.Pinned || vm.IdleFor >= pool.IdleTimeout.D()) {

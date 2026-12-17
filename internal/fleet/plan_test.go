@@ -467,6 +467,14 @@ func TestClosedPortBuildbox(t *testing.T) {
 			t.Fatalf("scaled to 0, closed for %s: stop it, got %+v", after, plan)
 		}
 	}
+	// Scaled to 1 with two idle closed boxes: box 1 restarts, box 2 stops.
+	two := buildVM(2, 0, 2)
+	two.PortClosed, two.PortClosedFor = true, portClosedAfter
+	closed.PortClosedFor = portClosedAfter
+	one := Input{Pool: buildPool(1, 1, 2), Pinned: true, Verdict: allow, VMs: []VMView{two, closed}}
+	if plan := Decide(one); !reflect.DeepEqual(plan.Stop, []string{"packmule-build-2"}) || !reflect.DeepEqual(plan.Restart, []string{"packmule-build-1"}) {
+		t.Fatalf("scaled to 1: restart box 1 and stop box 2, got %+v", plan)
+	}
 	closed.Guest.Jobs = 1
 	down := Input{Pool: buildPool(0, 0, 2), Pinned: true, Verdict: allow, VMs: []VMView{closed}}
 	if plan := Decide(down); len(plan.Stop)+len(plan.Restart) != 0 {
