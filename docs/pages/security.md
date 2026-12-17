@@ -12,7 +12,7 @@ VMs run arbitrary code on your hardware, sharing your hypervisor and outbound in
 - **Internet-only egress:** `egress: internet` blocks private IPs, link-local, Tailscale (`100.64.0.0/10`), and the Lima host gateway, using public DNS.
 - **Single build box port:** only the `builder` SSH port forwards, restricted to listed keys with port forwarding and tunnels disabled.
 - **Host-only secrets:** your GitHub token never enters a VM; slots receive single-use JIT registrations.
-- **Isolated slot users:** each runner job runs as a separate Linux user (`runner1`, `runner2`, …), hidden from other slots and wiped after exit.
+- **Isolated slot users:** each runner job runs as a separate Linux user (`runner1`, `runner2`, …), hidden from other slots and wiped after exit. With `docker`, slots can see each other's processes, because the runner needs `/proc/1/cgroup` to start a job's `services:` containers.
 
 ## Options that weaken isolation
 

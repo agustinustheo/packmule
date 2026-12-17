@@ -118,12 +118,23 @@ func TestProvisionScript(t *testing.T) {
 	if strings.Contains(build, "actions-runner") || strings.Contains(build, "docker.io") {
 		t.Error("build box script installs runner or Docker parts it does not need")
 	}
-	for _, want := range []string{"version=2.330.0", "actions-runner-linux-${runner_arch}", "apt_install docker.io", "hidepid=invisible", "vm.overcommit_memory = 1"} {
+	for _, want := range []string{"version=2.330.0", "actions-runner-linux-${runner_arch}", "apt_install docker.io", "vm.overcommit_memory = 1"} {
 		if !strings.Contains(runner, want) {
 			t.Errorf("runner script lacks %q", want)
 		}
 	}
-	for name, script := range map[string]string{"build": build, "runner": runner} {
+	// The runner reads /proc/1/cgroup to start service containers, and Docker
+	// users are root in the VM anyway: no hidepid with Docker.
+	if strings.Contains(runner, "hidepid") {
+		t.Error("a runner pool with Docker hides /proc, so jobs with services: fail")
+	}
+	plain := cfg.Pools[1]
+	plain.Docker = false
+	noDocker, _ := ProvisionScript(&plain)
+	if strings.Count(noDocker, "hidepid=invisible") != 2 {
+		t.Error("a runner pool without Docker must hide the processes of other slots, in fstab and on each boot")
+	}
+	for name, script := range map[string]string{"build": build, "runner": runner, "runner-nodocker": noDocker} {
 		f := filepath.Join(t.TempDir(), name+".sh")
 		os.WriteFile(f, []byte(script), 0o600)
 		if out, err := exec.Command("bash", "-n", f).CombinedOutput(); err != nil {
