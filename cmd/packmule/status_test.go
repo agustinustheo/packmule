@@ -24,6 +24,12 @@ func TestStatusShowsClosedPort(t *testing.T) {
 	if !strings.Contains(string(b), `"PortClosed":true`) {
 		t.Fatalf("status --json lacks the closed port: %s", b)
 	}
+	// A box that does not answer says so first: the agent leaves it alone.
+	quiet := v
+	quiet.Guest = nil
+	if got := vmState(quiet); got != "running, not answering" {
+		t.Fatalf("no status and a closed port: vmState = %q", got)
+	}
 	v.PortClosed = false
 	if got := vmState(v); got != "running" {
 		t.Fatalf("an open port: vmState = %q", got)
