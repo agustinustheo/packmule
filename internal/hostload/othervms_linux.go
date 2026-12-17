@@ -59,3 +59,8 @@ func rss(statusFile string) int64 {
 	v, _ := meminfoField(bufio.NewScanner(f), "VmRSS:")
 	return v
 }
+
+// ProcessRSS returns the memory a process uses now, in bytes, or 0.
+func ProcessRSS(pid int) int64 {
+	return rss(filepath.Join("/proc", strconv.Itoa(pid), "status"))
+}

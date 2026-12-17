@@ -779,6 +779,17 @@ func (m *Manager) processPoolCancellations(ctx context.Context, cs *coordPoolSta
 }
 
 func (m *Manager) validatePendingReservations(cs *coordPoolState, verdict hostload.Verdict) {
+	// A pool with no VM that runs or starts needs a new one, and when none
+	// fits in memory the job is better sent to another host at once.
+	noMem := ""
+	if room, limited, why := m.memRoom(&cs.pool); limited && room == 0 {
+		noMem = why
+		for _, v := range cs.views {
+			if (v.Status == lima.StatusRunning || v.InFlight) && !v.Leaving {
+				noMem = ""
+			}
+		}
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	for _, lr := range m.reservations {
@@ -802,6 +813,11 @@ func (m *Manager) validatePendingReservations(cs *coordPoolState, verdict hostlo
 			lr.Error = cs.runnerBlock
 			lr.NeedsReport = true
 			continue
+		}
+		if noMem != "" {
+			lr.State = coordinator.StateFailed
+			lr.Error = noMem
+			lr.NeedsReport = true
 		}
 	}
 }

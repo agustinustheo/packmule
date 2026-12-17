@@ -92,7 +92,7 @@ func (m *Manager) Status(ctx context.Context) (*Report, error) {
 		rep.Verdict = hostload.Verdict{Reason: "cannot measure the host load: " + err.Error()}
 	} else {
 		rep.Verdict = hostload.Decide(load, m.Cfg.Host)
-		running, _ := m.vmMemory(insts)
+		running, _, _ := m.vmMemory(insts)
 		rep.Memory = &MemoryReport{
 			Total: load.MemTotal, Available: load.MemAvailable, Reserve: int64(m.Cfg.Host.ReserveMemory),
 			VMs: running, Budget: int64(m.Cfg.Host.MaxVMMemory),

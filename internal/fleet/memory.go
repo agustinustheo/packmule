@@ -2,6 +2,7 @@ package fleet
 
 import (
 	"fmt"
+	"strings"
 
 	"github.com/agustinustheo/packmule/internal/config"
 	"github.com/agustinustheo/packmule/internal/hostload"
@@ -19,10 +20,13 @@ type memBudget struct {
 	why string
 }
 
-// vmMemory returns the memory of the packmule VMs that run, and of those
-// whose start or create runs but that do not run yet. A start that ended
-// after the VMs were listed still counts: the list shows it as stopped.
-func (m *Manager) vmMemory(insts []lima.Instance) (running, starting int64) {
+// vmMemory returns the memory of the packmule VMs whose QEMU or VM process
+// runs, of those whose start or create runs but that do not run yet, and the
+// part of the running VMs' memory that they do not use yet but will (unused).
+// A start that ended after the VMs were listed still counts: the list shows
+// it as stopped. unused is known only for QEMU VMs, whose process holds the
+// VM's memory.
+func (m *Manager) vmMemory(insts []lima.Instance) (running, starting, unused int64) {
 	m.mu.Lock()
 	inflight := make(map[string]string, len(m.inflight)+len(m.listedInflight))
 	for k, v := range m.listedInflight {
@@ -32,22 +36,42 @@ func (m *Manager) vmMemory(insts []lima.Instance) (running, starting int64) {
 		inflight[k] = v
 	}
 	m.mu.Unlock()
+	rss := m.RSS
+	if rss == nil {
+		rss = hostload.ProcessRSS
+	}
 	listed := map[string]bool{}
+	baseRuns := map[string]bool{}
 	for _, in := range insts {
 		listed[in.Name] = true
 		switch a := inflight[in.Name]; {
-		case in.Status == lima.StatusRunning:
+		case in.Status == lima.StatusRunning || in.DriverPID > 0:
+			// Also a Broken VM whose process still lives.
 			running += in.Memory
+			if in.VMType == "qemu" && in.DriverPID > 0 {
+				if used := rss(in.DriverPID); used > 0 {
+					unused += max(0, in.Memory-used)
+				}
+			}
+			if pool, ok := strings.CutSuffix(strings.TrimPrefix(in.Name, vmspec.Prefix), "-base"); ok {
+				baseRuns[pool] = true
+			}
 		case a == "start" || a == "create" || a == "recycle":
 			starting += m.poolMemory(in.Name)
 		}
 	}
 	for name, a := range inflight {
-		if !listed[name] && (a == "create" || a == "recycle") {
-			starting += m.poolMemory(name)
+		if listed[name] || (a != "create" && a != "recycle") {
+			continue
 		}
+		// A create first builds the pool's base image: while that runs, it
+		// is the base VM's memory, counted above.
+		if pool, _, ok := vmspec.ParseVMName(name); ok && baseRuns[pool] {
+			continue
+		}
+		starting += m.poolMemory(name)
 	}
-	return running, starting
+	return running, starting, unused
 }
 
 // poolMemory is the configured memory of a VM's pool, its base VM included.
@@ -64,19 +88,20 @@ func (m *Manager) poolMemory(vm string) int64 {
 // newMemBudget works out how much memory new VMs may take: what is available
 // above host.reserve_memory, and what host.max_vm_memory still allows.
 func (m *Manager) newMemBudget(load hostload.Load, loadOK bool, insts []lima.Instance) memBudget {
-	running, starting := m.vmMemory(insts)
+	running, starting, unused := m.vmMemory(insts)
 	var b memBudget
+	// The notes name the limit but no live numbers, so the planner logs
+	// them once, not on every pass; packmule status shows the numbers.
 	if loadOK {
 		b = memBudget{limited: true,
-			left: load.MemAvailable - starting - int64(m.Cfg.Host.ReserveMemory),
-			why: fmt.Sprintf("%s is available, %s of it for VMs that start now, and %s stays free (host.reserve_memory)",
-				config.Size(load.MemAvailable), config.Size(starting), m.Cfg.Host.ReserveMemory)}
+			left: load.MemAvailable - unused - starting - int64(m.Cfg.Host.ReserveMemory),
+			why:  fmt.Sprintf("host.reserve_memory (%s) would not stay available once the VMs use their memory", m.Cfg.Host.ReserveMemory)}
 	}
 	if max := int64(m.Cfg.Host.MaxVMMemory); max > 0 {
 		left := max - running - starting
 		if !b.limited || left < b.left {
 			b = memBudget{limited: true, left: left,
-				why: fmt.Sprintf("packmule VMs have %s of the %s host.max_vm_memory", config.Size(running+starting), config.Size(max))}
+				why: fmt.Sprintf("packmule VMs would have more than host.max_vm_memory (%s)", config.Size(max))}
 		}
 	}
 	return b

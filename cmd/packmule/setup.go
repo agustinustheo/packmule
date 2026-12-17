@@ -213,8 +213,8 @@ func (a *app) cmdDoctor(ctx context.Context, args []string) (int, error) {
 	for _, p := range cfg.Pools {
 		need += p.Memory * config.Size(max(p.VMs.Min, 1))
 	}
-	if load.MemAvailable > 0 && int64(need) > load.MemAvailable {
-		warn("memory: the minimum VMs of all pools ask for %s and %s is free now", need, config.Size(load.MemAvailable))
+	if load.MemAvailable > 0 && int64(need+cfg.Host.ReserveMemory) > load.MemAvailable {
+		warn("memory: the minimum VMs of all pools ask for %s and the reserve is %s, but %s is available now: some of them will wait", need, cfg.Host.ReserveMemory, config.Size(load.MemAvailable))
 	}
 	memoryChecks(cfg, load, hostload.OtherVMs("/proc", cfg.Lima.Home), add, warn)
 

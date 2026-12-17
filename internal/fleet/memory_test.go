@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/agustinustheo/packmule/internal/config"
+	"github.com/agustinustheo/packmule/internal/coordinator"
 	"github.com/agustinustheo/packmule/internal/hostload"
 	"github.com/agustinustheo/packmule/internal/lima"
 	"github.com/agustinustheo/packmule/internal/vmspec"
@@ -44,7 +45,7 @@ func TestReserveCountsTheMemoryOfTheNewVM(t *testing.T) {
 	if len(fl.vms) != 0 {
 		t.Fatalf("no VM may start below the reserve, got calls %v", fl.calls)
 	}
-	if !strings.Contains(logs.String(), "not enough memory for another 4GiB VM: 5GiB is available") {
+	if !strings.Contains(logs.String(), "not enough memory for another 4GiB VM: host.reserve_memory (2GiB) would not stay available") {
 		t.Errorf("the reason is logged:\n%s", logs)
 	}
 	m.Sampler = fixedLoad{hostload.Load{CPUPercent: 5, MemAvailable: int64(6 * config.GiB)}}
@@ -74,7 +75,7 @@ pools:
 	if fl.vms["packmule-a-1"] == nil || fl.vms["packmule-b-1"] != nil {
 		t.Fatalf("6 GiB holds one 4 GiB VM: want only packmule-a-1, got calls %v", fl.calls)
 	}
-	if !strings.Contains(logs.String(), "packmule VMs have 4GiB of the 6GiB host.max_vm_memory") {
+	if !strings.Contains(logs.String(), "packmule VMs would have more than host.max_vm_memory (6GiB)") {
 		t.Errorf("the reason is logged:\n%s", logs)
 	}
 }
@@ -142,8 +143,64 @@ func TestMemoryCountsAStartThatEndedAfterTheList(t *testing.T) {
 	m, _, _, _ := newManager(t, memYAML)
 	m.init()
 	m.listedInflight = map[string]string{"packmule-build-1": "start"}
-	_, starting := m.vmMemory([]lima.Instance{{Name: "packmule-build-1", Status: lima.StatusStopped}})
+	_, starting, _ := m.vmMemory([]lima.Instance{{Name: "packmule-build-1", Status: lima.StatusStopped}})
 	if starting != int64(4*config.GiB) {
 		t.Fatalf("starting = %d, want the 4 GiB of the VM whose start ended after the list", starting)
+	}
+}
+
+// A running VM that does not use its memory yet will: the next VM must leave
+// room for that too, not only for itself.
+func TestReserveCountsTheMemoryRunningVMsWillUse(t *testing.T) {
+	m, fl, _, logs := newManager(t, `
+host: {name: host1, reserve_memory: 2GiB}
+pools:
+  - name: build
+    kind: buildbox
+    vms: {min: 2, max: 2}
+    memory: 4GiB
+    buildbox: {port: 2222}
+`)
+	// Room for one VM: 7 GiB available, 4 GiB for the VM, 2 GiB reserve.
+	m.Sampler = fixedLoad{hostload.Load{CPUPercent: 5, MemAvailable: int64(7 * config.GiB)}}
+	m.RSS = func(int) int64 { return int64(config.GiB) }
+	pass(t, m)
+	vm := fl.vms["packmule-build-1"]
+	if vm == nil || fl.vms["packmule-build-2"] != nil {
+		t.Fatalf("pass 1 starts one VM, got calls %v", fl.calls)
+	}
+	// The VM runs on QEMU and uses 1 GiB so far: available hardly drops.
+	fl.mu.Lock()
+	vm.inst.VMType, vm.inst.DriverPID = "qemu", 4242
+	fl.mu.Unlock()
+	m.Sampler = fixedLoad{hostload.Load{CPUPercent: 5, MemAvailable: int64(6.5 * float64(config.GiB))}}
+	pass(t, m)
+	if fl.vms["packmule-build-2"] != nil {
+		t.Fatalf("the first VM will still take 3 GiB more: no second VM, got calls %v\nlog:\n%s", fl.calls, logs)
+	}
+	// Once it uses its whole memory, available shows it.
+	m.RSS = func(int) int64 { return int64(4 * config.GiB) }
+	m.Sampler = fixedLoad{hostload.Load{CPUPercent: 5, MemAvailable: int64(6 * config.GiB)}}
+	pass(t, m)
+	if fl.vms["packmule-build-2"] == nil {
+		t.Fatalf("6 GiB available, nothing more promised: the second VM fits, got calls %v\nlog:\n%s", fl.calls, logs)
+	}
+}
+
+func TestPendingReservationFailsWhenNoVMFitsInMemory(t *testing.T) {
+	h := newCoordHarness(t)
+	m, _, _, _ := newCoordinatedManager(t, h, coordinatedYAML(h.agent.BaseURL))
+	pass(t, m)
+	pool := runnerPool(0, 1, 1)
+	pool.Memory = 4 * config.GiB
+	cs := &coordPoolState{pool: pool, verdict: allow, baseValid: true}
+	m.mu.Lock()
+	m.mem = memBudget{limited: true, left: int64(3 * config.GiB), why: "test"}
+	lr := &localReservation{ID: "r1", Pool: "ci", Repo: "acme/app", Labels: pool.Runner.Labels, State: coordinator.StatePending}
+	m.reservations["r1"] = lr
+	m.mu.Unlock()
+	m.validatePendingReservations(cs, allow)
+	if lr.State != coordinator.StateFailed || !strings.Contains(lr.Error, "not enough memory") {
+		t.Fatalf("no VM runs and none fits: want the reservation failed, got %s %q", lr.State, lr.Error)
 	}
 }

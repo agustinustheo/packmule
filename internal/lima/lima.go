@@ -31,13 +31,16 @@ const (
 
 // Instance is one Lima VM as limactl lists it.
 type Instance struct {
-	Name      string            `json:"name"`
-	Status    string            `json:"status"`
-	CPUs      int               `json:"cpus"`
-	Memory    int64             `json:"memory"`
-	DriverPID int               `json:"driverPID"`
-	Param     map[string]string `json:"param"`
-	Config    struct {
+	Name      string `json:"name"`
+	Status    string `json:"status"`
+	CPUs      int    `json:"cpus"`
+	Memory    int64  `json:"memory"`
+	DriverPID int    `json:"driverPID"`
+	// VMType is qemu, vz or krunkit. With qemu, DriverPID is the QEMU
+	// process, which holds the VM's memory.
+	VMType string            `json:"vmType"`
+	Param  map[string]string `json:"param"`
+	Config struct {
 		Param map[string]string `json:"param"`
 	} `json:"config"`
 }

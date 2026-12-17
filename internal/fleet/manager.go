@@ -56,6 +56,9 @@ type Manager struct {
 	Wait bool
 	// Now is the clock. Tests replace it.
 	Now func() time.Time
+	// RSS returns the memory a process uses. Tests replace it; nil is
+	// hostload.ProcessRSS.
+	RSS func(pid int) int64
 
 	mu       sync.Mutex
 	inflight map[string]string

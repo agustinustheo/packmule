@@ -54,9 +54,12 @@ during a build. So packmule counts a VM's configured `memory` when it starts
 it, not what the VM uses at that moment:
 
 - **`host.reserve_memory`** (default 2GiB): a VM starts only if the reserve
-  stays available after its memory. With 5GiB available and a 2GiB reserve, a
-  4GiB VM does not start. While less than the reserve is available, the host
-  takes no new work at all.
+  stays available after its memory, and after the memory that running VMs do
+  not use yet but will. With 5GiB available and a 2GiB reserve, a 4GiB VM
+  does not start. While less than the reserve is available, the host takes no
+  new work at all. packmule knows what a running VM uses only for QEMU VMs
+  (on Linux always). With vz on macOS it counts a VM's memory only while the
+  VM starts, so there `max_vm_memory` is the hard limit.
 - **`host.max_vm_memory`** (default: no limit): the most memory all packmule
   VMs of the host may have together, counted by their configured `memory`. A
   pool whose VM does not fit waits, and logs why. A coordinated pool reports
