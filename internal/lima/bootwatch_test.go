@@ -146,7 +146,7 @@ func TestRunIgnoresOutputHeldOpen(t *testing.T) {
 	defer func() { waitDelay = old }()
 	dir := t.TempDir()
 	l := Limactl{Home: dir, StateDir: dir, Path: filepath.Join(dir, "limactl")}
-	if err := os.WriteFile(l.Path, []byte("#!/bin/sh\nsleep 5 &\nexit 0\n"), 0o700); err != nil {
+	if err := os.WriteFile(l.Path, []byte("#!/bin/sh\nsleep 2 &\nexit 0\n"), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	begin := time.Now()
