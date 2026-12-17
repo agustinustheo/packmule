@@ -537,6 +537,8 @@ pools:
 	m.Cfg.Host.AWDLOffWhileBusy = true
 	var calls []bool
 	fail := false
+	now := time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC)
+	m.Now = func() time.Time { return now }
 	m.AWDL = func(ctx context.Context, up bool) error {
 		if fail {
 			return fmt.Errorf("sudo: a password is required")
@@ -555,9 +557,15 @@ pools:
 		t.Fatalf("a job runs: want awdl0 down once, got %v\n%s", calls, logs)
 	}
 	fl.vms["packmule-build-1"].jobs = 0
+	now = now.Add(time.Minute)
+	pass(t, m)
+	if fmt.Sprint(calls) != "[false]" {
+		t.Fatalf("1 minute after the last job: awdl0 stays down, got %v", calls)
+	}
+	now = now.Add(2 * time.Minute)
 	pass(t, m)
 	if fmt.Sprint(calls) != "[false true]" {
-		t.Fatalf("no job runs: want awdl0 up again, got %v", calls)
+		t.Fatalf("no job runs for 2 minutes: want awdl0 up again, got %v", calls)
 	}
 	m.RestoreAWDL(context.Background())
 	if len(calls) != 2 {
@@ -635,5 +643,51 @@ pools:
 	now = now.Add(6 * time.Minute)
 	if v := m.verdict(context.Background(), nil); !v.Allow {
 		t.Fatalf("11 minutes after the call ended: %+v", v)
+	}
+}
+
+// stop_vms_when_busy waits 5 minutes of owner activity, but stops idle VMs
+// at once when memory is low.
+func TestManagerStopWhenBusyGrace(t *testing.T) {
+	m, fl, _, logs := newManager(t, `
+host: {name: host1, stop_vms_when_busy: true}
+pools:
+  - name: build
+    kind: buildbox
+    vms: {min: 1, max: 1}
+`)
+	m.Cfg.Host.IdleSeconds = 600 // macOS only in the config check
+	now := time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC)
+	m.Now = func() time.Time { return now }
+	idle := hostload.Load{CPUPercent: 5, MemAvailable: int64(32 * config.GiB), UserIdle: time.Hour, IdleKnown: true}
+	m.Sampler = fixedLoad{idle}
+	pass(t, m)
+	vm := fl.vms["packmule-build-1"]
+	active := idle
+	active.UserIdle = time.Second
+	m.Sampler = fixedLoad{active}
+	pass(t, m)
+	now = now.Add(4 * time.Minute)
+	pass(t, m)
+	if vm.inst.Status != lima.StatusRunning {
+		t.Fatalf("4 minutes of owner activity: the VM must keep running\n%s", logs)
+	}
+	now = now.Add(2 * time.Minute)
+	pass(t, m)
+	if vm.inst.Status == lima.StatusRunning {
+		t.Fatalf("6 minutes of owner activity: the idle VM must stop\n%s", logs)
+	}
+	m.Sampler = fixedLoad{idle}
+	pass(t, m)
+	pass(t, m)
+	if vm = fl.vms["packmule-build-1"]; vm.inst.Status != lima.StatusRunning {
+		t.Fatalf("idle again: the VM must start\n%s", logs)
+	}
+	low := idle
+	low.MemAvailable = int64(config.GiB)
+	m.Sampler = fixedLoad{low}
+	pass(t, m)
+	if vm.inst.Status == lima.StatusRunning {
+		t.Fatalf("low memory: the idle VM must stop at once\n%s", logs)
 	}
 }

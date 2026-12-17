@@ -177,6 +177,12 @@ type RunnerSpec struct {
 	Recycle string `yaml:"recycle"`
 	// Sudo gives job users passwordless sudo inside the VM.
 	Sudo bool `yaml:"sudo"`
+	// KeepCache keeps the job work folder (_work), the tool cache and the
+	// pnpm store of a slot user between jobs, so CI does not download them
+	// again. Everything else in the home folder is still deleted. A job can
+	// change these folders for the next job, so use it only for trusted
+	// repositories.
+	KeepCache bool `yaml:"keep_cache"`
 	// AllowPublicRepos lets runners serve public repositories. Anyone can open
 	// a pull request there, so it is off by default.
 	AllowPublicRepos bool `yaml:"allow_public_repos"`

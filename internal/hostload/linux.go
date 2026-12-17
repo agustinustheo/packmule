@@ -71,5 +71,9 @@ func (System) Sample(ctx context.Context, vmPIDs []int) (Load, error) {
 	if l.MemAvailable, err = memAvailable(); err != nil {
 		return Load{}, err
 	}
+	// Kernels without PSI have no such file; reserve_memory still applies.
+	if psi, err := os.ReadFile("/proc/pressure/memory"); err == nil {
+		l.MemPressure = parsePSI(string(psi))
+	}
 	return l, nil
 }

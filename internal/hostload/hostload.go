@@ -18,7 +18,8 @@ type Load struct {
 	VMCPUPercent float64
 	// MemAvailable is the memory the host can still give out, in bytes.
 	MemAvailable int64
-	// MemPressure is normal, warning or critical on macOS, empty elsewhere.
+	// MemPressure is normal, warning or critical: the macOS pressure level, or
+	// on Linux the memory PSI. Empty when unknown.
 	MemPressure string
 	// UserIdle is the time since the last keyboard or mouse input.
 	UserIdle  time.Duration

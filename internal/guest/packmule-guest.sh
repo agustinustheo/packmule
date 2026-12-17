@@ -95,13 +95,21 @@ wipe_user() {
       docker volume prune -af >/dev/null 2>&1 || true
       docker network prune -f >/dev/null 2>&1 || true
     fi
-    rm -rf "$home"
+    if [[ -f $etc/keep_cache && -d $home ]]; then
+      # Keep the CI caches; delete everything else.
+      find "$home" -mindepth 1 -maxdepth 1 ! -name _work ! -name toolcache ! -name pnpm-store \
+        -exec rm -rf {} +
+    else
+      rm -rf "$home"
+    fi
   else
     useradd --create-home --shell /bin/bash "$user"
   fi
   install -d -m 750 -o "$user" -g "$user" "$home"
   cp -RT /etc/skel "$home" 2>/dev/null || true
-  chown -R "$user:$user" "$home"
+  # The kept caches already belong to the user; do not walk them.
+  find "$home" -mindepth 1 -maxdepth 1 ! -name _work ! -name toolcache ! -name pnpm-store \
+    -exec chown -R "$user:$user" {} +
   if getent group docker >/dev/null 2>&1; then
     usermod -aG docker "$user"
   fi
@@ -123,9 +131,9 @@ cmd_slot_start() {
   user=runner$slot
   home=/home/$user
   wipe_user "$user"
-  install -d -m 750 -o "$user" -g "$user" "$home/actions-runner" "$home/_work" "$home/toolcache"
+  install -d -m 750 -o "$user" -g "$user" "$home/actions-runner" "$home/_work" "$home/toolcache" "$home/pnpm-store"
   runuser -u "$user" -- tar -xzf "$dist/runner.tar.gz" -C "$home/actions-runner"
-  printf '%s\n' "RUNNER_TOOL_CACHE=$home/toolcache" > "$home/actions-runner/.env"
+  printf '%s\n' "RUNNER_TOOL_CACHE=$home/toolcache" "npm_config_store_dir=$home/pnpm-store" > "$home/actions-runner/.env"
   chown "$user:$user" "$home/actions-runner/.env"
   chmod 600 "$home/actions-runner/.env"
   printf '%s\n' "$jit" > "$home/.jitconfig"
@@ -187,7 +195,7 @@ cmd_runner_update() {
 # a hash of the input, which status reports so the host can skip unchanged
 # settings.
 cmd_configure() {
-  local hash=${1:-} key value restart_ssh=0 decoded
+  local hash=${1:-} key value restart_ssh=0 decoded keep_cache=0
   [[ $hash =~ ^[0-9a-f]{1,64}$ ]] || die "configure needs the settings hash"
   install -d -m 755 "$etc"
   while read -r key value; do
@@ -207,6 +215,9 @@ cmd_configure() {
         ;;
       paused)
         if [[ $decoded == 1 ]]; then touch "$etc/paused"; else rm -f "$etc/paused"; fi
+        ;;
+      keep_cache)
+        [[ $decoded == 1 ]] && keep_cache=1
         ;;
       authorized_keys)
         install -d -m 755 "$etc/authorized_keys"
@@ -230,6 +241,8 @@ cmd_configure() {
         ;;
     esac
   done
+  # The host sends keep_cache only when it is set.
+  if ((keep_cache)); then touch "$etc/keep_cache"; else rm -f "$etc/keep_cache"; fi
   if ((restart_ssh)); then
     systemctl restart ssh.service
   fi
