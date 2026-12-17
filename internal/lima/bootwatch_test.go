@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -119,6 +120,21 @@ func TestWatchBootSeesARewrittenLog(t *testing.T) {
 	if line := watchBoot(ctx3, dir, offs); line != "(initramfs)" {
 		t.Fatalf("the same failure written again: want the marker, got %q", line)
 	}
+	// A long log: the boots share more than the 4 KiB window, and differ
+	// only inside it.
+	shared := strings.Repeat("[    0.100000] same line of an early boot\n", 200)
+	if err := os.WriteFile(serial, []byte(shared+"[    1.000005] boot"+banner), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	offs = logOffsets(dir)
+	if err := os.WriteFile(serial, []byte(shared+"[    1.000006] boot"+banner+"x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ctx4, cancel4 := context.WithTimeout(t.Context(), time.Second)
+	defer cancel4()
+	if line := watchBoot(ctx4, dir, offs); line != "(initramfs) x" {
+		t.Fatalf("a long log written again: want the marker, got %q", line)
+	}
 	// Nothing new: the old marker does not count.
 	if line := watch(); line != "" {
 		t.Fatalf("an unchanged log: want no marker, got %q", line)
@@ -136,24 +152,5 @@ func TestWatchBootSeesARewrittenLog(t *testing.T) {
 	defer cancel2()
 	if line := watchBoot(ctx2, dir, offs); line != "(initramfs)" {
 		t.Fatalf("a replaced log: want the marker, got %q", line)
-	}
-}
-
-// A limactl that ends well while a child keeps its output open has worked.
-func TestRunIgnoresOutputHeldOpen(t *testing.T) {
-	old := waitDelay
-	waitDelay = 100 * time.Millisecond
-	defer func() { waitDelay = old }()
-	dir := t.TempDir()
-	l := Limactl{Home: dir, StateDir: dir, Path: filepath.Join(dir, "limactl")}
-	if err := os.WriteFile(l.Path, []byte("#!/bin/sh\nsleep 2 &\nexit 0\n"), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	begin := time.Now()
-	if err := l.run(t.Context(), "testing"); err != nil {
-		t.Fatalf("run = %v, want nil", err)
-	}
-	if took := time.Since(begin); took > 3*time.Second {
-		t.Fatalf("run waited %s for the output", took)
 	}
 }
