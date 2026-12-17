@@ -511,3 +511,77 @@ func TestWarmOnlyAndUnknownBindings(t *testing.T) {
 	request.WarmOnly = true
 	check(201)
 }
+
+// A pool that takes work but has no room says why, in /v1/status and in the
+// 409 "full" reply; a pool for another repo does not.
+func TestFullReplyNamesWhyMatchingPoolsHaveNoRoom(t *testing.T) {
+	_, agent, router, _, _ := newTestCoordinator(t, nil)
+	ctx := context.Background()
+	const why = "not enough memory for another 10GiB VM: host.reserve_memory 6GiB, 12GiB available"
+	for _, hb := range []HeartbeatRequest{
+		{Host: "host1", Pools: []PoolReport{{
+			Pool: "ci", Scope: "repos/acme/app", Repos: []string{"acme/app"}, Labels: []string{"self-hosted", "packmule"},
+			AcceptingWork: true, Reason: why, MaxVMs: 2, SlotsPerVM: 1, UnavailableSlots: 2,
+		}}},
+		{Host: "host2", Pools: []PoolReport{{
+			Pool: "other", Scope: "repos/acme/other", Repos: []string{"acme/other"}, Labels: []string{"self-hosted", "packmule"},
+			AcceptingWork: false, Reason: "pool scaled to 0", SlotsPerVM: 1,
+		}}},
+		// A pool that does not take work keeps its reason, which can quote
+		// a failed token command, out of the reply to routers.
+		{Host: "host3", Pools: []PoolReport{{
+			Pool: "ci", Scope: "repos/acme/app", Repos: []string{"acme/app"}, Labels: []string{"self-hosted", "packmule"},
+			AcceptingWork: false, Reason: "no GitHub token: op read SECRET failed", SlotsPerVM: 1,
+		}}},
+	} {
+		if _, err := agent.Heartbeat(ctx, hb); err != nil {
+			t.Fatal(err)
+		}
+	}
+	st, err := agent.Status(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, h := range st.Hosts {
+		if p := h.Pools[0]; h.Host == "host1" && (!p.AcceptingWork || p.Reason != why || p.AvailableSlots != 0) {
+			t.Fatalf("status of host1/ci = %+v; want accepting work, no slot and the memory reason", p)
+		}
+	}
+	_, code, err := router.Reserve(ctx, ReserveRequest{IdempotencyKey: "k", Repo: "acme/app", Labels: []string{"packmule"}})
+	var ae *APIError
+	if !errors.As(err, &ae) || code != http.StatusConflict || ae.Code != "full" {
+		t.Fatalf("reserve = code %d, err %v; want 409 full", code, err)
+	}
+	want := "no available runner capacity for requested repository and labels: host1/ci: " + why
+	if ae.Message != want {
+		t.Fatalf("message = %q, want %q", ae.Message, want)
+	}
+
+	// The reply names at most maxFullReasons pools.
+	for i := 0; i < maxFullReasons+2; i++ {
+		hb := HeartbeatRequest{Host: fmt.Sprintf("more%d", i), Pools: []PoolReport{{
+			Pool: "ci", Scope: "repos/acme/app", Repos: []string{"acme/app"}, Labels: []string{"self-hosted", "packmule"},
+			AcceptingWork: true, Reason: why, MaxVMs: 1, SlotsPerVM: 1, UnavailableSlots: 1,
+		}}}
+		if _, err := agent.Heartbeat(ctx, hb); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_, _, err = router.Reserve(ctx, ReserveRequest{IdempotencyKey: "k2", Repo: "acme/app", Labels: []string{"packmule"}})
+	if !errors.As(err, &ae) || strings.Count(ae.Message, "acme") != 0 || strings.Count(ae.Message, "/ci: ") != maxFullReasons || !strings.HasSuffix(ae.Message, "; and 3 more") {
+		t.Fatalf("message = %q; want %d reasons and \"and 3 more\"", ae.Message, maxFullReasons)
+	}
+
+	// A warm-only request skips a pool with cold room but no warm slot: that
+	// pool has room, so its reason is not why the reply is full.
+	if _, err := agent.Heartbeat(ctx, HeartbeatRequest{Host: "aaa-warm", Pools: []PoolReport{{
+		Pool: "ci", Scope: "repos/acme/app", Repos: []string{"acme/app"}, Labels: []string{"self-hosted", "packmule"},
+		AcceptingWork: true, Reason: "memory for 1 of 2 more 10GiB VMs", MaxVMs: 2, SlotsPerVM: 1, UnavailableSlots: 1,
+	}}}); err != nil {
+		t.Fatal(err)
+	}
+	_, _, err = router.Reserve(ctx, ReserveRequest{IdempotencyKey: "k3", Repo: "acme/app", Labels: []string{"packmule"}, WarmOnly: true})
+	if !errors.As(err, &ae) || strings.Contains(ae.Message, "aaa-warm") {
+		t.Fatalf("warm-only reply = %v; want 409 without the pool that has cold room", err)
+	}
+}

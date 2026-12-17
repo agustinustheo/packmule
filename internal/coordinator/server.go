@@ -451,6 +451,9 @@ func (s *Server) applyAgentUpdateLocked(res *reservation, u ReservationUpdate, n
 	}
 }
 
+// maxFullReasons bounds the reasons in a "full" reply, which routers may log.
+const maxFullReasons = 5
+
 func (s *Server) handleReserve(w http.ResponseWriter, r *http.Request) {
 	var req ReserveRequest
 	if err := decodeJSON(w, r, &req); err != nil {
@@ -528,15 +531,17 @@ func (s *Server) handleReserve(w http.ResponseWriter, r *http.Request) {
 		inFlight      int
 	}
 	var cands []candidate
+	// reasons say why pools that serve the repo and labels and take work
+	// have no room, such as memory. Routers see them, so the reasons of
+	// pools that do not take work, which can quote a failed token command,
+	// stay in /v1/status, behind the agent token.
+	var reasons []string
 	counts := s.slotCountsLocked()
 	for _, h := range s.hosts {
 		if s.isStaleLocked(h, now) {
 			continue
 		}
 		for _, pe := range h.pools {
-			if !pe.report.AcceptingWork {
-				continue
-			}
 			if !pe.repoSet[repoLower] {
 				continue
 			}
@@ -544,7 +549,12 @@ func (s *Server) handleReserve(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 			avail, warmAvail, inFlight := counts[pe].capacity(pe.report)
-			if avail <= 0 || (req.WarmOnly && warmAvail == 0) {
+			if !pe.report.AcceptingWork || avail <= 0 || (req.WarmOnly && warmAvail == 0) {
+				// A pool with cold room that a warm-only request skips has
+				// no reason to give.
+				if pe.report.Reason != "" && pe.report.AcceptingWork && avail <= 0 {
+					reasons = append(reasons, h.host+"/"+pe.report.Pool+": "+pe.report.Reason)
+				}
 				continue
 			}
 			cands = append(cands, candidate{
@@ -558,7 +568,17 @@ func (s *Server) handleReserve(w http.ResponseWriter, r *http.Request) {
 	}
 	if len(cands) == 0 {
 		s.mu.Unlock()
-		writeError(w, http.StatusConflict, "full", "no available runner capacity for requested repository and labels")
+		msg := "no available runner capacity for requested repository and labels"
+		if len(reasons) > 0 {
+			sort.Strings(reasons)
+			more := ""
+			if len(reasons) > maxFullReasons {
+				more = fmt.Sprintf("; and %d more", len(reasons)-maxFullReasons)
+				reasons = reasons[:maxFullReasons]
+			}
+			msg += ": " + strings.Join(reasons, "; ") + more
+		}
+		writeError(w, http.StatusConflict, "full", msg)
 		return
 	}
 	sort.Slice(cands, func(i, j int) bool {

@@ -64,7 +64,13 @@ it, not what the VM uses at that moment:
   VMs of the host may have together, counted by their configured `memory`. A
   pool whose VM does not fit waits, and logs why. A coordinated pool reports
   the slots of such VMs as unavailable, so the coordinator sends the job to
-  another host. When two pools get jobs that need the same memory, the
+  another host. It still takes work, and its `reason` in the coordinator's
+  `/v1/status` names the limit with the numbers, for example `not enough
+  memory for another 10GiB VM: host.reserve_memory 6GiB, 12GiB available`.
+  When no pool has room, the coordinator's `full` reply to a reservation
+  lists these reasons for the pools that serve the job's repository and
+  labels and take work.
+  When two pools get jobs that need the same memory, the
   reservation whose VM cannot start fails at once. The routing action then
   runs the job on `fallback_runner` (`packmule-preferred`), or makes a new
   reservation, which may land on another host (`packmule-only`).
@@ -108,16 +114,46 @@ host:
   two VMs with a 60M read cap can read 120M together. QEMU applies them, so
   they work for VMs that run on QEMU: on Linux always, on macOS only with
   `lima.vm_type: qemu`. VMs on vz or krunkit get no caps, and `packmule
-  doctor` says so. The caps are what limits the writes of a build.
-- **`priority`** (Linux only) lowers the disk priority of the VMs against
-  the owner's programs: `low` is the lowest best-effort level, `idle` gets the
-  disk only when nothing else uses it. It acts on the VMs' reads and on the
-  writes a guest flushes. Most writes go through the host's page cache first,
-  and the kernel writes those back at its own priority, so use the write
-  caps for them. `low` needs the BFQ I/O scheduler on the disk that holds the
-  VMs; `idle` also works with mq-deadline from Linux 5.14.
+  doctor` says so. The caps are what limits the writes of a build, and what
+  protects other services from the VMs.
+- **`priority`** (Linux only) lowers the disk priority (ioprio) of the VMs:
+  `low` is the lowest best-effort level, `idle` the idle class, whose
+  requests wait while other programs use the disk, up to a time limit. It acts on the VMs' reads and on
+  the writes a guest flushes. Most writes go through the host's page cache
+  first, and the kernel writes those back at its own priority, so use the
+  write caps for them. `low` needs the BFQ I/O scheduler on the disk that
+  holds the VMs; `idle` also works with mq-deadline from Linux 5.14.
   `packmule doctor` checks this and prints the commands that switch the disk
   to BFQ.
+
+  With mq-deadline, only `idle` has an effect, against every program on the
+  disk. With BFQ, the priority orders the processes inside one io cgroup:
+  BFQ shares the disk between sibling cgroups by their weight
+  (`io.bfq.weight`, `io.weight`; default 100) at each level of the cgroup
+  tree where systemd has turned the io controller on, and only below that
+  by priority. When `/sys/fs/cgroup/cgroup.subtree_control` does not list
+  `io`, no unit uses it yet, and the priority orders the VMs against every
+  program. QEMU of the VMs the agent starts runs in the agent's cgroup, the
+  systemd user unit `packmule-agent.service` under `user@UID.service`. Which weight counts
+  depends on where the program you want to protect runs: compare `cat
+  /proc/PID/cgroup` of that program and of QEMU, and find the first level
+  where they differ.
+
+  - A system service (under `system.slice`) competes with `user.slice`, so
+    where the io controller is on, `priority` does not help against it. `sudo systemctl set-property
+    user.slice IOWeight=10` does, but it lowers every logged-in user's
+    programs, a desktop session too.
+  - Another user unit of the same user, such as an app that runs as a
+    `systemctl --user` service, competes with `packmule-agent.service` as a
+    sibling only if systemd gives the io controller to the user manager
+    (`Delegate=io` for `user@.service`; it does not by default) and both
+    units are in the same slice, usually `app.slice`. Then `systemctl
+    --user set-property packmule-agent.service IOWeight=10` lowers the VMs
+    against it. Without the io controller there, all units
+    of the user share one weight, and `priority` puts the VMs behind them.
+
+  The `disk_io` caps work whatever the cgroups are, so they are what
+  protects other programs on every host.
 
 A pool's `disk_io` replaces each value it sets, also with `0`: `read_iops: 0`
 in a pool removes the host's read IOPS cap for that pool.

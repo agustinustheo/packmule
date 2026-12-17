@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -44,5 +45,43 @@ func TestStartHoldsLock(t *testing.T) {
 	}
 	if locked, _ := st.Locked(StartLock("packmule-build-1")); locked {
 		t.Fatal("Start keeps the lock after limactl start ended")
+	}
+}
+
+// A probe such as packmule status holds a shared lock for a moment: a start
+// that lands then waits for it instead of failing.
+func TestStartWaitsForALockProbe(t *testing.T) {
+	dir := t.TempDir()
+	l := Limactl{Home: dir, StateDir: dir, Path: filepath.Join(dir, "limactl"), Owner: "ours"}
+	if err := os.WriteFile(l.Path, []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	st, err := state.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lock, ok, err := st.TryLock(StartLock("packmule-build-base"))
+	if err != nil || !ok {
+		t.Fatal(err)
+	}
+	lock.Release()
+	f, err := os.Open(filepath.Join(dir, StartLock("packmule-build-base")+".lock"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_SH); err != nil {
+		t.Fatal(err)
+	}
+	fd := int(f.Fd())
+	released := make(chan struct{})
+	time.AfterFunc(10*time.Millisecond, func() {
+		_ = syscall.Flock(fd, syscall.LOCK_UN)
+		close(released)
+	})
+	err = l.Start(t.Context(), "packmule-build-base")
+	<-released
+	if err != nil {
+		t.Fatalf("a start during a lock probe: %v", err)
 	}
 }

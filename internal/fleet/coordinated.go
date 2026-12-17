@@ -529,8 +529,10 @@ func (m *Manager) buildPoolReport(cs *coordPoolState, includeUpdates bool) (coor
 	// Each pool offers what fits on its own; when jobs for two pools need the
 	// same memory, the second one's reservation fails at once, and the routing
 	// action falls back (packmule-preferred) or reserves again (packmule-only).
-	if room, limited, _ := m.memRoom(&pool); limited {
-		unavailableSlots += (cold - min(cold, room)) * limit
+	noMem, memFits, memWant := false, 0, 0
+	if room, limited, _ := m.memRoom(&pool); limited && cold > room {
+		unavailableSlots += (cold - room) * limit
+		noMem, memFits, memWant = true, room, cold
 	}
 
 	accepting := verdict.Allow && cs.runnerBlock == "" && pool.VMs.Max > 0
@@ -542,6 +544,9 @@ func (m *Manager) buildPoolReport(cs *coordPoolState, includeUpdates bool) (coor
 		reason = cs.runnerBlock
 	case pool.VMs.Max == 0:
 		reason = "pool scaled to 0"
+	case noMem:
+		// Says why slots are unavailable; the pool still takes work.
+		reason = m.memReason(&pool, memFits, memWant)
 	}
 
 	return coordinator.PoolReport{

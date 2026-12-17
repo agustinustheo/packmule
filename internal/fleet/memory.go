@@ -18,6 +18,14 @@ type memBudget struct {
 	left int64
 	// why names the limit that left comes from, for the planner's note.
 	why string
+	// The numbers of this pass, for the coordinator's reason: maxVM is
+	// host.max_vm_memory when it is the limit, else 0; avail is what is
+	// available; taken is what packmule VMs have (maxVM) or will still take
+	// (reserve), new starts and creates of this pass included.
+	maxVM, avail, taken int64
+	// bases says which base image VMs hold memory: one per pool whose
+	// base VM is built or still runs.
+	bases []string
 }
 
 // vmMemory returns the memory of the packmule VMs whose QEMU or VM process
@@ -117,17 +125,41 @@ func (m *Manager) newMemBudget(load hostload.Load, loadOK bool, insts []lima.Ins
 	// them once, not on every pass; packmule status shows the numbers.
 	if loadOK {
 		b = memBudget{limited: true,
-			left: load.MemAvailable - unused - starting - int64(m.Cfg.Host.ReserveMemory),
-			why:  fmt.Sprintf("host.reserve_memory (%s) would not stay available once the VMs use their memory", m.Cfg.Host.ReserveMemory)}
+			left:  load.MemAvailable - unused - starting - int64(m.Cfg.Host.ReserveMemory),
+			why:   fmt.Sprintf("host.reserve_memory (%s) would not stay available once the VMs use their memory", m.Cfg.Host.ReserveMemory),
+			avail: load.MemAvailable, taken: unused + starting}
 	}
 	if max := int64(m.Cfg.Host.MaxVMMemory); max > 0 {
 		left := max - running - starting
 		if !b.limited || left < b.left {
 			b = memBudget{limited: true, left: left,
-				why: fmt.Sprintf("packmule VMs would have more than host.max_vm_memory (%s)", config.Size(max))}
+				why:   fmt.Sprintf("packmule VMs would have more than host.max_vm_memory (%s)", config.Size(max)),
+				maxVM: max, taken: running + starting}
+		}
+	}
+	if b.limited {
+		for _, in := range insts {
+			name, packmule := strings.CutPrefix(in.Name, vmspec.Prefix)
+			pool, ok := strings.CutSuffix(name, "-base")
+			switch {
+			case !packmule:
+			case !ok:
+			case m.baseBuilding(&in):
+				b.bases = append(b.bases, fmt.Sprintf("the base image of pool %s is being built", pool))
+			case in.Status == lima.StatusRunning || in.DriverPID > 0:
+				b.bases = append(b.bases, fmt.Sprintf("the base image VM of pool %s runs", pool))
+			}
 		}
 	}
 	return b
+}
+
+// baseBuilding says whether a base image VM is being built: its start, which
+// first downloads the OS image and then provisions the VM, holds the start
+// lock, and the agent stops the VM once it ends.
+func (m *Manager) baseBuilding(base *lima.Instance) bool {
+	locked, _ := m.Store.Locked(lima.StartLock(base.Name))
+	return locked
 }
 
 // memRoom returns how many more VMs of the pool fit in memory now, whether
@@ -143,9 +175,35 @@ func (m *Manager) memRoom(pool *config.Pool) (room int, limited bool, why string
 		fmt.Sprintf("not enough memory for another %s VM: %s", pool.Memory, b.why)
 }
 
+// memReason is memRoom's why with the numbers of this pass, for the
+// coordinator, which shows it once per heartbeat instead of logging it. room
+// of the want more VMs of the pool fit.
+func (m *Manager) memReason(pool *config.Pool, room, want int) string {
+	m.mu.Lock()
+	b := m.mem
+	m.mu.Unlock()
+	var live string
+	if b.maxVM > 0 {
+		live = fmt.Sprintf("host.max_vm_memory %s, packmule VMs have %s", config.Size(b.maxVM), config.Size(b.taken))
+	} else {
+		live = fmt.Sprintf("host.reserve_memory %s, %s available", m.Cfg.Host.ReserveMemory, config.Size(b.avail))
+		if b.taken > 0 {
+			live += fmt.Sprintf(", of which packmule VMs will still take %s", config.Size(b.taken))
+		}
+	}
+	for _, s := range b.bases {
+		live += "; " + s
+	}
+	if room > 0 {
+		return fmt.Sprintf("memory for %d of %d more %s VMs: %s", room, want, pool.Memory, live)
+	}
+	return fmt.Sprintf("not enough memory for another %s VM: %s", pool.Memory, live)
+}
+
 // takeMem counts the memory of VMs the planner just started.
 func (m *Manager) takeMem(n int, pool *config.Pool) {
 	m.mu.Lock()
 	m.mem.left -= int64(n) * int64(pool.Memory)
+	m.mem.taken += int64(n) * int64(pool.Memory)
 	m.mu.Unlock()
 }

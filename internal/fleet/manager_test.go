@@ -838,6 +838,40 @@ pools:
 	}
 }
 
+func TestStatusShowsBaseImageBuild(t *testing.T) {
+	m, _, _, _ := newManager(t, `
+host: {name: host1}
+pools:
+  - name: build
+    kind: buildbox
+    vms: {min: 1, max: 1}
+`)
+	pass(t, m)
+	base := func() string {
+		rep, err := m.Status(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return rep.Pools[0].Base
+	}
+	if got := base(); got != "ready" {
+		t.Fatalf("a built base image: %s", got)
+	}
+	// The start of a base VM downloads the OS image while Lima still shows
+	// it Stopped, then boots and provisions it.
+	lock, ok, err := m.Store.TryLock(lima.StartLock("packmule-build-base"))
+	if err != nil || !ok {
+		t.Fatal(err)
+	}
+	if got := base(); got != "building" {
+		t.Fatalf("a base image VM whose start runs: %s", got)
+	}
+	lock.Release()
+	if got := base(); got != "ready" {
+		t.Fatalf("after the start: %s", got)
+	}
+}
+
 // A video or a call keeps the owner active, and the idle time starts again
 // when it stops.
 func TestManagerDisplayAwakeRestartsIdle(t *testing.T) {
