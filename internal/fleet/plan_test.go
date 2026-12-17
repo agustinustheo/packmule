@@ -439,7 +439,30 @@ func TestClosedPortBuildbox(t *testing.T) {
 	}
 	in.Verdict = allow
 	closed.Guest.Jobs = 1
+	in.VMs = []VMView{closed}
 	if plan := Decide(in); len(plan.Restart) != 0 {
 		t.Fatalf("a job runs: leave it, got %+v", plan)
+	}
+	// Its status cannot be read: a job may still run in it.
+	unknown := closed
+	unknown.Guest = nil
+	in.VMs = []VMView{unknown}
+	if plan := Decide(in); len(plan.Restart)+len(plan.Stop)+len(plan.Delete) != 0 {
+		t.Fatalf("status unknown: leave it, got %+v", plan)
+	}
+	// packmule down: an idle closed box stops, before and after 3 minutes,
+	// and a busy one waits for its job.
+	closed.Guest.Jobs = 0
+	for _, after := range []time.Duration{time.Minute, portClosedAfter} {
+		closed.PortClosedFor = after
+		down := Input{Pool: buildPool(0, 0, 2), Pinned: true, Verdict: allow, VMs: []VMView{closed}}
+		if plan := Decide(down); !reflect.DeepEqual(plan.Stop, []string{"packmule-build-1"}) || len(plan.Restart) != 0 {
+			t.Fatalf("scaled to 0, closed for %s: stop it, got %+v", after, plan)
+		}
+	}
+	closed.Guest.Jobs = 1
+	down := Input{Pool: buildPool(0, 0, 2), Pinned: true, Verdict: allow, VMs: []VMView{closed}}
+	if plan := Decide(down); len(plan.Stop)+len(plan.Restart) != 0 {
+		t.Fatalf("scaled to 0 with a job: wait, got %+v", plan)
 	}
 }

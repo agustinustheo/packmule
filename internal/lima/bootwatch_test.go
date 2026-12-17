@@ -1,6 +1,7 @@
 package lima
 
 import (
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
@@ -73,5 +74,52 @@ func TestMarkerLine(t *testing.T) {
 		if got := markerLine([]byte(c.in)); got != c.want {
 			t.Errorf("markerLine(%q) = %q, want %q", c.in, got, c.want)
 		}
+	}
+}
+
+// A log that Lima writes again from its start, between two reads, to the
+// same size or more, or replaces with a new file, is read from its start.
+func TestWatchBootSeesARewrittenLog(t *testing.T) {
+	old := bootPoll
+	bootPoll = 20 * time.Millisecond
+	defer func() { bootPoll = old }()
+	dir := t.TempDir()
+	serial := filepath.Join(dir, "serial.log")
+	first := "[    1.000001] boot\n(initramfs) "
+	if err := os.WriteFile(serial, []byte(first), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	watch := func() string {
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		return watchBoot(ctx, dir, logOffsets(dir))
+	}
+	offs := logOffsets(dir)
+	// Truncated and written again to the same size: the same failure.
+	if err := os.WriteFile(serial, []byte("[    1.000002] boot\n(initramfs) "), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	if line := watchBoot(ctx, dir, offs); line != "(initramfs)" {
+		t.Fatalf("a log written again to the same size: want the marker, got %q", line)
+	}
+	// Nothing new: the old marker does not count.
+	if line := watch(); line != "" {
+		t.Fatalf("an unchanged log: want no marker, got %q", line)
+	}
+	// Replaced by a new file with the same content.
+	offs = logOffsets(dir)
+	tmp := serial + ".new"
+	if err := os.WriteFile(tmp, []byte("[    1.000002] boot\n(initramfs) "), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(tmp, serial); err != nil {
+		t.Fatal(err)
+	}
+	ctx2, cancel2 := context.WithTimeout(t.Context(), time.Second)
+	defer cancel2()
+	if line := watchBoot(ctx2, dir, offs); line != "(initramfs)" {
+		t.Fatalf("a replaced log: want the marker, got %q", line)
 	}
 }

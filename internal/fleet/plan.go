@@ -235,10 +235,28 @@ func Decide(in Input) Plan {
 	}
 	desired = max(pool.VMs.Min, min(desired, pool.VMs.Max))
 
+	// A closed build box the pool does not need, as after packmule down,
+	// stops like any other VM the pool has too many of.
+	spare := capacity - recovering
 	for _, vm := range closed {
+		idle := vm.Guest != nil && !vm.activeWork()
+		if spare >= desired && idle && (in.Pinned || vm.IdleFor >= pool.IdleTimeout.D()) {
+			if pool.ScaleDown == config.ScaleDownDelete {
+				plan.Delete = append(plan.Delete, vm.Name)
+			} else {
+				plan.Stop = append(plan.Stop, vm.Name)
+			}
+			capacity--
+			recovering--
+			continue
+		}
+		spare++
 		switch {
 		case vm.PortClosedFor < portClosedAfter:
 			plan.note("%s runs, but its port refuses connections; checking it again on each pass", vm.Name)
+		case vm.Guest == nil:
+			// Without its status a job may still run in it.
+			plan.note("%s: its port has refused connections for %.0f minutes, but its status cannot be read; waiting until it can", vm.Name, portClosedAfter.Minutes())
 		case vm.activeWork():
 			plan.note("%s: its port has refused connections for %.0f minutes, but a job runs in it; restarting it after the job", vm.Name, portClosedAfter.Minutes())
 		case !in.Verdict.Allow && in.StopWhenBusy:

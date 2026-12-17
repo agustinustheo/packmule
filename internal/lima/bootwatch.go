@@ -44,28 +44,59 @@ func serialLogs(dir string) []string {
 	return files
 }
 
-// logOffsets returns the size of each serial log, where the output of the
+// logPos is where the output of the next boot starts in a serial log: its
+// size, the file, and the bytes just before that point. A log that Lima
+// replaces or writes again from its start no longer has those bytes there.
+type logPos struct {
+	off  int64
+	fi   os.FileInfo
+	tail []byte
+	// carry is the end of what this boot wrote, so a marker that two reads
+	// split is still found. An earlier boot's marker is never in it.
+	carry []byte
+}
+
+// maxMarker is the length of the longest boot marker.
+var maxMarker = func() int {
+	n := 0
+	for _, m := range bootMarkers {
+		n = max(n, len(m))
+	}
+	return n
+}()
+
+// logOffsets returns the end of each serial log, where the output of the
 // next boot starts.
-func logOffsets(dir string) map[string]int64 {
-	offs := map[string]int64{}
+func logOffsets(dir string) map[string]logPos {
+	offs := map[string]logPos{}
 	for _, f := range serialLogs(dir) {
 		if fi, err := os.Stat(f); err == nil {
-			offs[f] = fi.Size()
+			tail, _ := readFrom(f, max(0, fi.Size()-int64(maxMarker)), fi.Size())
+			offs[f] = logPos{off: fi.Size(), fi: fi, tail: tail}
 		}
 	}
 	return offs
 }
 
+// rewritten reports whether the log at f is no longer the one at p: Lima
+// replaced it, or truncated it and wrote it again.
+func rewritten(f string, fi os.FileInfo, p logPos) bool {
+	if p.fi == nil {
+		return false
+	}
+	if !os.SameFile(fi, p.fi) || fi.Size() < p.off {
+		return true
+	}
+	if len(p.tail) == 0 {
+		return false
+	}
+	now, err := readFrom(f, p.off-int64(len(p.tail)), p.off)
+	return err == nil && !bytes.Equal(now, p.tail)
+}
+
 // watchBoot reads what the serial logs of the VM get after offs, until ctx
 // ends, and returns the first line with a boot marker, or "".
-func watchBoot(ctx context.Context, dir string, offs map[string]int64) string {
-	maxMarker := 0
-	for _, m := range bootMarkers {
-		maxMarker = max(maxMarker, len(m))
-	}
-	// tail keeps the end of the last read of each log, so a marker that two
-	// reads split is still found.
-	tail := map[string][]byte{}
+func watchBoot(ctx context.Context, dir string, offs map[string]logPos) string {
 	t := time.NewTicker(bootPoll)
 	defer t.Stop()
 	for {
@@ -74,27 +105,28 @@ func watchBoot(ctx context.Context, dir string, offs map[string]int64) string {
 			if err != nil {
 				continue
 			}
-			off := offs[f]
-			if fi.Size() < off {
+			p := offs[f]
+			if rewritten(f, fi, p) {
 				// Lima started the log again for this boot.
-				off, offs[f], tail[f] = 0, 0, nil
+				p = logPos{}
 			}
-			if fi.Size() == off {
+			if fi.Size() == p.off {
+				p.fi = fi
+				offs[f] = p
 				continue
 			}
-			data, err := readFrom(f, off, fi.Size())
+			data, err := readFrom(f, p.off, fi.Size())
 			if err != nil {
 				continue
 			}
-			offs[f] = off + int64(len(data))
-			buf := append(tail[f], data...)
+			buf := append(append([]byte(nil), p.carry...), data...)
 			if line := markerLine(buf); line != "" {
 				return line
 			}
-			if len(buf) > maxMarker {
-				buf = buf[len(buf)-maxMarker:]
-			}
-			tail[f] = append([]byte(nil), buf...)
+			end := buf[max(0, len(buf)-maxMarker):]
+			tail := append(append([]byte(nil), p.tail...), data...)
+			tail = tail[max(0, len(tail)-maxMarker):]
+			offs[f] = logPos{off: p.off + int64(len(data)), fi: fi, tail: tail, carry: append([]byte(nil), end...)}
 		}
 		select {
 		case <-ctx.Done():
