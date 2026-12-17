@@ -74,12 +74,14 @@ func (f *fakeLima) Create(ctx context.Context, name string, tmpl []byte) error {
 	defer f.mu.Unlock()
 	f.record("create " + name)
 	var doc struct {
-		Param map[string]string `yaml:"param"`
+		Param  map[string]string `yaml:"param"`
+		Memory string            `yaml:"memory"`
 	}
 	if err := yaml.Unmarshal(tmpl, &doc); err != nil {
 		return err
 	}
-	f.vms[name] = &fakeVM{inst: lima.Instance{Name: name, Status: lima.StatusStopped, Config: struct {
+	mem, _ := config.ParseSize(doc.Memory)
+	f.vms[name] = &fakeVM{inst: lima.Instance{Name: name, Status: lima.StatusStopped, Memory: int64(mem), Config: struct {
 		Param map[string]string `json:"param"`
 	}{Param: doc.Param}}, slots: map[int]*fakeSlot{}}
 	return nil

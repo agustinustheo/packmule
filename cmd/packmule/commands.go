@@ -17,6 +17,7 @@ import (
 	"github.com/agustinustheo/packmule/internal/config"
 	"github.com/agustinustheo/packmule/internal/fleet"
 	"github.com/agustinustheo/packmule/internal/guest"
+	"github.com/agustinustheo/packmule/internal/hostload"
 	"github.com/agustinustheo/packmule/internal/lima"
 	"github.com/agustinustheo/packmule/internal/state"
 	"github.com/agustinustheo/packmule/internal/vmspec"
@@ -233,8 +234,17 @@ func (a *app) cmdStatus(ctx context.Context, args []string) (int, error) {
 		}
 		fmt.Fprintln(a.stdout)
 	}
+	if mem := rep.Memory; mem != nil {
+		fmt.Fprintln(a.stdout, memoryLine(mem))
+		for _, o := range mem.Other {
+			fmt.Fprintf(a.stdout, "Other VM %s (%s) uses %s: packmule counts it only through the available memory.\n", o.Name, otherKind(o), sizeText(o.RSS))
+		}
+	}
 	if p := rep.DiskPressure; p != nil && p.Some >= 1 {
-		fmt.Fprintf(a.stdout, "Disk pressure: programs waited for the disk %.0f%% of the last 10 s (all at once %.0f%%).\n\n", p.Some, p.Full)
+		fmt.Fprintf(a.stdout, "Disk pressure: programs waited for the disk %.0f%% of the last 10 s (all at once %.0f%%).\n", p.Some, p.Full)
+	}
+	if rep.Memory != nil || (rep.DiskPressure != nil && rep.DiskPressure.Some >= 1) {
+		fmt.Fprintln(a.stdout)
 	}
 	w := tabwriter.NewWriter(a.stdout, 0, 2, 2, ' ', 0)
 	fmt.Fprintln(w, "POOL\tKIND\tVMS\tSLOTS/VM\tBUSY\tSCALE\tBASE IMAGE")
@@ -280,6 +290,44 @@ func (a *app) cmdStatus(ctx context.Context, args []string) (int, error) {
 		fmt.Fprintf(a.stdout, "\nThese packmule VMs belong to no pool in the config: %s. Inspect them with LIMA_HOME=%q limactl list.\n", strings.Join(rep.Strays, ", "), cfg.Lima.Home)
 	}
 	return 0, nil
+}
+
+// memoryLine sums up the host's memory, such as "Memory: 4.3GiB available of
+// 15.5GiB (reserve 2GiB), packmule VMs 4GiB of 4GiB max, pressure 9%."
+func memoryLine(m *fleet.MemoryReport) string {
+	s := "Memory: " + sizeText(m.Available) + " available"
+	if m.Total > 0 {
+		s += " of " + sizeText(m.Total)
+	}
+	s += " (reserve " + sizeText(m.Reserve) + "), packmule VMs " + sizeText(m.VMs)
+	if m.Budget > 0 {
+		s += " of " + sizeText(m.Budget) + " max"
+	}
+	switch {
+	case m.PSI >= 0:
+		s += fmt.Sprintf(", pressure %.0f%%", m.PSI)
+	case m.Pressure != "":
+		s += ", pressure " + m.Pressure
+	}
+	return s + "."
+}
+
+// sizeText shows bytes in GiB with one decimal, or in whole MiB below 1 GiB.
+func sizeText(v int64) string {
+	switch {
+	case v%int64(config.GiB) == 0:
+		return strconv.FormatInt(v/int64(config.GiB), 10) + "GiB"
+	case v >= int64(config.GiB):
+		return strconv.FormatFloat(float64(v)/float64(config.GiB), 'f', 1, 64) + "GiB"
+	}
+	return strconv.FormatInt(v/int64(config.MiB), 10) + "MiB"
+}
+
+func otherKind(o hostload.OtherVM) string {
+	if o.Manager != "" {
+		return o.Manager + ", pid " + strconv.Itoa(o.PID)
+	}
+	return "QEMU, pid " + strconv.Itoa(o.PID)
 }
 
 // vmDisk shows the caps a running VM has now: read/write bandwidth per

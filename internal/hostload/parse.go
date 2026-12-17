@@ -132,9 +132,14 @@ func parsePIDStat(data string) uint64 {
 }
 
 func parseMeminfo(sc *bufio.Scanner) (int64, error) {
+	return meminfoField(sc, "MemAvailable:")
+}
+
+// meminfoField returns a field of /proc/meminfo, such as MemTotal:, in bytes.
+func meminfoField(sc *bufio.Scanner, field string) (int64, error) {
 	for sc.Scan() {
 		f := strings.Fields(sc.Text())
-		if len(f) >= 2 && f[0] == "MemAvailable:" {
+		if len(f) >= 2 && f[0] == field {
 			kb, err := strconv.ParseInt(f[1], 10, 64)
 			if err != nil {
 				return 0, err
@@ -142,7 +147,7 @@ func parseMeminfo(sc *bufio.Scanner) (int64, error) {
 			return kb * 1024, nil
 		}
 	}
-	return 0, fmt.Errorf("/proc/meminfo has no MemAvailable line")
+	return 0, fmt.Errorf("/proc/meminfo has no %s line", field)
 }
 
 // parseDisplayAwake reads `pmset -g assertions`: true when an app holds
@@ -152,18 +157,27 @@ func parseDisplayAwake(out string) bool {
 	return m != nil && m[1] != "0"
 }
 
+// psiValue returns the "some avg10" value of a PSI file, or -1.
+func psiValue(out string) float64 {
+	m := psiSome.FindStringSubmatch(out)
+	if m == nil {
+		return -1
+	}
+	v, err := strconv.ParseFloat(m[1], 64)
+	if err != nil {
+		return -1
+	}
+	return v
+}
+
 // parsePSI reads /proc/pressure/memory. The "some avg10" value is the share of
 // the last 10 seconds in which a task waited for memory. Above 10% is a
 // warning and above 30% is critical, as on macOS. It returns "" when the line
 // is missing.
 func parsePSI(out string) string {
-	m := psiSome.FindStringSubmatch(out)
-	if m == nil {
-		return ""
-	}
-	v, err := strconv.ParseFloat(m[1], 64)
+	v := psiValue(out)
 	switch {
-	case err != nil:
+	case v < 0:
 		return ""
 	case v > 30:
 		return "critical"

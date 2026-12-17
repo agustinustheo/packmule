@@ -53,6 +53,24 @@ type Report struct {
 	Strays []string `json:"strays,omitempty"`
 	// DiskPressure is the host's disk pressure. Only Linux reports it.
 	DiskPressure *diskio.Pressure `json:"disk_pressure,omitempty"`
+	Memory       *MemoryReport    `json:"memory,omitempty"`
+}
+
+// MemoryReport is the host's memory in `packmule status`, in bytes.
+type MemoryReport struct {
+	Total     int64 `json:"total,omitempty"`
+	Available int64 `json:"available"`
+	Reserve   int64 `json:"reserve"`
+	// VMs is the configured memory of the packmule VMs that run.
+	VMs int64 `json:"vms"`
+	// Budget is host.max_vm_memory; 0 is no limit.
+	Budget int64 `json:"budget,omitempty"`
+	// Pressure is normal, warning or critical; PSI is the Linux memory PSI
+	// "some avg10" in percent, or -1.
+	Pressure string  `json:"pressure,omitempty"`
+	PSI      float64 `json:"psi"`
+	// Other are VMs that packmule does not run (Linux only).
+	Other []hostload.OtherVM `json:"other_vms,omitempty"`
 }
 
 // Status observes everything without changing anything.
@@ -74,6 +92,13 @@ func (m *Manager) Status(ctx context.Context) (*Report, error) {
 		rep.Verdict = hostload.Verdict{Reason: "cannot measure the host load: " + err.Error()}
 	} else {
 		rep.Verdict = hostload.Decide(load, m.Cfg.Host)
+		running, _ := m.vmMemory(insts)
+		rep.Memory = &MemoryReport{
+			Total: load.MemTotal, Available: load.MemAvailable, Reserve: int64(m.Cfg.Host.ReserveMemory),
+			VMs: running, Budget: int64(m.Cfg.Host.MaxVMMemory),
+			Pressure: load.MemPressure, PSI: load.MemPSI,
+			Other: hostload.OtherVMs("/proc", m.Cfg.Lima.Home),
+		}
 	}
 	known := map[string]bool{}
 	for i := range m.Cfg.Pools {

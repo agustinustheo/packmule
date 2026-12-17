@@ -99,6 +99,10 @@ func TestSwapCheck(t *testing.T) {
 func TestCheckWithoutABlockDevice(t *testing.T) {
 	h := fakeHost(t, "[bfq]")
 	h.LimaHome = filepath.Join(t.TempDir(), "missing")
+	// The fake /sys has no entry for the real disk: the lookup gets that far.
+	if _, err := h.Disk(h.LimaHome); err == nil || !strings.Contains(err.Error(), "dev/block") {
+		t.Errorf("a missing Lima home is looked up through its parent, got %v", err)
+	}
 	f := h.Check()
 	if len(f) < 3 || !strings.Contains(f[0].Message, "cannot find the disk that holds the VMs") {
 		t.Fatalf("an unknown disk is reported, and the dirty and other-VM checks still run: %+v", f)

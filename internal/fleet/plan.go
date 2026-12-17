@@ -61,6 +61,11 @@ type Input struct {
 	RunnerBlock string
 	// InBackoff reports a slot whose runner stopped right after it started.
 	InBackoff func(vm string, slot int) bool
+	// With MemLimited, only MemRoom more VMs fit in the host's memory now,
+	// and MemNote says why.
+	MemLimited bool
+	MemRoom    int
+	MemNote    string
 }
 
 // SlotRef names one runner slot.
@@ -241,6 +246,10 @@ func Decide(in Input) Plan {
 	switch {
 	case grow > 0:
 		need := grow
+		if in.MemLimited && need > in.MemRoom {
+			plan.note("%s", in.MemNote)
+			need = max(in.MemRoom, 0)
+		}
 		for _, vm := range stopped {
 			if need == 0 {
 				break

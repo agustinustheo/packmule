@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"os/exec"
 	"runtime"
+	"strconv"
+	"strings"
 	"sync"
 )
 
@@ -24,9 +26,9 @@ func output(ctx context.Context, name string, args ...string) (string, error) {
 // Sample measures CPU over one second, memory and user idle time.
 func (*System) Sample(ctx context.Context, _ []int) (Load, error) {
 	var (
-		topOut, psOut, vmOut, sysctlOut, ioregOut, pmsetOut string
-		topErr, psErr, vmErr, sysctlErr, ioregErr, pmsetErr error
-		wg                                                  sync.WaitGroup
+		topOut, psOut, vmOut, sysctlOut, ioregOut, pmsetOut, memOut string
+		topErr, psErr, vmErr, sysctlErr, ioregErr, pmsetErr, memErr error
+		wg                                                          sync.WaitGroup
 	)
 	run := func(out *string, err *error, name string, args ...string) {
 		wg.Add(1)
@@ -41,9 +43,13 @@ func (*System) Sample(ctx context.Context, _ []int) (Load, error) {
 	run(&sysctlOut, &sysctlErr, "sysctl", "-n", "kern.memorystatus_vm_pressure_level")
 	run(&ioregOut, &ioregErr, "ioreg", "-c", "IOHIDSystem", "-d", "4")
 	run(&pmsetOut, &pmsetErr, "pmset", "-g", "assertions")
+	run(&memOut, &memErr, "sysctl", "-n", "hw.memsize")
 	wg.Wait()
 
-	var l Load
+	l := Load{MemPSI: -1}
+	if memErr == nil {
+		l.MemTotal, _ = strconv.ParseInt(strings.TrimSpace(memOut), 10, 64)
+	}
 	if topErr != nil {
 		return l, topErr
 	}

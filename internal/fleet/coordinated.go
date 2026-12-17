@@ -439,6 +439,7 @@ func (m *Manager) buildPoolReport(cs *coordPoolState, includeUpdates bool) (coor
 	unavailableSlots := 0
 	existingUsableVMs := 0
 	brokenVMs := 0
+	stoppedVMs := 0
 
 	for _, vm := range cs.views {
 		switch {
@@ -498,15 +499,22 @@ func (m *Manager) buildPoolReport(cs *coordPoolState, includeUpdates bool) (coor
 		default:
 			if !vm.Outdated {
 				existingUsableVMs++
+				stoppedVMs++
 			}
 		}
 	}
 
+	// VMs that would have to be made. A Broken VM's slots are already
+	// unavailable above.
+	creatable := max(0, pool.VMs.Max-existingUsableVMs-brokenVMs)
 	if !cs.baseValid && m.baseInBackoff(pool.Name) {
-		// A Broken VM's slots are already unavailable above.
-		if uncreatable := pool.VMs.Max - existingUsableVMs - brokenVMs; uncreatable > 0 {
-			unavailableSlots += uncreatable * limit
-		}
+		unavailableSlots += creatable * limit
+		creatable = 0
+	}
+	// Stopped and new VMs need memory to start: the slots of those that do
+	// not fit now are unavailable, so the coordinator sends the job elsewhere.
+	if room, limited, _ := m.memRoom(&pool); limited {
+		unavailableSlots += max(0, stoppedVMs+creatable-room) * limit
 	}
 
 	accepting := verdict.Allow && cs.runnerBlock == "" && pool.VMs.Max > 0

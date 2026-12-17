@@ -263,3 +263,16 @@ host:
 		t.Errorf("priority low outside Linux: %v", err)
 	}
 }
+
+func TestMaxVMMemoryMustHoldEachPoolVM(t *testing.T) {
+	_, err := Parse([]byte(`
+host: {max_vm_memory: 4GiB}
+pools:
+  - name: big
+    kind: buildbox
+    memory: 8GiB
+`))
+	if err == nil || !strings.Contains(err.Error(), "memory 8GiB is more than host.max_vm_memory 4GiB") {
+		t.Fatalf("a pool VM larger than max_vm_memory: %v", err)
+	}
+}

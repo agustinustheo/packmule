@@ -18,6 +18,12 @@ type Load struct {
 	VMCPUPercent float64
 	// MemAvailable is the memory the host can still give out, in bytes.
 	MemAvailable int64
+	// MemTotal is the physical memory, in bytes. 0 when unknown.
+	MemTotal int64
+	// MemPSI is the Linux memory PSI "some avg10": the share of the last 10
+	// seconds, in percent, in which a program waited for memory. -1 when
+	// unknown.
+	MemPSI float64
 	// MemPressure is normal, warning or critical: the macOS pressure level, or
 	// on Linux the memory PSI. Empty when unknown.
 	MemPressure string

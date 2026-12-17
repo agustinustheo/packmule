@@ -8,6 +8,8 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+
+	"github.com/agustinustheo/packmule/internal/hostload"
 )
 
 // ReadPressure reads the disk pressure from /proc/pressure/io.
@@ -37,11 +39,21 @@ func (h Host) ReadPressure() (Pressure, bool) {
 	return p, true
 }
 
-// Disk returns the whole disk, such as sda or nvme0n1, that holds path.
+// Disk returns the whole disk, such as sda or nvme0n1, that holds path. A
+// path that does not exist yet, such as the Lima home before the first VM,
+// is on the disk of its nearest existing parent.
 func (h Host) Disk(path string) (string, error) {
 	var st syscall.Stat_t
-	if err := syscall.Stat(path, &st); err != nil {
-		return "", err
+	for {
+		err := syscall.Stat(path, &st)
+		if err == nil {
+			break
+		}
+		parent := filepath.Dir(path)
+		if err != syscall.ENOENT || parent == path {
+			return "", err
+		}
+		path = parent
 	}
 	major, minor := (st.Dev>>8)&0xfff|(st.Dev>>32)&^0xfff, st.Dev&0xff|(st.Dev>>12)&^0xff
 	return h.diskOfDev(fmt.Sprintf("%d:%d", major, minor))
@@ -245,44 +257,17 @@ func memTotal(proc string) int64 {
 // checkOtherVMs finds QEMU processes that are not packmule's VMs, such as an
 // Incus VM. packmule cannot see or set their caps.
 func (h Host) checkOtherVMs() []Finding {
-	// Lima resolves links in LIMA_HOME, so QEMU's arguments name the real path.
-	home := h.LimaHome
-	if real, err := filepath.EvalSymlinks(home); err == nil {
-		home = real
-	}
-	entries, _ := os.ReadDir(h.proc())
 	var out []Finding
-	for _, e := range entries {
-		if _, err := strconv.Atoi(e.Name()); err != nil {
-			continue
-		}
-		b, err := os.ReadFile(filepath.Join(h.proc(), e.Name(), "cmdline"))
-		if err != nil || len(b) == 0 {
-			continue
-		}
-		args := strings.Split(strings.TrimRight(string(b), "\x00"), "\x00")
-		if !strings.HasPrefix(filepath.Base(args[0]), "qemu-system") || strings.Contains(string(b), home) || strings.Contains(string(b), h.LimaHome) {
-			continue
-		}
-		name := "?"
-		for i, a := range args[:len(args)-1] {
-			if a == "-name" {
-				name = args[i+1]
-				if v, ok := strings.CutPrefix(name, "guest="); ok {
-					name = v
-				}
-				name, _, _ = strings.Cut(name, ",")
-			}
-		}
+	for _, vm := range hostload.OtherVMs(h.proc(), h.LimaHome) {
 		f := Finding{
-			Message: fmt.Sprintf("QEMU process %s (VM %s) is not a packmule VM: packmule does not limit its disk use", e.Name(), name),
+			Message: fmt.Sprintf("QEMU process %d (VM %s) is not a VM of this packmule config: packmule does not limit its disk use", vm.PID, vm.Name),
 			Fix:     "cap it in the tool that runs it",
 		}
-		switch {
-		case strings.Contains(string(b), "incus"):
-			f.Fix = fmt.Sprintf("incus config device override %s root limits.read=60MB limits.write=30MB   # if it has no caps yet", name)
-		case strings.Contains(string(b), "lxd"):
-			f.Fix = fmt.Sprintf("lxc config device override %s root limits.read=60MB limits.write=30MB   # if it has no caps yet", name)
+		switch vm.Manager {
+		case "incus":
+			f.Fix = fmt.Sprintf("incus config device override %s root limits.read=60MB limits.write=30MB   # if it has no caps yet", vm.Name)
+		case "lxd":
+			f.Fix = fmt.Sprintf("lxc config device override %s root limits.read=60MB limits.write=30MB   # if it has no caps yet", vm.Name)
 		}
 		out = append(out, f)
 	}

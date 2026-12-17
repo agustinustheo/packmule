@@ -64,8 +64,12 @@ type Host struct {
 	// Name goes into VM runner names. Defaults to the short host name.
 	Name string `yaml:"name"`
 	// ReserveMemory is the memory the host keeps for its owner. No new work
-	// starts while less than this is available.
+	// starts while less than this is available, and a VM starts only if this
+	// much stays available after its own memory.
 	ReserveMemory Size `yaml:"reserve_memory"`
+	// MaxVMMemory is the most memory all packmule VMs of this host may have
+	// together, counted by their configured memory. 0: no limit.
+	MaxVMMemory Size `yaml:"max_vm_memory"`
 	// MaxCPUPercent is the highest host CPU use, outside packmule VMs, at which
 	// new work still starts.
 	MaxCPUPercent float64 `yaml:"max_cpu_percent"`
@@ -640,6 +644,9 @@ func (c *Config) Validate() error {
 		}
 		if p.Memory < 1*GiB {
 			add("%s: memory must be at least 1GiB", where)
+		}
+		if max := c.Host.MaxVMMemory; max > 0 && p.Memory > max {
+			add("%s: memory %s is more than host.max_vm_memory %s, so its VMs could never start", where, p.Memory, max)
 		}
 		if p.Disk < 10*GiB {
 			add("%s: disk must be at least 10GiB", where)

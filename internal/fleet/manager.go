@@ -80,6 +80,8 @@ type Manager struct {
 	updating       map[string]bool
 	wg             sync.WaitGroup
 	lastVerdict    *hostload.Verdict
+	// mem is the memory new VMs may still take in this pass.
+	mem            memBudget
 	displayAwakeAt time.Time
 	// While the host refuses work only because the owner uses it,
 	// ownerFirstAt and ownerLastAt are the first and the last owner activity
@@ -234,6 +236,10 @@ func (m *Manager) sampleLoad(ctx context.Context, insts []lima.Instance) (hostlo
 
 func (m *Manager) verdict(ctx context.Context, insts []lima.Instance) hostload.Verdict {
 	load, err := m.sampleLoad(ctx, insts)
+	mem := m.newMemBudget(load, err == nil, insts)
+	m.mu.Lock()
+	m.mem = mem
+	m.mu.Unlock()
 	var v hostload.Verdict
 	now := m.Now()
 	if err != nil {
@@ -326,7 +332,11 @@ func (m *Manager) observeAndMaintain(ctx context.Context, pool *config.Pool, ins
 }
 
 func (m *Manager) planAndApply(ctx context.Context, pool *config.Pool, pinned bool, views []VMView, queued int, verdict hostload.Verdict, runnerBlock string) Plan {
+	room, limited, why := m.memRoom(pool)
 	plan := Decide(Input{
+		MemLimited:   limited,
+		MemRoom:      room,
+		MemNote:      why,
 		Pool:         *pool,
 		Pinned:       pinned,
 		VMs:          views,
@@ -337,6 +347,7 @@ func (m *Manager) planAndApply(ctx context.Context, pool *config.Pool, pinned bo
 		InBackoff:    m.inBackoff,
 	})
 	m.logNotes(pool.Name, plan.Notes)
+	m.takeMem(len(plan.Create)+len(plan.Start), pool)
 	m.apply(ctx, pool, plan, views, verdict)
 	return plan
 }

@@ -6,7 +6,7 @@ title: When the host is busy
 
 Before starting new work, packmule measures the host:
 
-- **Memory.** Free memory must stay above `host.reserve_memory`. Memory pressure must be normal: on macOS the system pressure level, on Linux the memory PSI (`/proc/pressure/memory`, `some avg10` above 10% is a warning and above 30% is critical).
+- **Memory.** Free memory must stay above `host.reserve_memory`. Memory pressure must be normal: on macOS the system pressure level, on Linux the memory PSI (`/proc/pressure/memory`, `some avg10` above 10% is a warning and above 30% is critical). See "Memory for the owner" below for how a new VM counts.
 - **CPU.** CPU use *outside* packmule VMs must stay below `host.max_cpu_percent`. Your running CI and build box jobs do not count against this limit.
 - **Owner idle (macOS).** When `host.idle_seconds` is greater than `0`, nobody may have touched the keyboard or mouse for that long. An app that keeps the display awake, for example a video or a call, also counts as use: the host takes no new work while it does, and the idle time starts again when it stops.
 
@@ -46,6 +46,40 @@ go only to the first `slots_when_active` slots of each VM:
 Jobs that were already running in other slots when the owner came back finish, so
 for a while a VM can run more than `slots_when_active` jobs. Low memory or high
 CPU use still hold the whole pool back, as above. Running jobs always finish.
+
+## Memory for the owner
+
+A VM takes its whole memory over time: the guest fills it with page cache
+during a build. So packmule counts a VM's configured `memory` when it starts
+it, not what the VM uses at that moment:
+
+- **`host.reserve_memory`** (default 2GiB): a VM starts only if the reserve
+  stays available after its memory. With 5GiB available and a 2GiB reserve, a
+  4GiB VM does not start. While less than the reserve is available, the host
+  takes no new work at all.
+- **`host.max_vm_memory`** (default: no limit): the most memory all packmule
+  VMs of the host may have together, counted by their configured `memory`. A
+  pool whose VM does not fit waits, and logs why. A coordinated pool reports
+  the slots of such VMs as unavailable, so the coordinator sends the job to
+  another host.
+
+```yaml
+host:
+  reserve_memory: 2GiB
+  max_vm_memory: 4GiB   # one 4GiB build box at a time
+```
+
+VMs that packmule does not run, such as an Incus VM, count only through the
+available memory. On Linux, `packmule status` and `packmule doctor` list them
+with the memory they use. `packmule doctor` also warns when the VMs that
+packmule may start, the other VMs and the reserve together need more than the
+host's memory, and says which `max_vm_memory` fits. To keep one budget for
+all VMs, cap the other VMs in the tool that runs them, or move their jobs into
+a packmule pool.
+
+`packmule status` shows the memory line: available and total memory, the
+reserve, the memory of the running packmule VMs and `max_vm_memory`, and the
+memory pressure (on Linux the PSI `some avg10`).
 
 ## A slow disk
 

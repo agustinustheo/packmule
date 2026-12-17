@@ -8,7 +8,7 @@ title: Commands
 | --- | --- |
 | `packmule init [--repo owner/name] [--force]` | Write a starter config. `--force` starts a separate fleet and leaves old VMs in place. |
 | `packmule disable-sharing [--print]` | Open a macOS profile to disable Handoff, Universal Control, and AirDrop. |
-| `packmule doctor` | Check Lima, KVM or Virtualization, tools, ports, keys, GitHub access, and with `disk_io` the host's disk settings. |
+| `packmule doctor` | Check Lima, KVM or Virtualization, tools, ports, keys, GitHub access, memory for VMs, and with `disk_io` the host's disk settings. |
 | `packmule up [--verbose]` | Match each pool to the config once, then print status. |
 | `packmule agent [--verbose]` | Run continuously, scaling pools with the job queue and host load. |
 | `packmule coordinator [--listen 127.0.0.1:8787]` | Run the opt-in HTTP coordinator for routed runner pools. |
@@ -16,7 +16,7 @@ title: Commands
 | `packmule down [POOL...]` | Scale pools to 0 VMs and hold them there. |
 | `packmule destroy [--yes] [POOL...]` | Remove runner registrations, then delete the VMs and base images. |
 | `packmule run [--target NAME] [--fallback local\|fail] [--timeout 10m] [--staged] [--no-setup] -- CMD...` | Run a command in a build box. `--target` takes a build box name or a host name (`remote.targets[].host`, or this host's name for its own boxes). `--staged` sends only the staged changes; `--no-setup` skips the dependency setup. |
-| `packmule status [--json]` | Show pools, VMs, jobs, disk caps and disk pressure, and whether the host accepts work. |
+| `packmule status [--json]` | Show pools, VMs, jobs, memory, disk caps and disk pressure, and whether the host accepts work. |
 | `packmule targets [--address HOST]` | Print this host's build boxes as `remote.targets` entries for another machine. |
 | `packmule key` | Print the public key this machine uses to reach build boxes. |
 | `packmule shell VM [CMD...]` | Open a shell in a VM. |
