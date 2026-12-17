@@ -267,7 +267,7 @@ func (g *fakeGitHub) QueuedJobs(ctx context.Context, repo string, maxRuns int) (
 	return g.queued, nil
 }
 func (g *fakeGitHub) Repo(ctx context.Context, repo string) (*github.Repository, error) {
-	return &github.Repository{FullName: repo, Private: !g.public}, nil
+	return &github.Repository{Private: !g.public}, nil
 }
 func (g *fakeGitHub) LatestRunnerVersion(ctx context.Context) (string, error) { return "2.330.0", nil }
 

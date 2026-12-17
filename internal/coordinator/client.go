@@ -7,11 +7,10 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"os"
-	"os/exec"
 	"strings"
-	"sync"
 	"time"
+
+	"github.com/agustinustheo/packmule/internal/github"
 )
 
 // APIError is an error HTTP response returned by the coordinator.
@@ -40,36 +39,14 @@ type Client struct {
 // TokenSource reads a coordinator bearer token from an environment variable or
 // an optional command. The token itself is never included in errors.
 func TokenSource(env string, command []string) func(ctx context.Context) (string, error) {
-	var mu sync.Mutex
-	var cached string
-	var at time.Time
-	return func(ctx context.Context) (string, error) {
-		if env != "" {
-			if v := strings.TrimSpace(os.Getenv(env)); v != "" {
-				return v, nil
-			}
-		}
-		mu.Lock()
-		defer mu.Unlock()
-		if cached != "" && time.Since(at) < 5*time.Minute {
-			return cached, nil
-		}
-		if len(command) == 0 {
-			return "", fmt.Errorf("no coordinator token: set %s or coordinator.token_command", env)
-		}
-		c := exec.CommandContext(ctx, command[0], command[1:]...)
-		c.Stderr = io.Discard
-		out, err := c.Output()
-		if err != nil {
-			return "", fmt.Errorf("no coordinator token: %s failed: %v", command[0], err)
-		}
-		tok := strings.TrimSpace(string(out))
-		if tok == "" {
-			return "", fmt.Errorf("no coordinator token: %s printed nothing", command[0])
-		}
-		cached, at = tok, time.Now()
-		return tok, nil
-	}
+	return github.CachedTokenSource("coordinator", "coordinator.token_command", env, command, true, "")
+}
+
+func noRedirect(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+
+var defaultHTTPClient = &http.Client{
+	Timeout:       10 * time.Second,
+	CheckRedirect: noRedirect,
 }
 
 func (c *Client) do(ctx context.Context, method, path string, auth bool, body, out any) (int, error) {
@@ -100,14 +77,14 @@ func (c *Client) do(ctx context.Context, method, path string, auth bool, body, o
 		}
 		req.Header.Set("Authorization", "Bearer "+tok)
 	}
-	hc := c.HTTP
-	if hc == nil {
-		hc = &http.Client{Timeout: 10 * time.Second}
+	hc := defaultHTTPClient
+	if c.HTTP != nil {
+		// Redirects could forward credentials or fleet data to another endpoint.
+		cp := *c.HTTP
+		cp.CheckRedirect = noRedirect
+		hc = &cp
 	}
-	// Redirects could forward credentials or fleet data to another endpoint.
-	client := *hc
-	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	resp, err := client.Do(req)
+	resp, err := hc.Do(req)
 	if err != nil {
 		return 0, fmt.Errorf("coordinator %s %s: %w", method, path, err)
 	}

@@ -25,9 +25,10 @@ type Client struct {
 	Token func(ctx context.Context) (string, error)
 }
 
-// TokenSource finds a token in an environment variable, or else by running a
-// command such as `gh auth token`. It caches the token for five minutes.
-func TokenSource(env string, command []string) func(ctx context.Context) (string, error) {
+// CachedTokenSource reads a bearer token from env or by running command,
+// caching the command output for five minutes. When quiet is true, command
+// stderr and arguments are omitted from errors.
+func CachedTokenSource(label, configField, env string, command []string, quiet bool, failHint string) func(ctx context.Context) (string, error) {
 	var mu sync.Mutex
 	var cached string
 	var at time.Time
@@ -43,24 +44,44 @@ func TokenSource(env string, command []string) func(ctx context.Context) (string
 			return cached, nil
 		}
 		if len(command) == 0 {
-			return "", fmt.Errorf("no GitHub token: set %s or github.token_command", env)
+			return "", fmt.Errorf("no %s token: set %s or %s", label, env, configField)
 		}
 		c := exec.CommandContext(ctx, command[0], command[1:]...)
 		var stderr bytes.Buffer
-		c.Stderr = &stderr
+		if quiet {
+			c.Stderr = io.Discard
+		} else {
+			c.Stderr = &stderr
+		}
 		out, err := c.Output()
 		if err != nil {
-			return "", fmt.Errorf("no GitHub token: %s %s failed: %v %s. Set %s or log in with `gh auth login`",
-				command[0], strings.Join(command[1:], " "), err, strings.TrimSpace(stderr.String()), env)
+			if quiet {
+				return "", fmt.Errorf("no %s token: %s failed: %v", label, command[0], err)
+			}
+			return "", fmt.Errorf("no %s token: %s %s failed: %v %s.%s",
+				label, command[0], strings.Join(command[1:], " "), err, strings.TrimSpace(stderr.String()), failHint)
 		}
 		tok := strings.TrimSpace(string(out))
 		if tok == "" {
-			return "", fmt.Errorf("no GitHub token: %s printed nothing", strings.Join(command, " "))
+			cmdName := command[0]
+			if !quiet {
+				cmdName = strings.Join(command, " ")
+			}
+			return "", fmt.Errorf("no %s token: %s printed nothing", label, cmdName)
 		}
 		cached, at = tok, time.Now()
 		return tok, nil
 	}
 }
+
+// TokenSource finds a token in an environment variable, or else by running a
+// command such as `gh auth token`. It caches the token for five minutes.
+func TokenSource(env string, command []string) func(ctx context.Context) (string, error) {
+	return CachedTokenSource("GitHub", "github.token_command", env, command, false,
+		fmt.Sprintf(" Set %s or log in with `gh auth login`", env))
+}
+
+var defaultHTTPClient = &http.Client{Timeout: 30 * time.Second}
 
 // APIError is a GitHub response with an error status.
 type APIError struct {
@@ -99,7 +120,7 @@ func (c *Client) do(ctx context.Context, method, path string, body, out any) err
 	}
 	hc := c.HTTP
 	if hc == nil {
-		hc = &http.Client{Timeout: 30 * time.Second}
+		hc = defaultHTTPClient
 	}
 	resp, err := hc.Do(req)
 	if err != nil {
@@ -193,18 +214,9 @@ func (c *Client) DeleteRunner(ctx context.Context, scope string, id int64) error
 
 // Job is a workflow job.
 type Job struct {
-	ID         int64     `json:"id"`
-	RunID      int64     `json:"run_id"`
-	Name       string    `json:"name"`
-	Status     string    `json:"status"`
-	Labels     []string  `json:"labels"`
-	RunnerName string    `json:"runner_name"`
-	CreatedAt  time.Time `json:"created_at"`
-}
-
-type workflowRun struct {
-	ID     int64  `json:"id"`
-	Status string `json:"status"`
+	ID     int64    `json:"id"`
+	Status string   `json:"status"`
+	Labels []string `json:"labels"`
 }
 
 // QueuedJobs returns the jobs that wait for a runner in a repository. It looks
@@ -214,7 +226,9 @@ func (c *Client) QueuedJobs(ctx context.Context, repo string, maxRuns int) ([]Jo
 	var jobs []Job
 	for _, status := range []string{"queued", "in_progress"} {
 		var runs struct {
-			WorkflowRuns []workflowRun `json:"workflow_runs"`
+			WorkflowRuns []struct {
+				ID int64 `json:"id"`
+			} `json:"workflow_runs"`
 		}
 		q := url.Values{"status": {status}, "per_page": {fmt.Sprint(maxRuns)}}
 		if err := c.do(ctx, http.MethodGet, "repos/"+repo+"/actions/runs?"+q.Encode(), nil, &runs); err != nil {
@@ -240,9 +254,7 @@ func (c *Client) QueuedJobs(ctx context.Context, repo string, maxRuns int) ([]Jo
 
 // Repository is the part of a repository packmule checks.
 type Repository struct {
-	FullName string `json:"full_name"`
-	Private  bool   `json:"private"`
-	Fork     bool   `json:"fork"`
+	Private bool `json:"private"`
 }
 
 // Repo returns a repository.

@@ -306,13 +306,11 @@ func (s *Server) handleHeartbeat(w http.ResponseWriter, r *http.Request) {
 		if res.host != req.Host {
 			continue
 		}
-		if _, ok := newPools[res.pool]; !ok {
-			if res.state == StatePending || res.state == StateProvisioning || res.state == StateReady {
-				res.state = StateFailed
-				res.errMsg = "pool is no longer reported by host"
-				res.cleanupPending = false
-				res.updatedAt = now
-			}
+		if _, ok := newPools[res.pool]; !ok && res.isUnstarted() {
+			res.state = StateFailed
+			res.errMsg = "pool is no longer reported by host"
+			res.cleanupPending = false
+			res.updatedAt = now
 		}
 	}
 
@@ -345,7 +343,7 @@ func (s *Server) handleHeartbeat(w http.ResponseWriter, r *http.Request) {
 		if res.host != req.Host {
 			continue
 		}
-		active := res.state == StatePending || res.state == StateProvisioning || res.state == StateReady || res.state == StateRunning
+		active := !res.isTerminal()
 		needsCancel := (res.state == StateCancelled || res.state == StateExpired) && res.cleanupPending
 		if !active && !needsCancel {
 			continue
@@ -413,7 +411,7 @@ func (s *Server) applyAgentUpdateLocked(res *reservation, u ReservationUpdate, n
 			res.updatedAt = now
 		}
 	case StateReady:
-		if (res.state == StatePending || res.state == StateProvisioning || res.state == StateReady) && res.runnerID > 0 {
+		if res.isUnstarted() && res.runnerID > 0 {
 			if res.state != StateReady {
 				// Leave a dispatch window even when the VM boot consumed the lease.
 				res.expiresAt = now.Add(res.expiresAt.Sub(res.createdAt))
@@ -439,7 +437,7 @@ func (s *Server) applyAgentUpdateLocked(res *reservation, u ReservationUpdate, n
 			res.updatedAt = now
 		}
 	case StateFailed:
-		if res.state == StatePending || res.state == StateProvisioning || res.state == StateReady {
+		if res.isUnstarted() {
 			msg := sanitizeError(u.Error)
 			if msg == "" {
 				msg = "provisioning failed"
@@ -669,33 +667,21 @@ func (s *Server) handleCancelReservation(w http.ResponseWriter, r *http.Request)
 		writeError(w, http.StatusNotFound, "not_found", "reservation not found")
 		return
 	}
-	switch res.state {
-	case StateRunning, StateCompleted:
+	status := http.StatusOK
+	switch {
+	case res.state == StateRunning || res.state == StateCompleted:
 		// Protect running/completed jobs from cancellation.
-		resp := res.toResponse()
-		s.mu.Unlock()
-		writeJSON(w, http.StatusConflict, resp)
-		return
-	case StateCancelled, StateExpired, StateFailed:
-		resp := res.toResponse()
-		s.mu.Unlock()
-		writeJSON(w, http.StatusOK, resp)
-		return
-	case StatePending, StateProvisioning, StateReady:
+		status = http.StatusConflict
+	case res.isUnstarted():
 		needsCleanup := res.delivered || res.state != StatePending
 		res.state = StateCancelled
 		res.cleanupPending = needsCleanup
 		res.updatedAt = now
 		s.log.Printf("coordinator: reservation %s cancelled on %s/%s (cleanup_pending=%v)", res.id, res.host, res.pool, needsCleanup)
-		resp := res.toResponse()
-		s.mu.Unlock()
-		writeJSON(w, http.StatusOK, resp)
-		return
-	default:
-		resp := res.toResponse()
-		s.mu.Unlock()
-		writeJSON(w, http.StatusOK, resp)
 	}
+	resp := res.toResponse()
+	s.mu.Unlock()
+	writeJSON(w, status, resp)
 }
 
 func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
@@ -754,8 +740,16 @@ func (s *Server) isStaleLocked(h *hostEntry, now time.Time) bool {
 	return h == nil || now.Sub(h.lastHeartbeat) > s.hostTTL
 }
 
+func (r *reservation) isUnstarted() bool {
+	return r.state == StatePending || r.state == StateProvisioning || r.state == StateReady
+}
+
+func (r *reservation) isTerminal() bool {
+	return r.state == StateCompleted || r.state == StateExpired || r.state == StateCancelled || r.state == StateFailed
+}
+
 func (r *reservation) holdsSlot() bool {
-	return r.cleanupPending || r.state == StatePending || r.state == StateProvisioning || r.state == StateReady
+	return r.cleanupPending || r.isUnstarted()
 }
 
 type slotCounts struct{ pending, held int }
@@ -810,17 +804,15 @@ func (s *Server) expireLocked(id string, res *reservation, now time.Time) {
 		res.updatedAt = now
 	}
 	// Fail pending/provisioning reservations whose host stopped heartbeating.
-	if stale {
-		if res.state == StatePending || res.state == StateProvisioning || res.state == StateReady {
-			s.log.Printf("coordinator: failing reservation %s because host %s is stale", res.id, res.host)
-			res.state = StateFailed
-			res.errMsg = "assigned host heartbeat expired"
-			res.cleanupPending = false
-			res.updatedAt = now
-		}
+	if stale && res.isUnstarted() {
+		s.log.Printf("coordinator: failing reservation %s because host %s is stale", res.id, res.host)
+		res.state = StateFailed
+		res.errMsg = "assigned host heartbeat expired"
+		res.cleanupPending = false
+		res.updatedAt = now
 	}
 	// Expire non-running active reservations past TTL.
-	if (res.state == StatePending || res.state == StateProvisioning || res.state == StateReady) && !now.Before(res.expiresAt) {
+	if res.isUnstarted() && !now.Before(res.expiresAt) {
 		needsCleanup := (res.delivered || res.state != StatePending) && !stale
 		s.log.Printf("coordinator: reservation %s expired on %s/%s (cleanup_pending=%v)", res.id, res.host, res.pool, needsCleanup)
 		res.state = StateExpired
@@ -828,8 +820,7 @@ func (s *Server) expireLocked(id string, res *reservation, now time.Time) {
 		res.updatedAt = now
 	}
 	// Prune old terminal reservations after retention window once cleanup is complete.
-	terminal := res.state == StateCompleted || res.state == StateExpired || res.state == StateCancelled || res.state == StateFailed
-	if terminal && !res.cleanupPending && now.Sub(res.updatedAt) > s.retention {
+	if res.isTerminal() && !res.cleanupPending && now.Sub(res.updatedAt) > s.retention {
 		delete(s.reservations, id)
 		if s.byIdempotency[res.idempotencyKey] == id {
 			delete(s.byIdempotency, res.idempotencyKey)
