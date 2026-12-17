@@ -239,6 +239,10 @@ fi
 # the checkout has a .nvmrc, the setup installs that Node version and the job
 # uses it.
 export COREPACK_ENABLE_DOWNLOAD_PROMPT=0
+# All slots share the builder's pnpm store: a native module that one job built
+# for another target, such as Electron, must not reach other worktrees through
+# the store's side-effects cache.
+export npm_config_side_effects_cache=false
 node_setup='' node_use=''
 if [[ -s $HOME/.nvm/nvm.sh && -f $worktree/.nvmrc ]]; then
   node_setup='. "$HOME/.nvm/nvm.sh" && nvm install > /dev/null && { corepack enable > /dev/null 2>&1 || true; } && '

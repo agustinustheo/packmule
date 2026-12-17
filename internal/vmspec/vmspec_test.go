@@ -110,7 +110,7 @@ func TestProvisionScript(t *testing.T) {
 	cfg := load(t)
 	build, _ := ProvisionScript(&cfg.Pools[0])
 	runner, _ := ProvisionScript(&cfg.Pools[1])
-	for _, want := range []string{"useradd --create-home --shell /bin/bash builder", "Port 2222", "nft -f /etc/packmule/egress.nft", " python3", "user-provision.sh"} {
+	for _, want := range []string{"useradd --create-home --shell /bin/bash builder", "Port 2222", "nft -f /etc/packmule/egress.nft", " python3", "user-provision.sh", "vm.overcommit_memory = 1", "fs.inotify.max_user_watches = 655360"} {
 		if !strings.Contains(build, want) {
 			t.Errorf("build box script lacks %q", want)
 		}
@@ -118,7 +118,7 @@ func TestProvisionScript(t *testing.T) {
 	if strings.Contains(build, "actions-runner") || strings.Contains(build, "docker.io") {
 		t.Error("build box script installs runner or Docker parts it does not need")
 	}
-	for _, want := range []string{"version=2.330.0", "actions-runner-linux-${runner_arch}", "apt_install docker.io", "hidepid=invisible"} {
+	for _, want := range []string{"version=2.330.0", "actions-runner-linux-${runner_arch}", "apt_install docker.io", "hidepid=invisible", "vm.overcommit_memory = 1"} {
 		if !strings.Contains(runner, want) {
 			t.Errorf("runner script lacks %q", want)
 		}

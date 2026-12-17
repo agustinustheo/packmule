@@ -157,7 +157,10 @@ cmd_slot_start() {
   runuser -u "$user" -- ln -sfn ../_work "$home/actions-runner/_work"
   printf '%s\n' "RUNNER_TOOL_CACHE=$home/toolcache" > "$home/actions-runner/.env"
   if [[ -f $etc/keep_cache ]]; then
-    printf '%s\n' "npm_config_store_dir=$home/pnpm-store" >> "$home/actions-runner/.env"
+    # The next job in this slot uses the same store: a native module that a
+    # job built for another target, such as Electron, must not come from the
+    # store's side-effects cache.
+    printf '%s\n' "npm_config_store_dir=$home/pnpm-store" "npm_config_side_effects_cache=false" >> "$home/actions-runner/.env"
   fi
   chown "$user:$user" "$home/actions-runner/.env"
   chmod 600 "$home/actions-runner/.env"

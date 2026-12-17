@@ -8,6 +8,9 @@ User-visible changes in each packmule release, newest first.
 
 ## Unreleased (main)
 
+- **VMs set the kernel settings CI jobs expect.** Every base image sets `vm.overcommit_memory = 1` and the inotify limits of GitHub-hosted runners (`fs.inotify.max_user_watches = 655360`, `fs.inotify.max_user_instances = 1280`). The VMs have far less memory than GitHub-hosted runners and no swap, so without overcommit the kernel refused large reservations: knip and oxlint failed with `RangeError: Array buffer allocation failed` in oxc-parser. Remove these lines from your `provision` if you added them. After the upgrade, each pool builds a new base image and replaces its idle VMs.
+- **No pnpm side-effects cache in a reused store.** Build box jobs, which share the builder's pnpm store, and runner slots with `runner.keep_cache` set `npm_config_side_effects_cache=false`. A native module that one job rebuilt for another target, such as Electron, no longer reaches other worktrees or the next job.
+
 ## v0.5.1
 
 - **Coordinated pools say why memory holds slots back.** When VMs do not fit in memory, the pool's `reason` in the coordinator's `/v1/status` names the limit with the numbers, such as `not enough memory for another 10GiB VM: host.reserve_memory 6GiB, 12GiB available`, while the pool still takes work. The coordinator's 409 `full` reply to a reservation now adds these reasons for the pools that serve the repository and labels and take work but have no room, as in `no available runner capacity for requested repository and labels: host1/ci: not enough memory for ...`. The status code and the `full` code do not change.
