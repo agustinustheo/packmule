@@ -350,7 +350,21 @@ func (m *Manager) planAndApply(ctx context.Context, pool *config.Pool, pinned bo
 		InBackoff:    m.inBackoff,
 	})
 	m.logNotes(pool.Name, plan.Notes)
-	m.takeMem(len(plan.Create)+len(plan.Start), pool)
+	// A create or start that already runs is counted as starting.
+	m.mu.Lock()
+	n := 0
+	for _, name := range plan.Start {
+		if m.inflight[name] == "" {
+			n++
+		}
+	}
+	for _, i := range plan.Create {
+		if m.inflight[vmspec.VMName(pool.Name, i)] == "" {
+			n++
+		}
+	}
+	m.mu.Unlock()
+	m.takeMem(n, pool)
 	m.apply(ctx, pool, plan, views, verdict)
 	return plan
 }

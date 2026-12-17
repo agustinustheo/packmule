@@ -209,21 +209,27 @@ func (a *app) cmdDoctor(ctx context.Context, args []string) (int, error) {
 		}
 	}
 
-	var need config.Size
-	for _, p := range cfg.Pools {
-		need += p.Memory * config.Size(max(p.VMs.Min, 1))
-	}
-	if load.MemAvailable > 0 && int64(need+cfg.Host.ReserveMemory) > load.MemAvailable {
-		warn("memory: the minimum VMs of all pools ask for %s and the reserve is %s, but %s is available now: some of them will wait", need, cfg.Host.ReserveMemory, config.Size(load.MemAvailable))
-	}
-	memoryChecks(cfg, load, hostload.OtherVMs("/proc", cfg.Lima.Home), add, warn)
-
 	insts, err := lc.List(ctx)
 	add(err == nil, "Lima home %s: %s", lc.Home, errText(err, "ready"))
 	running := map[string]bool{}
 	for _, in := range insts {
 		running[in.Name] = in.Status == lima.StatusRunning
 	}
+
+	// The minimum VMs that do not run yet must fit; running ones already
+	// take their memory out of what is available.
+	var need config.Size
+	for _, p := range cfg.Pools {
+		for n := 1; n <= max(p.VMs.Min, 1); n++ {
+			if !running[vmspec.VMName(p.Name, n)] {
+				need += p.Memory
+			}
+		}
+	}
+	if need > 0 && load.MemAvailable > 0 && int64(need+cfg.Host.ReserveMemory) > load.MemAvailable {
+		warn("memory: the minimum VMs that do not run yet ask for %s and the reserve is %s, but %s is available now: some of them will wait", need, cfg.Host.ReserveMemory, config.Size(load.MemAvailable))
+	}
+	memoryChecks(cfg, load, hostload.OtherVMs("/proc", cfg.Lima.Home), add, warn)
 	for i := range cfg.Pools {
 		p := &cfg.Pools[i]
 		if p.Kind == config.KindBuildbox {
