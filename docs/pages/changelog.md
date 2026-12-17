@@ -8,6 +8,8 @@ User-visible changes in each packmule release, newest first.
 
 ## Unreleased (main)
 
+- **Jobs with `services:` containers run on runner pools with `docker`.** The runner reads `/proc/1/cgroup` before it starts service containers, but runner VMs mounted `/proc` with `hidepid`, so such jobs failed at once with `Could not find a part of the path '/proc/1/cgroup'`. Pools with `docker` no longer hide processes: Docker access is root in the VM, so it hid nothing from a job that wanted to look. Pools without `docker` still hide them. After the upgrade, each Docker pool builds a new base image and replaces its idle VMs.
+
 ## v0.6.1
 
 - **Old VMs keep taking jobs while a new base image builds.** When the base changes, for example after an upgrade, the agent builds the new base in the background, while the host takes new work, and replaces idle VMs only once it is ready. Before, it deleted idle VMs at once, so a pool had no VM for the build, the clone and the start (about 15 minutes on a slow host). With no memory for the build next to the running old VMs, it still replaces them first. If the new base fails to build, the old VMs keep working. `packmule up` still builds the base and replaces the VMs before it returns; if the build fails, it logs the error and keeps the old VMs.

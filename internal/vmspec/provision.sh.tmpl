@@ -52,8 +52,12 @@ if [ ! -f "$stamp" ]; then
   tar -xzf /opt/actions-runner-dist/runner.tar.gz -C /opt/actions-runner-dist/bootstrap
   /opt/actions-runner-dist/bootstrap/bin/installdependencies.sh
   rm -rf /opt/actions-runner-dist/bootstrap
+{{- if not .Docker}}
   # Job users must not see the processes, and so the secrets, of other slots.
+  # Not with Docker: its users are root in the VM anyway, and the runner must
+  # read /proc/1/cgroup to start the service containers of a job.
   grep -q hidepid /etc/fstab || echo 'proc /proc proc defaults,hidepid=invisible,gid=0 0 0' >> /etc/fstab
+{{- end}}
 {{- end}}
 {{- if .Buildbox}}
   id builder >/dev/null 2>&1 || useradd --create-home --shell /bin/bash builder
@@ -124,7 +128,7 @@ fi
 {{- if .Buildbox}}
 systemctl restart ssh.service
 {{- end}}
-{{- if .Runner}}
+{{- if and .Runner (not .Docker)}}
 mount -o remount,hidepid=invisible,gid=0 /proc || true
 {{- end}}
 {{- if .LockEgress}}
