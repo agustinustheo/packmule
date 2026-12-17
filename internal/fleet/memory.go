@@ -20,10 +20,14 @@ type memBudget struct {
 }
 
 // vmMemory returns the memory of the packmule VMs that run, and of those
-// whose start or create runs but that do not run yet.
+// whose start or create runs but that do not run yet. A start that ended
+// after the VMs were listed still counts: the list shows it as stopped.
 func (m *Manager) vmMemory(insts []lima.Instance) (running, starting int64) {
 	m.mu.Lock()
-	inflight := make(map[string]string, len(m.inflight))
+	inflight := make(map[string]string, len(m.inflight)+len(m.listedInflight))
+	for k, v := range m.listedInflight {
+		inflight[k] = v
+	}
 	for k, v := range m.inflight {
 		inflight[k] = v
 	}

@@ -416,7 +416,9 @@ func (m *Manager) setDiskIO(pool, name string, lim diskio.Limits, prio string, c
 	if logErr || err == nil {
 		m.diskErr[name] = msg
 	}
-	if err == nil {
+	// The agent owns the VM's limits once it set them, and until it removed
+	// them without an error.
+	if configured || err == nil {
 		m.diskSet[name] = configured
 	}
 	m.mu.Unlock()

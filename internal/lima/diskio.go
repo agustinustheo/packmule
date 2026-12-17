@@ -40,11 +40,16 @@ func (l *Limactl) SetDiskIO(name string, lim diskio.Limits, priority string) ([]
 		if len(drives) > 0 {
 			changed = append(changed, "caps on "+strings.Join(drives, ", "))
 		}
-	case lim != (diskio.Limits{}):
+	default:
+		// Without a monitor socket (vz, krunkit) there are no caps to
+		// remove. A socket that does not answer may still hold caps.
 		if _, statErr := os.Stat(filepath.Join(dir, "qmp.sock")); os.IsNotExist(statErr) {
-			err = ErrNoQMP
+			if lim != (diskio.Limits{}) {
+				errs = append(errs, ErrNoQMP)
+			}
+		} else {
+			errs = append(errs, err)
 		}
-		errs = append(errs, err)
 	}
 	// The priority does not depend on the monitor: set it also when that
 	// failed.

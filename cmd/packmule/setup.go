@@ -279,9 +279,10 @@ func (a *app) cmdDoctor(ctx context.Context, args []string) (int, error) {
 // memoryChecks warns when packmule's VMs, the other VMs of the host and the
 // reserve together can take more memory than the host has.
 func memoryChecks(cfg *config.Config, load hostload.Load, others []hostload.OtherVM, add func(bool, string, ...any), warn func(string, ...any)) {
-	var most int64
+	var most, largest int64
 	for _, p := range cfg.Pools {
 		most += int64(p.Memory) * int64(p.VMs.Max)
+		largest = max(largest, int64(p.Memory))
 	}
 	if b := int64(cfg.Host.MaxVMMemory); b > 0 {
 		most = min(most, b)
@@ -303,9 +304,13 @@ func memoryChecks(cfg *config.Config, load hostload.Load, others []hostload.Othe
 		return
 	}
 	if most+other+reserve > load.MemTotal {
-		fit := (load.MemTotal - other - reserve) / int64(config.GiB) * int64(config.GiB)
-		warn("memory: packmule VMs may take up to %s, other VMs use %s and the reserve is %s: more than the %s of this host. Set host.max_vm_memory to at most %s, or lower vms.max or memory",
-			sizeText(most), sizeText(other), sizeText(reserve), sizeText(load.MemTotal), sizeText(max(fit, 0)))
+		msg := fmt.Sprintf("memory: packmule VMs may take up to %s, other VMs use %s and the reserve is %s: more than the %s of this host.",
+			sizeText(most), sizeText(other), sizeText(reserve), sizeText(load.MemTotal))
+		if fit := (load.MemTotal - other - reserve) / int64(config.GiB) * int64(config.GiB); fit >= largest && largest > 0 {
+			warn("%s Set host.max_vm_memory to at most %s, or lower vms.max or memory", msg, sizeText(fit))
+		} else {
+			warn("%s Not even the largest VM (%s) fits: lower the pools' memory, the reserve or the other VMs' memory", msg, sizeText(largest))
+		}
 		return
 	}
 	add(true, "memory: up to %s of packmule VMs, %s of other VMs and the %s reserve fit in the %s of this host", sizeText(most), sizeText(other), sizeText(reserve), sizeText(load.MemTotal))

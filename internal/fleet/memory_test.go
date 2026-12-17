@@ -6,6 +6,8 @@ import (
 
 	"github.com/agustinustheo/packmule/internal/config"
 	"github.com/agustinustheo/packmule/internal/hostload"
+	"github.com/agustinustheo/packmule/internal/lima"
+	"github.com/agustinustheo/packmule/internal/vmspec"
 )
 
 func TestDecideStartsOnlyTheVMsThatFitInMemory(t *testing.T) {
@@ -95,5 +97,53 @@ func TestCoordinatedReportsVMsThatDoNotFitAsUnavailable(t *testing.T) {
 	m.mu.Unlock()
 	if r, _ := m.buildPoolReport(cs, false); r.UnavailableSlots != 0 {
 		t.Fatalf("the second VM fits: want no unavailable slot, got %+v", r)
+	}
+}
+
+func TestCoordinatedPoolsShareTheMemoryBudget(t *testing.T) {
+	h := newCoordHarness(t)
+	m, _, _, _ := newCoordinatedManager(t, h, coordinatedYAML(h.agent.BaseURL))
+	pass(t, m)
+	pool := func(name string) config.Pool {
+		p := runnerPool(0, 1, 1)
+		p.Name, p.Memory = name, 4*config.GiB
+		return p
+	}
+	a := &coordPoolState{pool: pool("a"), verdict: allow, baseValid: true}
+	b := &coordPoolState{pool: pool("b"), verdict: allow, baseValid: true}
+	m.mu.Lock()
+	m.mem = memBudget{limited: true, left: int64(4 * config.GiB)}
+	m.mu.Unlock()
+	m.shareMem([]*coordPoolState{a, b})
+	ra, _ := m.buildPoolReport(a, false)
+	rb, _ := m.buildPoolReport(b, false)
+	if ra.UnavailableSlots != 0 || rb.UnavailableSlots != 1 {
+		t.Fatalf("4 GiB holds one 4 GiB VM: pool a offers it, pool b not; got a %+v, b %+v", ra, rb)
+	}
+}
+
+func TestStoppedVMsAboveMaxAreNotColdCapacity(t *testing.T) {
+	h := newCoordHarness(t)
+	m, _, _, _ := newCoordinatedManager(t, h, coordinatedYAML(h.agent.BaseURL))
+	pass(t, m)
+	p := runnerPool(0, 1, 1)
+	p.Memory = 4 * config.GiB
+	stopped := func(n int) VMView { return VMView{Name: vmspec.VMName("ci", n), N: n, Status: lima.StatusStopped} }
+	cs := &coordPoolState{pool: p, views: []VMView{stopped(1), stopped(2), stopped(3)}, verdict: allow, baseValid: true}
+	m.mu.Lock()
+	m.mem = memBudget{limited: true, left: int64(4 * config.GiB)}
+	m.mu.Unlock()
+	if r, _ := m.buildPoolReport(cs, false); r.UnavailableSlots != 0 {
+		t.Fatalf("vms.max 1 and room for one VM: want no unavailable slot, got %+v", r)
+	}
+}
+
+func TestMemoryCountsAStartThatEndedAfterTheList(t *testing.T) {
+	m, _, _, _ := newManager(t, memYAML)
+	m.init()
+	m.listedInflight = map[string]string{"packmule-build-1": "start"}
+	_, starting := m.vmMemory([]lima.Instance{{Name: "packmule-build-1", Status: lima.StatusStopped}})
+	if starting != int64(4*config.GiB) {
+		t.Fatalf("starting = %d, want the 4 GiB of the VM whose start ended after the list", starting)
 	}
 }

@@ -14,6 +14,7 @@ import (
 	"github.com/agustinustheo/packmule/internal/guest"
 	"github.com/agustinustheo/packmule/internal/hostload"
 	"github.com/agustinustheo/packmule/internal/lima"
+	"github.com/agustinustheo/packmule/internal/vmspec"
 )
 
 type coordPoolInput struct {
@@ -30,6 +31,19 @@ type coordPoolState struct {
 	baseValid   bool
 	// verdict is the host verdict for this pool (see poolVerdict).
 	verdict hostload.Verdict
+	// memLeft, when set, is the memory budget that the reports of one
+	// heartbeat share, so two pools do not both offer the same memory.
+	memLeft *int64
+}
+
+// shareMem gives the pools of one round of reports one memory budget.
+func (m *Manager) shareMem(states []*coordPoolState) {
+	m.mu.Lock()
+	left := m.mem.left
+	m.mu.Unlock()
+	for _, cs := range states {
+		cs.memLeft = &left
+	}
 }
 
 type localReservation struct {
@@ -201,6 +215,16 @@ func (m *Manager) passCoordinatedPools(ctx context.Context, inputs []coordPoolIn
 			}
 		}
 		startedAny := m.provisionPendingReservations(ctx, cs, acted, plan, cs.verdict)
+		// The planner charged the memory of the VMs it starts: the next
+		// reports must count them as starting, not as cold VMs again.
+		for i := range cs.views {
+			if slices.Contains(plan.Start, cs.views[i].Name) {
+				cs.views[i].InFlight = true
+			}
+		}
+		for _, n := range plan.Create {
+			cs.views = append(cs.views, VMView{Name: vmspec.VMName(cs.pool.Name, n), N: n, InFlight: true})
+		}
 		if startedAny {
 			// Check GitHub once immediately in case a runner came online quickly.
 			m.checkProvisioningOnline(ctx, cs)
@@ -504,17 +528,26 @@ func (m *Manager) buildPoolReport(cs *coordPoolState, includeUpdates bool) (coor
 		}
 	}
 
-	// VMs that would have to be made. A Broken VM's slots are already
+	// cold are the VMs up to vms.max that do not run: stopped ones and those
+	// that would have to be made. A Broken VM's slots are already
 	// unavailable above.
-	creatable := max(0, pool.VMs.Max-existingUsableVMs-brokenVMs)
+	cold := max(0, pool.VMs.Max-(existingUsableVMs-stoppedVMs)-brokenVMs)
 	if !cs.baseValid && m.baseInBackoff(pool.Name) {
+		creatable := max(0, pool.VMs.Max-existingUsableVMs-brokenVMs)
 		unavailableSlots += creatable * limit
-		creatable = 0
+		cold = max(0, cold-creatable)
 	}
-	// Stopped and new VMs need memory to start: the slots of those that do
-	// not fit now are unavailable, so the coordinator sends the job elsewhere.
+	// Cold VMs need memory to start: the slots of those that do not fit now
+	// are unavailable, so the coordinator sends the job elsewhere.
 	if room, limited, _ := m.memRoom(&pool); limited {
-		unavailableSlots += max(0, stoppedVMs+creatable-room) * limit
+		if cs.memLeft != nil {
+			room = int(max(0, *cs.memLeft) / int64(pool.Memory))
+		}
+		fit := min(cold, room)
+		unavailableSlots += (cold - fit) * limit
+		if cs.memLeft != nil {
+			*cs.memLeft -= int64(fit) * int64(pool.Memory)
+		}
 	}
 
 	accepting := verdict.Allow && cs.runnerBlock == "" && pool.VMs.Max > 0
@@ -548,6 +581,7 @@ func (m *Manager) buildPoolReport(cs *coordPoolState, includeUpdates bool) (coor
 }
 
 func (m *Manager) sendHeartbeat(ctx context.Context, states []*coordPoolState) (*coordinator.HeartbeatResponse, error) {
+	m.shareMem(states)
 	reports := make([]coordinator.PoolReport, 0, len(states))
 	var allSent []string
 	for _, cs := range states {
@@ -578,6 +612,7 @@ func (m *Manager) sendHeartbeat(ctx context.Context, states []*coordPoolState) (
 }
 
 func (m *Manager) cachePoolReports(states []*coordPoolState) {
+	m.shareMem(states)
 	reports := map[string]coordinator.PoolReport{}
 	for _, cs := range states {
 		rep, _ := m.buildPoolReport(cs, false)

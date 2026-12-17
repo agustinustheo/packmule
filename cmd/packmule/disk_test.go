@@ -58,6 +58,12 @@ pools:
 		}
 	}
 	notes, oks = nil, nil
+	small := hostload.Load{MemTotal: 10 * int64(config.GiB)}
+	memoryChecks(cfg, small, incus, add, warn)
+	if got := strings.Join(notes, "\n"); !strings.Contains(got, "Not even the largest VM (4GiB) fits") || strings.Contains(got, "max_vm_memory to at most") {
+		t.Errorf("10 GiB minus 5 GiB of other VMs and the reserve holds no 4 GiB VM:\n%s", got)
+	}
+	notes, oks = nil, nil
 	cfg.Host.MaxVMMemory = 4 * config.GiB
 	memoryChecks(cfg, load, incus, add, warn)
 	if len(oks) != 1 || !strings.Contains(oks[0], "up to 4GiB of packmule VMs") {

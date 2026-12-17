@@ -215,7 +215,7 @@ func (h Host) checkSwap(disk string) []Finding {
 			Message: fmt.Sprintf("swap %s is on %s, the disk the VMs use, with no zram swap in front of it: when memory runs low, swapping and the VMs fight for the disk", fields[0], disk),
 			Fix: "sudo apt install systemd-zram-generator   # Ubuntu 24.04+, Debian 12+; on Ubuntu 22.04 use zram-tools\n" +
 				"printf '[zram0]\\nzram-size = ram / 4\\ncompression-algorithm = zstd\\nswap-priority = 100\\n' | sudo tee /etc/systemd/zram-generator.conf\n" +
-				"sudo systemctl daemon-reload && sudo systemctl start systemd-zram-setup@zram0.service\n" +
+				"sudo systemctl daemon-reload && sudo systemctl start dev-zram0.swap\n" +
 				"swapon --show   # /dev/zram0 must be listed with priority 100; " + fields[0] + " stays as a fallback",
 		})
 	}
