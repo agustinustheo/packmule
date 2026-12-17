@@ -373,3 +373,39 @@ pools:
 		t.Fatal("HasIOPSCaps should be false when no IOPS caps are set")
 	}
 }
+
+func TestBuildboxJobMemory(t *testing.T) {
+	cfg, err := Parse([]byte(`
+pools:
+  - name: build
+    kind: buildbox
+    memory: 12GiB
+    slots: 3
+    buildbox: {job_memory: 4GiB}
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Pools[0].Buildbox.JobMemory != 4*GiB {
+		t.Fatalf("job_memory = %v, want 4GiB", cfg.Pools[0].Buildbox.JobMemory)
+	}
+	_, err = Parse([]byte(`
+pools:
+  - name: tiny
+    kind: buildbox
+    memory: 4GiB
+    buildbox: {job_memory: 32MiB}
+  - name: huge
+    kind: buildbox
+    memory: 4GiB
+    buildbox: {port: 2230, job_memory: 8GiB}
+`))
+	for _, want := range []string{
+		"buildbox.job_memory must be at least 64MiB",
+		"buildbox.job_memory 8GiB is more than pool memory 4GiB",
+	} {
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("error lacks %q: %v", want, err)
+		}
+	}
+}

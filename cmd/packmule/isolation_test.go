@@ -156,12 +156,13 @@ func TestTargetsIPv6RoundTrip(t *testing.T) {
 
 func TestPickTargets(t *testing.T) {
 	targets := []remoterun.Target{
+		{Name: "packmule-build-1"},
 		{Name: "packmule-mbp-packmule-build-1"},
 		{Name: "packmule-mbp-max-packmule-build-1"},
 		{Name: "packmule-mbp-max-packmule-build-2"},
 		{Name: "other-1"},
 	}
-	hosts := []string{"mbp", "mbp-max", "mbp-max", ""}
+	hosts := []string{"packmule-t480", "mbp", "packmule-mbp-max", "packmule-mbp-max", ""}
 	names := func(ts []remoterun.Target) string {
 		var out []string
 		for _, t := range ts {
@@ -170,8 +171,14 @@ func TestPickTargets(t *testing.T) {
 		return strings.Join(out, ",")
 	}
 	for name, want := range map[string]string{
+		"packmule-build-1":                  "packmule-build-1",
+		"t480":                              "packmule-build-1",
+		"packmule-t480":                     "packmule-build-1",
+		"packmule-t480-packmule-build-1":    "packmule-build-1",
+		"t480-packmule-build-1":             "packmule-build-1",
 		"mbp":                               "packmule-mbp-packmule-build-1",
 		"mbp-max":                           "packmule-mbp-max-packmule-build-1,packmule-mbp-max-packmule-build-2",
+		"packmule-mbp-max":                  "packmule-mbp-max-packmule-build-1,packmule-mbp-max-packmule-build-2",
 		"packmule-mbp-max-packmule-build-2": "packmule-mbp-max-packmule-build-2",
 		"other-1":                           "other-1",
 		"":                                  "",
@@ -179,6 +186,29 @@ func TestPickTargets(t *testing.T) {
 	} {
 		if got := names(pickTargets(targets, hosts, name)); got != want {
 			t.Errorf("%q: got %q, want %q", name, got, want)
+		}
+	}
+	if got := names(pickTargetsWithAliases(targets, hosts, [][]string{{"thinkpad"}}, "thinkpad")); got != "packmule-build-1" {
+		t.Errorf("extra local alias: got %q, want packmule-build-1", got)
+	}
+	if got := osShortHostName("MBP-Max.local"); got != "mbp-max" {
+		t.Errorf("osShortHostName = %q, want mbp-max", got)
+	}
+	if got := shortHostName("packmule-"); got != "packmule-" {
+		t.Errorf("shortHostName(\"packmule-\") = %q", got)
+	}
+}
+
+func TestRunMemoryFlagValidation(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "packmule.yaml")
+	if err := os.WriteFile(cfgPath, []byte("host: {name: box, state_dir: state}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, flagVal := range []string{"32MiB", "not-a-size"} {
+		code, err := run([]string{"--config", cfgPath, "run", "--memory", flagVal, "--", "true"}, io.Discard, io.Discard)
+		if code != 2 || err == nil {
+			t.Errorf("--memory %q: got code=%d err=%v, want exit 2", flagVal, code, err)
 		}
 	}
 }

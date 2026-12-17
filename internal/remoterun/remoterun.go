@@ -65,10 +65,16 @@ type Options struct {
 	KeepLocal []string
 	// NoSetup skips the dependency setup step in the build box.
 	NoSetup bool
+	// MemoryLimit sets a per-job cgroup memory limit in bytes when
+	// MemoryLimitSet is true (0 overrides buildbox.job_memory to unlimited).
+	MemoryLimit    int64
+	MemoryLimitSet bool
 }
 
 // ErrNothingRan wraps failures that happened before the command started.
 var ErrNothingRan = errors.New("nothing ran")
+
+var errOlderWorker = errors.New("older worker")
 
 func (o *Options) say(format string, args ...any) {
 	fmt.Fprintf(o.Stderr, "packmule: "+format+"\n", args...)
@@ -115,6 +121,8 @@ func Run(ctx context.Context, o Options) (int, error) {
 	}
 	job.prefix = prefix
 	job.command = shellJoin(o.Command)
+	job.memoryLimit = o.MemoryLimit
+	job.memoryLimitSet = o.MemoryLimitSet
 	if !o.NoSetup {
 		spec, err := loadSetup(root)
 		if err != nil {
@@ -146,6 +154,7 @@ func Run(ctx context.Context, o Options) (int, error) {
 		}
 		// causes says for each target why it did not take the job.
 		var causes []string
+		allOlder := true
 		for _, t := range o.Targets {
 			code, started, err := tryTarget(ctx, o, t, job, known.Name(), wait)
 			if started {
@@ -154,7 +163,11 @@ func Run(ctx context.Context, o Options) (int, error) {
 			if errors.Is(err, context.Canceled) {
 				return 130, err
 			}
-			if code == codeCheckout || code == codeDepsFailed || code == codeBadRequest {
+			older := code == codeBadRequest && errors.Is(err, errOlderWorker)
+			if !older {
+				allOlder = false
+			}
+			if code == codeCheckout || code == codeDepsFailed || (code == codeBadRequest && !older) {
 				return code, fmt.Errorf("%s: %v: %w", t.Name, err, ErrNothingRan)
 			}
 			o.say("%s did not take the job: %v", t.Name, err)
@@ -163,6 +176,13 @@ func Run(ctx context.Context, o Options) (int, error) {
 		// The causes go on their own line: scripts and agents match the
 		// lines below as they are.
 		o.say("build boxes: %s.", strings.Join(causes, "; "))
+		if allOlder {
+			if o.Fallback == "local" {
+				o.say("no build box took the job. Running here.")
+				return runLocal(ctx, o)
+			}
+			return codeBadRequest, fmt.Errorf("no build box supports this request: %s: %w", strings.Join(causes, "; "), ErrNothingRan)
+		}
 		if o.Fallback == "local" {
 			o.say("no build box took the job. Running here.")
 			return runLocal(ctx, o)
@@ -189,15 +209,17 @@ type repoSnap struct {
 }
 
 type job struct {
-	root     string
-	checkout string
-	token    string
-	ref      string
-	repos    []repoSnap
-	tracking map[string]string
-	prefix   string
-	command  string
-	setup    string // base64 setup spec, or ""
+	root           string
+	checkout       string
+	token          string
+	ref            string
+	repos          []repoSnap
+	tracking       map[string]string
+	prefix         string
+	command        string
+	setup          string // base64 setup spec, or ""
+	memoryLimit    int64
+	memoryLimitSet bool
 }
 
 func prepare(ctx context.Context, root, rootIndex string, o Options) (*job, error) {
@@ -635,6 +657,9 @@ func tryTarget(ctx context.Context, o Options, t Target, j *job, known string, w
 	if j.setup != "" {
 		args = append(args, "--setup64", j.setup)
 	}
+	if j.memoryLimitSet {
+		args = append(args, "--memory", strconv.FormatInt(j.memoryLimit, 10))
+	}
 	args = append(args, "--", base64.StdEncoding.EncodeToString([]byte(j.command)))
 	// ssh joins its arguments with spaces for the remote shell. Every argument
 	// above is plain, but quoting keeps an odd prefix path safe.
@@ -716,7 +741,7 @@ func tryTarget(ctx context.Context, o Options, t Target, j *job, known string, w
 		return code, false, fmt.Errorf("the dependency setup failed there: %s", reason)
 	case codeBadRequest:
 		if strings.Contains(reason, "unknown worker argument") {
-			return code, false, fmt.Errorf("its packmule is older than this one (%s). Update packmule on that host", reason)
+			return code, false, fmt.Errorf("its packmule is older than this one (%s). Update packmule on that host (%w)", reason, errOlderWorker)
 		}
 		return code, false, fmt.Errorf("it refused the request: %s", reason)
 	default:
@@ -792,6 +817,9 @@ func firstLine(out []byte, err error) string {
 }
 
 func runLocal(ctx context.Context, o Options) (int, error) {
+	if o.MemoryLimitSet && o.MemoryLimit > 0 {
+		o.say("running locally; --memory applies only in a build box.")
+	}
 	c := exec.CommandContext(ctx, o.Command[0], o.Command[1:]...)
 	c.Dir = o.Dir
 	c.Stdin = os.Stdin

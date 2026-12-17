@@ -67,6 +67,9 @@ type Settings struct {
 	PauseReason    string
 	AuthorizedKeys string
 	HostKey        string
+	// JobMemory is the optional default per-job memory limit in bytes for
+	// build-box jobs. 0 leaves jobs without a per-job limit.
+	JobMemory int64
 }
 
 // ConfigureInput encodes settings for `packmule-guest configure` and returns the
@@ -94,6 +97,11 @@ func ConfigureInput(s Settings) ([]byte, string) {
 	}
 	if s.HostKey != "" {
 		put("host_key", s.HostKey)
+	}
+	// Sent only when set so older guests and pools without a limit keep their
+	// existing settings keys and hashes.
+	if s.JobMemory > 0 {
+		put("job_memory", strconv.FormatInt(s.JobMemory, 10))
 	}
 	sum := sha256.Sum256(append(b.Bytes(), []byte(Version)...))
 	return b.Bytes(), hex.EncodeToString(sum[:])[:16]

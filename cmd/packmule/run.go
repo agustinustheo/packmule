@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"strconv"
+	"strings"
 
 	"github.com/agustinustheo/packmule/internal/config"
 	"github.com/agustinustheo/packmule/internal/lima"
@@ -85,21 +86,73 @@ func localTargets(ctx context.Context, cfg *config.Config, st *state.Store) ([]r
 	return out, nil
 }
 
+// shortHostName strips the default "packmule-" prefix when a host name has a
+// non-empty remainder, so "packmule-mbp-max" also answers to "mbp-max".
+func shortHostName(name string) string {
+	if rest, ok := strings.CutPrefix(name, vmspec.Prefix); ok && rest != "" {
+		return rest
+	}
+	return name
+}
+
+// osShortHostName returns the lowercased unqualified machine hostname (before
+// the first dot), matching config.DefaultHostName normalization.
+func osShortHostName(osHost string) string {
+	short, _, _ := strings.Cut(strings.TrimSpace(osHost), ".")
+	return strings.ToLower(short)
+}
+
 // pickTargets keeps the targets with this name, or on the host with this name.
-// hosts[i] is the host name of targets[i].
+// hosts[i] is the host name of targets[i]; both the full host name and its
+// short name (without a leading "packmule-") match, as does "<host>-<box>".
 func pickTargets(targets []remoterun.Target, hosts []string, name string) []remoterun.Target {
+	return pickTargetsWithAliases(targets, hosts, nil, name)
+}
+
+func pickTargetsWithAliases(targets []remoterun.Target, hosts []string, extraAliases [][]string, name string) []remoterun.Target {
+	if name == "" {
+		return nil
+	}
 	var only []remoterun.Target
 	for i, t := range targets {
-		if t.Name == name || hosts[i] != "" && hosts[i] == name {
+		if targetMatches(t, hosts[i], aliasAt(extraAliases, i), name) {
 			only = append(only, t)
 		}
 	}
 	return only
 }
 
+func aliasAt(extra [][]string, i int) []string {
+	if i < len(extra) {
+		return extra[i]
+	}
+	return nil
+}
+
+func targetMatches(t remoterun.Target, host string, extra []string, name string) bool {
+	if t.Name == name {
+		return true
+	}
+	if host != "" {
+		if host == name || host+"-"+t.Name == name {
+			return true
+		}
+		if short := shortHostName(host); short != host && (short == name || short+"-"+t.Name == name) {
+			return true
+		}
+	}
+	for _, a := range extra {
+		if a != "" && (a == name || a+"-"+t.Name == name) {
+			return true
+		}
+	}
+	return false
+}
+
 func (a *app) cmdRun(ctx context.Context, args []string) (int, error) {
-	fs := newFlags("run", "run [--target NAME] [--fallback local|fail] [--timeout 10m] [--staged] [--no-setup] [--] COMMAND...")
-	target := fs.String("target", "", "use only the build box with this name, or the build boxes of the host with this name (remote.targets[].host)")
+	fs := newFlags("run", "run [--target NAME] [--memory SIZE] [--fallback local|fail] [--timeout 10m] [--staged] [--no-setup] [--] COMMAND...")
+	target := fs.String("target", "", "use only the build box with this name, or the build boxes of the host with this name (remote.targets[].host or local host name)")
+	memory := fs.String("memory", "", "per-job memory limit in the build box (e.g. 4GiB; capped at buildbox.job_memory when set)")
 	fallback := fs.String("fallback", "", "local runs the command here when no build box takes it; fail does not")
 	timeout := fs.Duration("timeout", 0, "how long to wait for a free build box")
 	staged := fs.Bool("staged", false, "send the staged changes (the Git index) instead of the working tree, for a pre-commit hook")
@@ -112,6 +165,22 @@ func (a *app) cmdRun(ctx context.Context, args []string) (int, error) {
 		fs.Usage()
 		return 2, nil
 	}
+	var memLimit int64
+	memSet := false
+	if *memory != "" {
+		sz, err := config.ParseSize(*memory)
+		if err != nil {
+			return 2, fmt.Errorf("--memory: %w", err)
+		}
+		if sz < 0 || int64(sz) > 999999999999999 {
+			return 2, fmt.Errorf("--memory %q is out of range", *memory)
+		}
+		if sz > 0 && sz < 64*config.MiB {
+			return 2, fmt.Errorf("--memory must be 0 (unlimited) or at least 64MiB")
+		}
+		memLimit = int64(sz)
+		memSet = true
+	}
 	cfg, st, err := a.loadWithState()
 	if err != nil {
 		return 1, err
@@ -119,16 +188,21 @@ func (a *app) cmdRun(ctx context.Context, args []string) (int, error) {
 	var targets []remoterun.Target
 	// hosts holds the host name of each target, which --target also accepts.
 	var hosts []string
+	var extraAliases [][]string
+	localCount := 0
 	if *cfg.Remote.Local {
 		local, err := localTargets(ctx, cfg, st)
 		if err != nil {
 			return 1, err
 		}
 		targets = append(targets, local...)
+		localCount = len(local)
 		for range local {
 			hosts = append(hosts, cfg.Host.Name)
+			extraAliases = append(extraAliases, nil)
 		}
 	}
+	remoteClaimed := map[string]bool{}
 	for _, t := range cfg.Remote.Targets {
 		if t.Key == "" {
 			t.Key, err = st.ClientKey()
@@ -143,9 +217,29 @@ func (a *app) cmdRun(ctx context.Context, args []string) (int, error) {
 			Key: config.ExpandHome(t.Key), HostKey: t.HostKey,
 		})
 		hosts = append(hosts, t.Host)
+		extraAliases = append(extraAliases, nil)
+		remoteClaimed[strings.ToLower(t.Name)] = true
+		if t.Host != "" {
+			remoteClaimed[strings.ToLower(t.Host)] = true
+			remoteClaimed[strings.ToLower(shortHostName(t.Host))] = true
+		}
+	}
+	if localCount > 0 {
+		if osHost, err := os.Hostname(); err == nil {
+			rawShort, _, _ := strings.Cut(strings.TrimSpace(osHost), ".")
+			lowerShort := osShortHostName(osHost)
+			if lowerShort != "" && !remoteClaimed[lowerShort] {
+				for i := 0; i < localCount; i++ {
+					extraAliases[i] = append(extraAliases[i], lowerShort)
+					if rawShort != "" && rawShort != lowerShort {
+						extraAliases[i] = append(extraAliases[i], rawShort)
+					}
+				}
+			}
+		}
 	}
 	if *target != "" {
-		only := pickTargets(targets, hosts, *target)
+		only := pickTargetsWithAliases(targets, hosts, extraAliases, *target)
 		if len(only) == 0 {
 			return 2, fmt.Errorf("no running build box is named %q or is on a host with that name. See `packmule status` and remote.targets", *target)
 		}
@@ -168,17 +262,19 @@ func (a *app) cmdRun(ctx context.Context, args []string) (int, error) {
 	}
 	dir, _ := os.Getwd()
 	return remoterun.Run(ctx, remoterun.Options{
-		Targets:   targets,
-		Fallback:  fb,
-		Timeout:   to,
-		ClientID:  clientID,
-		Command:   command,
-		Dir:       dir,
-		Stdout:    a.stdout,
-		Stderr:    a.stderr,
-		Staged:    *staged,
-		KeepLocal: cfg.Remote.KeepLocal,
-		NoSetup:   *noSetup,
+		Targets:        targets,
+		Fallback:       fb,
+		Timeout:        to,
+		ClientID:       clientID,
+		Command:        command,
+		Dir:            dir,
+		Stdout:         a.stdout,
+		Stderr:         a.stderr,
+		Staged:         *staged,
+		KeepLocal:      cfg.Remote.KeepLocal,
+		NoSetup:        *noSetup,
+		MemoryLimit:    memLimit,
+		MemoryLimitSet: memSet,
 	})
 }
 

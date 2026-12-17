@@ -74,6 +74,7 @@ Each pool sets `kind: runner` (with `runner:`) or `kind: buildbox` (with `buildb
 | `buildbox.listen` | `127.0.0.1` | Host IP for SSH port (LAN/VPN IP to share). |
 | `buildbox.port` | `2222` | Starting host port (VM `n` uses `port + n - 1`). |
 | `buildbox.authorized_keys` | `[]` | Extra client public keys or `.pub` paths. |
+| `buildbox.job_memory` | `0` (no limit) | Default per-job cgroup memory limit (min `64MiB`, max pool `memory`). |
 
 ## `remote`
 

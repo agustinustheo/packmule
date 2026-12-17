@@ -890,6 +890,9 @@ func (m *Manager) settings(pool *config.Pool, verdict hostload.Verdict) (guest.S
 			s.PauseReason = verdict.Cause
 		}
 		s.Slots = activeSlots(pool, verdict)
+		if pool.Buildbox != nil {
+			s.JobMemory = int64(pool.Buildbox.JobMemory)
+		}
 		keys, err := m.authorizedKeys(pool)
 		if err != nil {
 			return s, err
@@ -1303,8 +1306,11 @@ func (m *Manager) apply(ctx context.Context, pool *config.Pool, plan Plan, views
 			continue
 		}
 		s.Paused = paused
-		if g := byName[vm].Guest; !paused || g == nil || g.Version != guest.Version {
-			// A guest whose scripts could not be updated refuses the key.
+		if g := byName[vm].Guest; g == nil || g.Version != guest.Version {
+			// A guest whose scripts could not be updated refuses newer keys.
+			s.PauseReason = ""
+			s.JobMemory = 0
+		} else if !paused {
 			s.PauseReason = ""
 		}
 		input, hash := guest.ConfigureInput(s)

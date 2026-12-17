@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -152,6 +153,9 @@ func setupFakeBox(t *testing.T) (sshPath string) {
 	t.Setenv("FAKE_WORKER", worker)
 	t.Setenv("FAKE_HOME", home)
 	t.Setenv("GIT_CONFIG_GLOBAL", "/dev/null")
+	// Isolate XDG_RUNTIME_DIR so Linux dev hosts with a live user D-Bus do not
+	// make unrelated fake-box tests launch real systemd scopes.
+	t.Setenv("XDG_RUNTIME_DIR", filepath.Join(dir, "rt"))
 	return sshPath
 }
 
@@ -762,5 +766,288 @@ func TestConnectError(t *testing.T) {
 		if got := connectError([]byte(c.out), errors.New("exit status 255")); got != c.want {
 			t.Errorf("connectError(%q) = %q, want %q", c.out, got, c.want)
 		}
+	}
+}
+
+func TestRunMemoryArgForwardingAndLocalFallback(t *testing.T) {
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "ssh.log")
+	sshPath := filepath.Join(dir, "ssh")
+	script := `#!/bin/bash
+while [ $# -gt 0 ]; do
+  case $1 in
+    -O) exit 0 ;;
+    -F|-p|-i|-o) shift 2 ;;
+    -*) shift ;;
+    *) break ;;
+  esac
+done
+shift
+cmd="$*"
+case $cmd in
+  *" init "*) exit 0 ;;
+  git-receive-pack*)
+    eval "set -- $cmd"
+    repo=${2/#\~/$FAKE_HOME}
+    mkdir -p "$(dirname "$repo")"
+    git init --quiet --bare "$repo"
+    exec git receive-pack "$repo" ;;
+  *" run "*)
+    printf '%s\n' "$cmd" > "$SSH_LOG"
+    tok=$(printf '%s\n' "$cmd" | sed -n 's/.*--token \([0-9a-f]*\).*/\1/p')
+    printf '__PACKMULE_STARTED_%s__\n' "$tok" >&2
+    printf 'ok\n'
+    exit 0 ;;
+esac
+exit 0
+`
+	write(t, sshPath, script)
+	os.Chmod(sshPath, 0o755)
+	t.Setenv("FAKE_HOME", filepath.Join(dir, "home"))
+	t.Setenv("SSH_LOG", logPath)
+	repo := newRepo(t)
+
+	// Without MemoryLimitSet, --memory must not be sent (backward compatibility).
+	code, out, _, err := runOn(t, sshPath, repo, "true")
+	if err != nil || code != 0 || out != "ok\n" {
+		t.Fatalf("no memory flag: code=%d out=%q err=%v", code, out, err)
+	}
+	logged, _ := os.ReadFile(logPath)
+	if strings.Contains(string(logged), "--memory") {
+		t.Fatalf("unexpected --memory in worker args: %s", logged)
+	}
+
+	// With MemoryLimitSet=true, --memory <bytes> is forwarded, including 0.
+	for _, lim := range []int64{128 << 20, 0} {
+		code, _, _, err = runWith(t, sshPath, repo, func(o *Options) {
+			o.MemoryLimit = lim
+			o.MemoryLimitSet = true
+		}, "true")
+		if err != nil || code != 0 {
+			t.Fatalf("memory=%d: code=%d err=%v", lim, code, err)
+		}
+		logged, _ = os.ReadFile(logPath)
+		want := "--memory " + strconv.FormatInt(lim, 10)
+		if !strings.Contains(string(logged), want) {
+			t.Fatalf("worker args lack %q: %s", want, logged)
+		}
+	}
+
+	// Local fallback notes that --memory applies only in a build box.
+	var stdout, stderr bytes.Buffer
+	code, err = Run(context.Background(), Options{
+		Fallback:       "local",
+		Command:        []string{"echo", "local"},
+		Dir:            repo,
+		Stdout:         &stdout,
+		Stderr:         &stderr,
+		SSH:            "false",
+		MemoryLimit:    128 << 20,
+		MemoryLimitSet: true,
+	})
+	if err != nil || code != 0 || stdout.String() != "local\n" || !strings.Contains(stderr.String(), "--memory applies only in a build box") {
+		t.Fatalf("local fallback with --memory: code=%d err=%v out=%q errOut=%q", code, err, stdout.String(), stderr.String())
+	}
+}
+
+func TestRunReportsScopeStatsAndWarnsWithoutCgroup(t *testing.T) {
+	sshPath := setupFakeBox(t)
+	repo := newRepo(t)
+
+	// Fake systemd-run + systemctl + Unix bus socket so the real _scope
+	// subcommand runs deterministically on both macOS and Linux.
+	fakeBin := t.TempDir()
+	rtDir, err := os.MkdirTemp("/tmp", "pm-rt-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(rtDir)
+	ln, err := net.Listen("unix", filepath.Join(rtDir, "bus"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	srLog := filepath.Join(fakeBin, "sr.args")
+	write(t, filepath.Join(fakeBin, "systemctl"), "#!/bin/bash\nexit 0\n")
+	os.Chmod(filepath.Join(fakeBin, "systemctl"), 0o755)
+	// Fake systemd-run logs its flags, executes the real `_scope` command after
+	// `--`, and optionally injects fake cgroup stats into the stats file.
+	write(t, filepath.Join(fakeBin, "systemd-run"), `#!/bin/bash
+printf '%s\n' "$*" > "$SR_LOG"
+if [[ -n ${FAKE_SR_FAIL:-} ]]; then
+  echo "Failed to start transient scope unit: simulated D-Bus timeout" >&2
+  exit 1
+fi
+while [[ $# -gt 0 ]]; do
+  if [[ $1 == -- ]]; then
+    shift
+    break
+  fi
+  shift
+done
+stats=$4
+"$@"
+rc=$?
+if [[ -n ${FAKE_PEAK:-} ]]; then
+  printf 'peak=%s\ncgroup_oom=%s\noom_kill=%s\n' "$FAKE_PEAK" "${FAKE_CGROUP_OOM:-0}" "${FAKE_OOM_KILL:-0}" > "$stats"
+fi
+if [[ -n ${FAKE_EXIT:-} ]]; then
+  exit "$FAKE_EXIT"
+fi
+exit "$rc"
+`)
+	os.Chmod(filepath.Join(fakeBin, "systemd-run"), 0o755)
+	t.Setenv("PATH", fakeBin+":"+os.Getenv("PATH"))
+	t.Setenv("XDG_RUNTIME_DIR", rtDir)
+	t.Setenv("DBUS_SESSION_BUS_ADDRESS", "unix:path="+filepath.Join(rtDir, "bus"))
+	t.Setenv("SR_LOG", srLog)
+	t.Setenv("FAKE_PEAK", "3328599654") // ~3.1GiB
+	t.Setenv("FAKE_CGROUP_OOM", "0")
+	t.Setenv("FAKE_OOM_KILL", "0")
+
+	code, out, errOut, err := runOn(t, sshPath, repo, "printf", "pure-stdout\\n")
+	if err != nil || code != 0 {
+		t.Fatalf("scoped run failed: code=%d err=%v\nstderr: %s", code, err, errOut)
+	}
+	if out != "pure-stdout\n" {
+		t.Fatalf("stdout must stay pure, got %q", out)
+	}
+	if !strings.Contains(errOut, "packmule: finished in ") || !strings.Contains(errOut, "peak memory 3.1GiB.") {
+		t.Fatalf("stderr must report elapsed time and peak memory:\n%s", errOut)
+	}
+	srArgs, _ := os.ReadFile(srLog)
+	for _, want := range []string{"--user --scope --quiet --collect", "--unit=packmule-job-", "-p MemoryAccounting=yes", "-p TimeoutStopSec=10s", " _scope "} {
+		if !strings.Contains(string(srArgs), want) {
+			t.Errorf("systemd-run args lack %q: %s", want, srArgs)
+		}
+	}
+
+	// Simulate OOM kill reported via memory.events.
+	t.Setenv("FAKE_PEAK", "134217728") // 128MiB
+	t.Setenv("FAKE_CGROUP_OOM", "0")
+	t.Setenv("FAKE_OOM_KILL", "1")
+	t.Setenv("FAKE_EXIT", "137")
+	code, _, errOut, err = runOn(t, sshPath, repo, "true")
+	if err != nil || code != 137 {
+		t.Fatalf("OOM run: code=%d err=%v\nstderr: %s", code, err, errOut)
+	}
+	if !strings.Contains(errOut, "peak memory 128MiB (OOM killed).") {
+		t.Fatalf("stderr must report OOM kill:\n%s", errOut)
+	}
+
+	// When --memory is set without a systemd user bus, warn clearly and still run.
+	t.Setenv("FAKE_EXIT", "")
+	t.Setenv("FAKE_PEAK", "")
+	t.Setenv("FAKE_OOM_KILL", "0")
+	t.Setenv("XDG_RUNTIME_DIR", filepath.Join(fakeBin, "no-bus"))
+	t.Setenv("DBUS_SESSION_BUS_ADDRESS", "")
+	code, out, errOut, err = runWith(t, sshPath, repo, func(o *Options) {
+		o.MemoryLimit = 128 << 20
+		o.MemoryLimitSet = true
+	}, "printf", "warn-ok\\n")
+	if err != nil || code != 0 || out != "warn-ok\n" {
+		t.Fatalf("un-delegated --memory run failed: code=%d out=%q err=%v\n%s", code, out, err, errOut)
+	}
+	if !strings.Contains(errOut, "cannot enforce 128MiB memory limit") {
+		t.Fatalf("stderr must warn when memory cgroup is unavailable:\n%s", errOut)
+	}
+
+	// If systemd-run fails before _scope touches started_file, packmule-worker
+	// must fall back cleanly to unscoped setsid instead of reporting job exit 1.
+	t.Setenv("XDG_RUNTIME_DIR", rtDir)
+	t.Setenv("DBUS_SESSION_BUS_ADDRESS", "unix:path="+filepath.Join(rtDir, "bus"))
+	t.Setenv("FAKE_SR_FAIL", "1")
+	code, out, errOut, err = runOn(t, sshPath, repo, "printf", "fallback-ok\\n")
+	if err != nil || code != 0 || out != "fallback-ok\n" {
+		t.Fatalf("scope failure fallback failed: code=%d out=%q err=%v\nstderr: %s", code, out, err, errOut)
+	}
+	if !strings.Contains(errOut, "running without scope isolation") {
+		t.Fatalf("stderr must note scope fallback:\n%s", errOut)
+	}
+}
+
+func TestRunSkipsOlderWorkerWhenLaterTargetSupportsMemory(t *testing.T) {
+	dir := t.TempDir()
+	sshPath := filepath.Join(dir, "ssh")
+	script := `#!/bin/bash
+port=
+while [ $# -gt 0 ]; do
+  case $1 in
+    -p) port=$2; shift 2 ;;
+    -O) exit 0 ;;
+    -F|-i|-o) shift 2 ;;
+    -*) shift ;;
+    *) break ;;
+  esac
+done
+shift
+cmd="$*"
+case $cmd in
+  *" init "*) exit 0 ;;
+  git-receive-pack*)
+    eval "set -- $cmd"
+    repo=${2/#\~/$FAKE_HOME/$port}
+    mkdir -p "$(dirname "$repo")"
+    git init --quiet --bare "$repo"
+    exec git receive-pack "$repo" ;;
+  *" run "*)
+    if [ "$port" = 1 ]; then
+      echo "packmule: unknown worker argument '--memory'" >&2
+      exit 2
+    fi
+    tok=$(printf '%s\n' "$cmd" | sed -n 's/.*--token \([0-9a-f]*\).*/\1/p')
+    printf '__PACKMULE_STARTED_%s__\n' "$tok" >&2
+    printf 'new-box-ok\n'
+    exit 0 ;;
+esac
+exit 0
+`
+	write(t, sshPath, script)
+	os.Chmod(sshPath, 0o755)
+	t.Setenv("FAKE_HOME", filepath.Join(dir, "home"))
+	repo := newRepo(t)
+
+	var stdout, stderr bytes.Buffer
+	code, err := Run(context.Background(), Options{
+		Targets: []Target{
+			{Name: "old-box", Host: "box", Port: 1, User: "builder", Key: "/dev/null", HostKey: "ssh-ed25519 AAAA1"},
+			{Name: "new-box", Host: "box", Port: 2, User: "builder", Key: "/dev/null", HostKey: "ssh-ed25519 AAAA2"},
+		},
+		Fallback:       "fail",
+		Timeout:        5 * time.Second,
+		ClientID:       "0123456789abcdef0123456789abcdef",
+		Command:        []string{"true"},
+		Dir:            repo,
+		Stdout:         &stdout,
+		Stderr:         &stderr,
+		SSH:            sshPath,
+		RetryEvery:     time.Second,
+		MemoryLimit:    128 << 20,
+		MemoryLimitSet: true,
+	})
+	if err != nil || code != 0 || stdout.String() != "new-box-ok\n" {
+		t.Fatalf("mixed fleet --memory: code=%d out=%q err=%v\n%s", code, stdout.String(), err, stderr.String())
+	}
+
+	// If every target is older, fail immediately instead of retrying until timeout.
+	stdout.Reset()
+	stderr.Reset()
+	code, err = Run(context.Background(), Options{
+		Targets:        []Target{{Name: "old-box", Host: "box", Port: 1, User: "builder", Key: "/dev/null", HostKey: "ssh-ed25519 AAAA1"}},
+		Fallback:       "fail",
+		Timeout:        30 * time.Second,
+		ClientID:       "0123456789abcdef0123456789abcdef",
+		Command:        []string{"true"},
+		Dir:            repo,
+		Stdout:         &stdout,
+		Stderr:         &stderr,
+		SSH:            sshPath,
+		RetryEvery:     10 * time.Second,
+		MemoryLimit:    128 << 20,
+		MemoryLimitSet: true,
+	})
+	if code != codeBadRequest || !errors.Is(err, ErrNothingRan) {
+		t.Fatalf("all-older fleet must fail immediately with exit 2: code=%d err=%v", code, err)
 	}
 }
