@@ -8,6 +8,8 @@ User-visible changes in each packmule release, newest first.
 
 ## Unreleased (main)
 
+## v0.5.1
+
 - **Coordinated pools say why memory holds slots back.** When VMs do not fit in memory, the pool's `reason` in the coordinator's `/v1/status` names the limit with the numbers, such as `not enough memory for another 10GiB VM: host.reserve_memory 6GiB, 12GiB available`, while the pool still takes work. The coordinator's 409 `full` reply to a reservation now adds these reasons for the pools that serve the repository and labels and take work but have no room, as in `no available runner capacity for requested repository and labels: host1/ci: not enough memory for ...`. The status code and the `full` code do not change.
 - **`packmule status` shows a base image that is being built.** The BASE IMAGE column said `ready` as soon as the base VM existed, also during its first build, while its memory held back the pool's VMs. It now says `building` until the build ends, and a coordinated pool's memory reason adds `the base image of pool ci is being built`, or `the base image VM of pool ci runs` for a base VM still running after an agent restart.
 - **A VM start or clone no longer fails when packmule looks at its lock.** `packmule status` and packmule's VM list probe a VM's start or clone lock for a moment. A start or clone that came at the same moment failed with `already starting` or `already cloning`; it now tries again for up to 80ms.
