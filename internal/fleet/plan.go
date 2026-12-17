@@ -153,7 +153,7 @@ func Decide(in Input) Plan {
 					continue
 				}
 				occupied := 0
-				for n := 1; n <= pool.Slots; n++ {
+				for n := 1; n <= limit; n++ {
 					s, _ := vm.Guest.Slot(n)
 					if s.Listener || s.Worker || (in.InBackoff != nil && in.InBackoff(vm.Name, n)) {
 						occupied++
