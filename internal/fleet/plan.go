@@ -252,6 +252,9 @@ func Decide(in Input) Plan {
 		}
 		spare++
 		switch {
+		case !in.Verdict.Allow && in.StopWhenBusy && idle:
+			// stop_vms_when_busy stops it like the other idle VMs.
+			plan.Stop = append(plan.Stop, vm.Name)
 		case vm.PortClosedFor < portClosedAfter:
 			plan.note("%s runs, but its port refuses connections; checking it again on each pass", vm.Name)
 		case vm.Guest == nil:
@@ -259,8 +262,6 @@ func Decide(in Input) Plan {
 			plan.note("%s: its port has refused connections for %.0f minutes, but its status cannot be read; waiting until it can", vm.Name, portClosedAfter.Minutes())
 		case vm.activeWork():
 			plan.note("%s: its port has refused connections for %.0f minutes, but a job runs in it; restarting it after the job", vm.Name, portClosedAfter.Minutes())
-		case !in.Verdict.Allow && in.StopWhenBusy:
-			plan.Stop = append(plan.Stop, vm.Name)
 		case in.Verdict.Allow:
 			plan.Restart = append(plan.Restart, vm.Name)
 			plan.note("%s: its port has refused connections for %.0f minutes; restarting it so Lima opens the port again", vm.Name, portClosedAfter.Minutes())

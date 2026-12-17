@@ -437,6 +437,13 @@ func TestClosedPortBuildbox(t *testing.T) {
 	if plan := Decide(in); len(plan.Restart)+len(plan.Stop) != 0 {
 		t.Fatalf("host takes no new work: wait, got %+v", plan)
 	}
+	// stop_vms_when_busy stops an idle closed box at once.
+	young := closed
+	young.PortClosedFor = time.Minute
+	busyStop := Input{Pool: buildPool(1, 3, 2), VMs: []VMView{young}, Verdict: hostload.Verdict{Reason: "busy"}, StopWhenBusy: true}
+	if plan := Decide(busyStop); !reflect.DeepEqual(plan.Stop, []string{"packmule-build-1"}) {
+		t.Fatalf("stop_vms_when_busy: stop the idle closed box, got %+v", plan)
+	}
 	in.Verdict = allow
 	closed.Guest.Jobs = 1
 	in.VMs = []VMView{closed}

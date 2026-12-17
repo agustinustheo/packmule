@@ -786,7 +786,7 @@ func firstLine(out []byte, err error) string {
 		return err.Error()
 	}
 	if i := strings.Index(s, "\n"); i >= 0 {
-		s = s[:i]
+		s = strings.TrimRight(s[:i], "\r")
 	}
 	return s
 }

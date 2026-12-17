@@ -359,11 +359,11 @@ func vmState(v fleet.VMView) string {
 	switch {
 	case v.InFlight:
 		return "changing"
+	case v.Status == lima.StatusRunning && v.Guest == nil:
+		return "running, not answering"
 	case v.Status == lima.StatusRunning && v.PortClosed:
 		// No client reaches it; the agent restarts it after a few minutes.
 		return "running, port closed"
-	case v.Status == lima.StatusRunning && v.Guest == nil:
-		return "running, not answering"
 	case v.Status == lima.StatusRunning && v.Guest.Paused:
 		return "running, paused"
 	case v.Status == lima.StatusRunning:
