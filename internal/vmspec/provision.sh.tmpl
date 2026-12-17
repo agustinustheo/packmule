@@ -113,7 +113,7 @@ vm.overcommit_memory = 1
 fs.inotify.max_user_watches = 655360
 fs.inotify.max_user_instances = 1280
 EOF
-  sysctl --quiet --system
+  sysctl --quiet --load=/etc/sysctl.d/60-packmule.conf
 {{- if .UserScriptB64}}
   printf '%s' '{{.UserScriptB64}}' | base64 -d > /var/lib/packmule/user-provision.sh
   bash -euo pipefail /var/lib/packmule/user-provision.sh
