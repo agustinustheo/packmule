@@ -886,7 +886,7 @@ while [[ $# -gt 0 ]]; do
   fi
   shift
 done
-stats=$3
+stats=$4
 "$@"
 rc=$?
 if [[ -n ${FAKE_PEAK:-} ]]; then
@@ -936,10 +936,12 @@ exit "$rc"
 		t.Fatalf("stderr must report OOM kill:\n%s", errOut)
 	}
 
-	// When --memory is set without delegated memory cgroup, warn clearly.
+	// When --memory is set without a systemd user bus, warn clearly and still run.
 	t.Setenv("FAKE_EXIT", "")
 	t.Setenv("FAKE_PEAK", "")
 	t.Setenv("FAKE_OOM_KILL", "0")
+	t.Setenv("XDG_RUNTIME_DIR", filepath.Join(fakeBin, "no-bus"))
+	t.Setenv("DBUS_SESSION_BUS_ADDRESS", "")
 	code, out, errOut, err = runWith(t, sshPath, repo, func(o *Options) {
 		o.MemoryLimit = 128 << 20
 		o.MemoryLimitSet = true
@@ -953,6 +955,8 @@ exit "$rc"
 
 	// If systemd-run fails before _scope touches started_file, packmule-worker
 	// must fall back cleanly to unscoped setsid instead of reporting job exit 1.
+	t.Setenv("XDG_RUNTIME_DIR", rtDir)
+	t.Setenv("DBUS_SESSION_BUS_ADDRESS", "unix:path="+filepath.Join(rtDir, "bus"))
 	t.Setenv("FAKE_SR_FAIL", "1")
 	code, out, errOut, err = runOn(t, sshPath, repo, "printf", "fallback-ok\\n")
 	if err != nil || code != 0 || out != "fallback-ok\n" {
