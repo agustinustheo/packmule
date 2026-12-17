@@ -241,19 +241,21 @@ func Decide(in Input) Plan {
 	// Like scale-down, keep the lowest numbers: the first ones fill what
 	// the pool needs, the rest stop.
 	sort.Slice(closed, func(i, j int) bool { return closed[i].N < closed[j].N })
-	// A box that may not stop counts first, so it is never the one kept
-	// in place of an idle one.
+	// A box known to stay, busy or not idle long enough, counts first, so
+	// it is never kept beside an idle one. A box whose status cannot be read
+	// never restarts, so it counts only in the walk below.
 	canStop := func(vm VMView) bool {
 		return vm.Guest != nil && !vm.activeWork() && (in.Pinned || vm.IdleFor >= pool.IdleTimeout.D())
 	}
 	for _, vm := range closed {
-		if !canStop(vm) {
+		if vm.Guest != nil && !canStop(vm) {
 			spare++
 		}
 	}
 	for _, vm := range closed {
 		idle := vm.Guest != nil && !vm.activeWork()
-		if canStop(vm) && spare >= desired {
+		stoppable := canStop(vm)
+		if stoppable && spare >= desired {
 			if pool.ScaleDown == config.ScaleDownDelete {
 				plan.Delete = append(plan.Delete, vm.Name)
 			} else {
@@ -263,7 +265,7 @@ func Decide(in Input) Plan {
 			recovering--
 			continue
 		}
-		if canStop(vm) {
+		if stoppable || vm.Guest == nil {
 			spare++
 		}
 		switch {
