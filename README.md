@@ -83,7 +83,7 @@ into each VM and updates them when they change.
 
 The docs pages are Markdown in `docs/pages`. The homepage is
 `site/home/index.html`. To build and deploy both sites to Cloudflare, run
-`npm install` and `npm run deploy` in `site/`, logged in with `cf auth login`.
+`npm ci` and `npm run deploy` in `site/`, logged in with `cf auth login`.
 
 ## License
 

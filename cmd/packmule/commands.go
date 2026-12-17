@@ -33,7 +33,7 @@ func (a *app) converge(ctx context.Context, cfg *config.Config, st *state.Store,
 		limaLog = a.stderr
 	}
 	m := a.manager(cfg, st, a.logger(), limaLog)
-	m.Wait = true
+	m.Wait, m.Foreground = true, true
 	for i := 0; i < 8; i++ {
 		res, err := m.Pass(ctx)
 		if err != nil {

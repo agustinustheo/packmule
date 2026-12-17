@@ -7,20 +7,19 @@ import (
 	"testing"
 )
 
-// A Broken VM refuses a plain stop; Stop then stops it with --force.
-func TestStopForcesWhenPlainStopFails(t *testing.T) {
+// A Broken VM refuses a plain stop; ForceStop uses --force.
+func TestForceStop(t *testing.T) {
 	dir := t.TempDir()
 	log := filepath.Join(dir, "calls")
 	l := Limactl{Home: dir, Path: filepath.Join(dir, "limactl")}
-	script := "#!/bin/sh\necho \"$*\" >> " + log + "\ncase \"$*\" in *--force*) exit 0;; esac\necho 'expected status Running, got Broken' >&2\nexit 1\n"
-	if err := os.WriteFile(l.Path, []byte(script), 0o700); err != nil {
+	if err := os.WriteFile(l.Path, []byte("#!/bin/sh\necho \"$*\" >> "+log+"\n"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := l.Stop(t.Context(), "packmule-build-1"); err != nil {
+	if err := l.ForceStop(t.Context(), "packmule-build-1"); err != nil {
 		t.Fatal(err)
 	}
 	b, _ := os.ReadFile(log)
-	if got := strings.TrimSpace(string(b)); got != "stop --tty=false packmule-build-1\nstop --tty=false --force packmule-build-1" {
+	if got := strings.TrimSpace(string(b)); got != "stop --tty=false --force packmule-build-1" {
 		t.Fatalf("calls:\n%s", got)
 	}
 }

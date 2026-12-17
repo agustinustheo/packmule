@@ -46,6 +46,9 @@ type Manager struct {
 	Store       *state.Store
 	Sampler     hostload.Sampler
 	Log         *log.Logger
+	// Foreground is set by packmule up and scale. No agent keeps state between
+	// their runs, so they act on a Broken VM at once.
+	Foreground bool
 	// Wait makes long actions such as creating a VM finish inside the pass.
 	// The agent leaves it off so one slow VM does not hold up the others.
 	Wait bool
@@ -397,12 +400,12 @@ func (m *Manager) observe(ctx context.Context, pool *config.Pool, insts []lima.I
 			if ok {
 				v.BrokenFor = now.Sub(at)
 			}
+			if m.Foreground {
+				v.BrokenFor = max(v.BrokenFor, brokenAfter)
+			}
 			v.BrokenStopped = m.brokenStopped[in.Name]
 		} else if mutate {
 			delete(m.brokenAt, in.Name)
-			if in.Status == lima.StatusRunning {
-				delete(m.brokenStopped, in.Name)
-			}
 		}
 		m.mu.Unlock()
 		views[i] = v
@@ -451,6 +454,8 @@ func (m *Manager) observe(ctx context.Context, pool *config.Pool, insts []lima.I
 					if mutate {
 						m.mu.Lock()
 						m.vmBusy[name] = st.Busy() > 0
+						// It runs again: a later Broken gets a stop first.
+						delete(m.brokenStopped, name)
 						m.mu.Unlock()
 					}
 				} else if mutate {
@@ -825,12 +830,14 @@ func (m *Manager) apply(ctx context.Context, pool *config.Pool, plan Plan, views
 			if err := m.removeIdleRunners(ctx, pool, v); err != nil {
 				return err
 			}
+			m.Log.Printf("%s: stopping", name)
 			if v.Status == lima.StatusBroken {
 				m.mu.Lock()
 				m.brokenStopped[name] = true
 				m.mu.Unlock()
+				// Lima refuses a plain stop of a Broken VM.
+				return m.Lima.ForceStop(ctx, name)
 			}
-			m.Log.Printf("%s: stopping", name)
 			return m.Lima.Stop(ctx, name)
 		})
 	}

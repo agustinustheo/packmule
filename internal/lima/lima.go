@@ -59,6 +59,8 @@ type Driver interface {
 	Clone(ctx context.Context, from, to string, sets []string) error
 	Start(ctx context.Context, name string) error
 	Stop(ctx context.Context, name string) error
+	// ForceStop stops the VM's processes, also when Lima reports it as Broken.
+	ForceStop(ctx context.Context, name string) error
 	Delete(ctx context.Context, name string) error
 	// SaveLogs copies Lima's logs of the VM into the state directory and
 	// returns the folder, or "" when there is nothing to save.
@@ -255,16 +257,14 @@ func (l *Limactl) Start(ctx context.Context, name string) error {
 // StartLock is the name of the state lock that Start holds.
 func StartLock(name string) string { return "start-" + name }
 
-// Stop shuts the instance down. If it cannot, for example because Lima
-// reports the VM as Broken, it stops the VM's processes with --force.
+// Stop shuts the instance down.
 func (l *Limactl) Stop(ctx context.Context, name string) error {
-	err := l.run(ctx, "stopping VM "+name, "stop", "--tty=false", name)
-	if err != nil && ctx.Err() == nil {
-		if ferr := l.run(ctx, "stopping VM "+name+" with --force", "stop", "--tty=false", "--force", name); ferr == nil {
-			return nil
-		}
-	}
-	return err
+	return l.run(ctx, "stopping VM "+name, "stop", "--tty=false", name)
+}
+
+// ForceStop stops the instance's processes without a clean shutdown.
+func (l *Limactl) ForceStop(ctx context.Context, name string) error {
+	return l.run(ctx, "stopping VM "+name+" with --force", "stop", "--tty=false", "--force", name)
 }
 
 // keepLogs is how many folders of saved logs SaveLogs keeps.
@@ -283,16 +283,23 @@ func (l *Limactl) SaveLogs(name string) (string, error) {
 	dst := filepath.Join(root, name+"-"+time.Now().UTC().Format("20060102T150405Z"))
 	saved := 0
 	for _, f := range files {
-		b, err := os.ReadFile(f)
+		in, err := os.Open(f)
 		if err != nil {
 			continue
 		}
-		if saved == 0 {
-			if err := os.MkdirAll(dst, 0o700); err != nil {
-				return "", err
+		err = os.MkdirAll(dst, 0o700)
+		var out *os.File
+		if err == nil {
+			out, err = os.OpenFile(filepath.Join(dst, filepath.Base(f)), os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+		}
+		if err == nil {
+			_, err = io.Copy(out, in)
+			if cerr := out.Close(); err == nil {
+				err = cerr
 			}
 		}
-		if err := os.WriteFile(filepath.Join(dst, filepath.Base(f)), b, 0o600); err != nil {
+		in.Close()
+		if err != nil {
 			return "", err
 		}
 		saved++

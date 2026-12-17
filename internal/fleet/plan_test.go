@@ -274,6 +274,14 @@ func TestBrokenVMIsCheckedStoppedThenDeleted(t *testing.T) {
 	if plan := decide(broken); !reflect.DeepEqual(plan.Delete, []string{"packmule-build-1"}) {
 		t.Fatalf("still Broken after a stop: delete it, got %+v", plan)
 	}
+	// While it waits or gets its stop, it counts: no new VM takes its place.
+	wide := buildPool(1, 2, 1)
+	for _, vm := range []VMView{{Name: "packmule-build-1", N: 1, Status: lima.StatusBroken},
+		{Name: "packmule-build-1", N: 1, Status: lima.StatusBroken, BrokenFor: brokenAfter}} {
+		if plan := Decide(Input{Pool: wide, Verdict: allow, VMs: []VMView{vm}}); len(plan.Create) != 0 {
+			t.Fatalf("a Broken VM that may come back: no new VM, got %+v", plan)
+		}
+	}
 	// A busy host with recycle: vm deletes idle VMs, but still gives a Broken
 	// VM its stop first.
 	pool := runnerPool(0, 2, 1)
@@ -328,5 +336,21 @@ func TestRunnerSlotsWhenActive(t *testing.T) {
 	full := runnerVM(1, "busy", "busy", "empty", "empty")
 	if plan := Decide(Input{Pool: coord, Verdict: active, Queued: 1, VMs: []VMView{full}}); !reflect.DeepEqual(plan.Create, []int{2}) {
 		t.Fatalf("owner active, 2 of 2 slots busy, 1 waiting: start VM 2, got %+v", plan)
+	}
+	// Jobs from before run in slots 3 and 4; slots 1 and 2 are free. They
+	// take the waiting job: no new VM.
+	upper := runnerVM(1, "empty", "empty", "busy", "busy")
+	upper.Reserved, upper.ReservedAbove = 2, 2
+	for _, p := range []config.Pool{coord, func() config.Pool {
+		p := pool
+		p.VMs.Max = 2
+		r := *p.Runner
+		r.Coordinated = false
+		p.Runner = &r
+		return p
+	}()} {
+		if plan := Decide(Input{Pool: p, Verdict: active, Queued: 1, VMs: []VMView{upper}}); len(plan.Create) != 0 {
+			t.Fatalf("coordinated=%v: jobs above the limit must not start a VM, got %+v", p.Runner.Coordinated, plan)
+		}
 	}
 }

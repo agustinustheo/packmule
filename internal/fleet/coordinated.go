@@ -755,7 +755,9 @@ func (m *Manager) validatePendingReservations(cs *coordPoolState, verdict hostlo
 
 func (m *Manager) applyReservedViews(cs *coordPoolState) {
 	now := m.Now()
+	limit := activeSlots(&cs.pool, cs.verdict)
 	reservedByVM := map[string]int{}
+	aboveByVM := map[string]int{}
 	m.mu.Lock()
 	for _, lr := range m.reservations {
 		if lr.Pool != cs.pool.Name || lr.VM == "" {
@@ -763,11 +765,15 @@ func (m *Manager) applyReservedViews(cs *coordPoolState) {
 		}
 		if lr.State == coordinator.StateRunning || lr.State == coordinator.StateProvisioning || lr.State == coordinator.StateReady || (lr.Cancel && lr.State != coordinator.UpdateCleaned) {
 			reservedByVM[lr.VM]++
+			if lr.Slot > limit {
+				aboveByVM[lr.VM]++
+			}
 		}
 	}
 	for i := range cs.views {
 		if n := reservedByVM[cs.views[i].Name]; n > 0 {
 			cs.views[i].Reserved = n
+			cs.views[i].ReservedAbove = aboveByVM[cs.views[i].Name]
 			m.lastBusy[cs.views[i].Name] = now
 			cs.views[i].IdleFor = 0
 		}

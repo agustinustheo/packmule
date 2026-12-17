@@ -32,6 +32,9 @@ type VMView struct {
 	// BrokenStopped is set when the agent stopped the VM because it was
 	// Broken, and the VM has not run since.
 	BrokenStopped bool
+	// ReservedAbove counts the reservations in Reserved whose slot is above
+	// slots_when_active while the owner uses the host.
+	ReservedAbove int
 }
 
 // brokenAfter is how long Lima must report a VM as Broken before the agent
@@ -107,10 +110,13 @@ func Decide(in Input) Plan {
 			acted[vm.Name] = true
 			switch {
 			case vm.BrokenFor < brokenAfter:
+				// It may come back: no new VM takes its place yet.
+				capacity++
 				plan.note("%s is broken in Lima; checking it again in a minute", vm.Name)
 			case !vm.BrokenStopped:
 				// A stopped VM starts again from its own disk, which is
 				// faster than a new clone.
+				capacity++
 				plan.Stop = append(plan.Stop, vm.Name)
 				plan.note("%s is still broken in Lima; stopping it", vm.Name)
 			default:
@@ -159,9 +165,14 @@ func Decide(in Input) Plan {
 						occupied++
 					}
 				}
-				busy += min(max(occupied, vm.Reserved), limit)
+				busy += min(max(occupied, vm.Reserved-vm.ReservedAbove), limit)
 			} else if vm.Guest != nil {
-				busy += min(vm.Guest.Busy(), limit)
+				// Jobs above the limit do not use the slots that take jobs.
+				for n := 1; n <= limit; n++ {
+					if s, _ := vm.Guest.Slot(n); s.Worker {
+						busy++
+					}
+				}
 			}
 		}
 		desired = ceilDiv(busy+in.Queued, limit)

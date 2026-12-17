@@ -37,6 +37,8 @@ type fakeVM struct {
 	nslots   int
 	scripts  bool
 	jobs     int
+	// mute makes the guest not answer, as during a boot.
+	mute bool
 }
 
 type fakeLima struct {
@@ -124,6 +126,10 @@ func (f *fakeLima) Delete(ctx context.Context, name string) error {
 	return nil
 }
 
+func (f *fakeLima) ForceStop(ctx context.Context, name string) error {
+	return f.Stop(ctx, name)
+}
+
 func (f *fakeLima) SaveLogs(name string) (string, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -144,7 +150,7 @@ func (f *fakeLima) Shell(ctx context.Context, name string, stdin io.Reader, args
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	vm, ok := f.vms[name]
-	if !ok || vm.inst.Status != lima.StatusRunning {
+	if !ok || vm.inst.Status != lima.StatusRunning || vm.mute {
 		return nil, fmt.Errorf("%s is not running", name)
 	}
 	cmd := strings.Join(args, " ")
@@ -654,6 +660,58 @@ pools:
 	pass(t, m)
 	if got := acts(); !strings.HasPrefix(got, "stop "+name+",start "+name+",savelogs "+name+",delete "+name) {
 		t.Fatalf("still Broken after a stop: save the logs and delete it, got %v\n%s", got, logs)
+	}
+}
+
+// Lima can report Running before a restarted VM works. Only a guest that
+// answers clears the one stop a Broken VM gets, so a VM that breaks on every
+// boot is deleted.
+func TestManagerBrokenVMThatNeverRecovers(t *testing.T) {
+	m, fl, _, logs := newManager(t, `
+host: {name: host1}
+pools:
+  - name: build
+    kind: buildbox
+    vms: {min: 1, max: 1}
+`)
+	now := time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC)
+	m.Now = func() time.Time { return now }
+	pass(t, m)
+	name := "packmule-build-1"
+	vm := fl.vms[name]
+	vm.inst.Status = lima.StatusBroken
+	pass(t, m)
+	now = now.Add(time.Minute)
+	vm.mute = true
+	pass(t, m) // stop
+	pass(t, m) // start
+	pass(t, m) // Lima says Running, the guest does not answer
+	vm.inst.Status = lima.StatusBroken
+	fl.calls = nil
+	pass(t, m)
+	now = now.Add(time.Minute)
+	pass(t, m)
+	if got := strings.Join(fl.calls, ","); !strings.Contains(got, "savelogs "+name+",delete "+name) {
+		t.Fatalf("Broken again without having worked: delete it, got %v\n%s", got, logs)
+	}
+}
+
+// packmule up has no agent to remember a Broken VM: it acts at once.
+func TestForegroundActsOnBrokenVMAtOnce(t *testing.T) {
+	m, fl, _, logs := newManager(t, `
+host: {name: host1}
+pools:
+  - name: build
+    kind: buildbox
+    vms: {min: 1, max: 1}
+`)
+	pass(t, m)
+	m.Foreground = true
+	fl.vms["packmule-build-1"].inst.Status = lima.StatusBroken
+	fl.calls = nil
+	pass(t, m)
+	if got := strings.Join(fl.calls, ","); !strings.HasPrefix(got, "stop packmule-build-1") {
+		t.Fatalf("foreground: stop the Broken VM at once, got %v\n%s", got, logs)
 	}
 }
 
