@@ -32,12 +32,16 @@ slot=2 listener=0 worker=0 used=0 ran=0 clean=1 locked=1 runner_id=0 started=0
 }
 
 func TestParseBuildboxStatus(t *testing.T) {
-	st, err := ParseStatus([]byte("kind=buildbox slots=3 paused=1 ready=1 runner_version=none version=x settings=y\njobs=2\n"))
+	st, err := ParseStatus([]byte("kind=buildbox slots=3 paused=1 ready=1 runner_version=none version=x settings=y balloon=1\njobs=2\n"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if st.Busy() != 2 || !st.Paused || st.Slots != 3 {
+	if st.Busy() != 2 || !st.Paused || st.Slots != 3 || !st.Balloon {
 		t.Fatalf("%+v", st)
+	}
+	old, err := ParseStatus([]byte("kind=buildbox slots=3 paused=0 ready=1 runner_version=none version=x settings=y\njobs=0\n"))
+	if err != nil || old.Balloon {
+		t.Fatalf("old header without balloon key: %+v %v", old, err)
 	}
 }
 

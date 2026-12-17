@@ -313,7 +313,7 @@ func memoryLine(m *fleet.MemoryReport) string {
 	switch {
 	case m.PSI >= 0:
 		if m.MaxPSI > 0 {
-			s += fmt.Sprintf(", pressure %.0f%% (limit %.0f%%)", m.PSI, m.MaxPSI)
+			s += fmt.Sprintf(", pressure %.0f%% (limit %g%%)", m.PSI, m.MaxPSI)
 		} else {
 			s += fmt.Sprintf(", pressure %.0f%%", m.PSI)
 		}

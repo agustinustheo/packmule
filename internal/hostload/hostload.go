@@ -71,10 +71,25 @@ type MemorySampler interface {
 // DecideMemory checks only the memory pressure and available memory admission
 // thresholds against a measurement.
 func DecideMemory(l Load, h config.Host) Verdict {
+	return DecideMemoryWithHysteresis(l, h, false)
+}
+
+// DecideMemoryWithHysteresis checks memory pressure and available memory
+// thresholds. When wasBlocked is true, the gate reopens only after available
+// memory rises by a hysteresis margin above the floor (up to 512 MiB) and Linux
+// PSI drops to at most half of max_memory_psi, preventing boundary flapping.
+func DecideMemoryWithHysteresis(l Load, h config.Host, wasBlocked bool) Verdict {
 	if l.MemPSI > 0 {
-		if limit := h.EffectiveMaxMemoryPSI(); l.MemPSI > limit {
+		limit := h.EffectiveMaxMemoryPSI()
+		if l.MemPSI > limit {
 			return Verdict{
-				Reason: fmt.Sprintf("memory pressure is %.1f%% (limit %.0f%%)", l.MemPSI, limit),
+				Reason: fmt.Sprintf("memory pressure is %.1f%% (limit %g%%)", l.MemPSI, limit),
+				Cause:  "memory pressure",
+			}
+		}
+		if wasBlocked && l.MemPSI > limit*0.5 {
+			return Verdict{
+				Reason: fmt.Sprintf("memory pressure is %.1f%% (waiting for <= %g%% to resume)", l.MemPSI, limit*0.5),
 				Cause:  "memory pressure",
 			}
 		}
@@ -93,12 +108,29 @@ func DecideMemory(l Load, h config.Host) Verdict {
 			Cause: "low memory",
 		}
 	}
+	if wasBlocked {
+		margin := min(512*config.MiB, floor/4)
+		resumeAt := floor + margin
+		if margin > 0 && l.MemAvailable < int64(resumeAt) {
+			return Verdict{
+				Reason: fmt.Sprintf("only %s of memory is free (waiting for %s to resume)",
+					config.Size(l.MemAvailable).String(), resumeAt.String()),
+				Cause: "low memory",
+			}
+		}
+	}
 	return Verdict{Allow: true}
 }
 
 // Decide applies the host limits of the config to a measurement.
 func Decide(l Load, h config.Host) Verdict {
-	if v := DecideMemory(l, h); !v.Allow {
+	return DecideWithHysteresis(l, h, false)
+}
+
+// DecideWithHysteresis applies the host limits with optional memory-gate
+// reopen hysteresis.
+func DecideWithHysteresis(l Load, h config.Host, memBlocked bool) Verdict {
+	if v := DecideMemoryWithHysteresis(l, h, memBlocked); !v.Allow {
 		return v
 	}
 	if other := l.OtherCPUPercent(); other >= h.MaxCPUPercent {

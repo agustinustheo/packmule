@@ -797,26 +797,39 @@ pools:
 		t.Fatalf("closed gate report must have AcceptingWork=false and WarmIdleSlots=0, got %+v", rep)
 	}
 
-	// Memory recovers: HeartbeatOnly wakes and buildbox unpauses immediately.
-	m.Sampler = fixedLoad{hostload.Load{MemAvailable: int64(6 * config.GiB), MemPSI: 1.0}}
-	if !m.HeartbeatOnly(context.Background()) {
-		t.Fatal("HeartbeatOnly must wake immediately when available memory recovers")
-	}
+	// Hysteresis: rising to 3.2GiB (< 3GiB + 512MiB = 3.5GiB) keeps the gate closed.
+	m.Sampler = fixedLoad{hostload.Load{MemAvailable: int64(3200 * config.MiB), MemPSI: 1.0}}
 	now = now.Add(2 * time.Second)
+	if m.HeartbeatOnly(context.Background()) {
+		t.Fatal("HeartbeatOnly must not reopen below hysteresis margin (3.5GiB)")
+	}
+
+	// Rising to 6GiB still waits for the 15s steady dwell before reopening.
+	m.Sampler = fixedLoad{hostload.Load{MemAvailable: int64(6 * config.GiB), MemPSI: 1.0}}
+	now = now.Add(5 * time.Second)
+	if m.HeartbeatOnly(context.Background()) {
+		t.Fatal("HeartbeatOnly must not reopen before dwell time elapses")
+	}
+
+	// Once past dwell (15s steady above 3.5GiB), HeartbeatOnly wakes and buildbox unpauses.
+	now = now.Add(12 * time.Second)
+	if !m.HeartbeatOnly(context.Background()) {
+		t.Fatal("HeartbeatOnly must wake after dwell once memory stays above hysteresis margin")
+	}
 	if _, err := m.Pass(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	m.WaitIdle()
 	if fl.vms["packmule-build-1"].paused {
-		t.Fatal("build box must unpause immediately when memory recovers")
+		t.Fatal("build box must unpause immediately when memory recovers past dwell")
 	}
 
-	// PSI spikes above 5% while memory is plentiful: gate closes for memory pressure.
+	// PSI spikes above 5% while memory is plentiful: gate closes immediately.
 	m.Sampler = fixedLoad{hostload.Load{MemAvailable: int64(6 * config.GiB), MemPSI: 7.5}}
+	now = now.Add(2 * time.Second)
 	if !m.HeartbeatOnly(context.Background()) {
 		t.Fatal("HeartbeatOnly must wake immediately when PSI exceeds max_memory_psi")
 	}
-	now = now.Add(2 * time.Second)
 	if _, err := m.Pass(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -828,17 +841,64 @@ pools:
 		t.Fatalf("coordinator must report no capacity above max_memory_psi, got HTTP %d", code)
 	}
 
-	// PSI drops back to normal: HeartbeatOnly wakes immediately and buildbox unpauses.
-	m.Sampler = fixedLoad{hostload.Load{MemAvailable: int64(6 * config.GiB), MemPSI: 1.0}}
-	if !m.HeartbeatOnly(context.Background()) {
-		t.Fatal("HeartbeatOnly must wake immediately when memory pressure clears")
+	// PSI dropping only to 3.5% (> 5% * 0.5 = 2.5%) stays closed under hysteresis.
+	m.Sampler = fixedLoad{hostload.Load{MemAvailable: int64(6 * config.GiB), MemPSI: 3.5}}
+	now = now.Add(20 * time.Second)
+	if m.HeartbeatOnly(context.Background()) {
+		t.Fatal("HeartbeatOnly must not reopen while PSI > half max_memory_psi")
 	}
-	now = now.Add(2 * time.Second)
+
+	// PSI drops to 1% and stays steady for 15s: HeartbeatOnly wakes and buildbox unpauses.
+	m.Sampler = fixedLoad{hostload.Load{MemAvailable: int64(6 * config.GiB), MemPSI: 1.0}}
+	now = now.Add(16 * time.Second)
+	if !m.HeartbeatOnly(context.Background()) {
+		t.Fatal("HeartbeatOnly must wake after dwell once PSI stays <= half limit")
+	}
 	if _, err := m.Pass(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	m.WaitIdle()
 	if fl.vms["packmule-build-1"].paused {
 		t.Fatal("build box must unpause immediately when admission gate reopens")
+	}
+
+	// slots_when_active interaction: when owner is active (UserActive=true),
+	// pools with slots_when_active still take work. A memory dip must STILL
+	// wake HeartbeatOnly and pause build boxes immediately.
+	m.Cfg.Host.IdleSeconds = 600
+	m.Cfg.Pools[0].SlotsWhenActive = 1
+	m.Cfg.Pools[1].SlotsWhenActive = 1
+	m.Sampler = fixedLoad{hostload.Load{MemAvailable: int64(6 * config.GiB), MemPSI: 1.0, UserIdle: time.Second, IdleKnown: true}}
+	now = now.Add(2 * time.Second)
+	if _, err := m.Pass(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	m.WaitIdle()
+	if fl.vms["packmule-build-1"].paused {
+		t.Fatal("build box with slots_when_active should stay unpaused on user activity alone")
+	}
+	m.Sampler = fixedLoad{hostload.Load{MemAvailable: int64(2500 * config.MiB), MemPSI: 1.0, UserIdle: time.Second, IdleKnown: true}}
+	now = now.Add(2 * time.Second)
+	if !m.HeartbeatOnly(context.Background()) {
+		t.Fatal("HeartbeatOnly must wake on low memory even while owner is active (slots_when_active)")
+	}
+	if _, err := m.Pass(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	m.WaitIdle()
+	if !fl.vms["packmule-build-1"].paused || fl.vms["packmule-build-1"].pauseReason != "low memory" {
+		t.Fatalf("build box with slots_when_active must pause on low memory: paused=%v reason=%q", fl.vms["packmule-build-1"].paused, fl.vms["packmule-build-1"].pauseReason)
+	}
+	m.Sampler = fixedLoad{hostload.Load{MemAvailable: int64(6 * config.GiB), MemPSI: 1.0, UserIdle: time.Second, IdleKnown: true}}
+	now = now.Add(16 * time.Second)
+	if !m.HeartbeatOnly(context.Background()) {
+		t.Fatal("HeartbeatOnly must wake after dwell to restore slots_when_active")
+	}
+	if _, err := m.Pass(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	m.WaitIdle()
+	if fl.vms["packmule-build-1"].paused {
+		t.Fatal("build box with slots_when_active must unpause when memory recovers")
 	}
 }

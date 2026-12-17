@@ -76,4 +76,12 @@ func TestStatusMemoryLine(t *testing.T) {
 	if want := "Memory: 4.3GiB available of 16GiB (reserve 2GiB), packmule VMs 4GiB of 4GiB max, pressure 9%."; got != want {
 		t.Errorf("memoryLine = %q, want %q", got, want)
 	}
+	got2 := memoryLine(&fleet.MemoryReport{
+		Total: 16 * int64(config.GiB), Available: 4 * int64(config.GiB),
+		Reserve: 2 * int64(config.GiB), MinAvailable: 3 * int64(config.GiB),
+		VMs: 4 * int64(config.GiB), PSI: 2, MaxPSI: 2.5,
+	})
+	if want := "Memory: 4GiB available of 16GiB (reserve 2GiB, job floor 3GiB), packmule VMs 4GiB, pressure 2% (limit 2.5%)."; got2 != want {
+		t.Errorf("memoryLine(floor+psi) = %q, want %q", got2, want)
+	}
 }

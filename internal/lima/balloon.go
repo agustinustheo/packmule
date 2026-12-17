@@ -5,11 +5,13 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 )
 
 var (
 	balloonProbeOnce sync.Once
 	balloonSupported bool
+	balloonDisabled  atomic.Bool
 )
 
 // qemuArchName maps Go's GOARCH to QEMU's binary and Lima env-var suffix.
@@ -62,4 +64,25 @@ func qemuBalloonEnv(goos, goarch string, getenv func(string) string, supported f
 		return ""
 	}
 	return envKey + "=qemu-system-" + arch + " -device virtio-balloon-pci,id=packmule-balloon,free-page-reporting=on"
+}
+
+// isBalloonStartError reports whether a limactl start error looks like QEMU or
+// Lima rejecting the injected virtio-balloon-pci device or QEMU_SYSTEM_* value.
+func isBalloonStartError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	for _, needle := range []string{
+		"virtio-balloon",
+		"packmule-balloon",
+		"free-page-reporting",
+		"only one balloon",
+		"qemu_system_",
+	} {
+		if strings.Contains(msg, needle) {
+			return true
+		}
+	}
+	return false
 }

@@ -104,19 +104,28 @@ func (q *QMP) run(cmd string, args any, out any) error {
 	}
 }
 
-// HasBalloon reports whether the VM has an active virtio-balloon device.
+// HasBalloon reports whether the VM has an active virtio-balloon device with
+// free-page-reporting enabled (checked via QOM when the packmule-balloon device
+// is present).
 func (q *QMP) HasBalloon() (bool, error) {
 	var info struct {
 		Actual int64 `json:"actual"`
 	}
 	err := q.run("query-balloon", nil, &info)
-	if err == nil {
-		return true, nil
+	if err != nil {
+		if qe, ok := err.(*qmpError); ok && (qe.Class == "DeviceNotActive" || strings.Contains(qe.Desc, "No balloon")) {
+			return false, nil
+		}
+		return false, err
 	}
-	if qe, ok := err.(*qmpError); ok && (qe.Class == "DeviceNotActive" || strings.Contains(qe.Desc, "No balloon")) {
-		return false, nil
+	var fpr bool
+	if err := q.run("qom-get", map[string]any{
+		"path":     "/machine/peripheral/packmule-balloon",
+		"property": "free-page-reporting",
+	}, &fpr); err == nil {
+		return fpr, nil
 	}
-	return false, err
+	return true, nil
 }
 
 // Drives lists the writable disks and their caps. Read-only media such as

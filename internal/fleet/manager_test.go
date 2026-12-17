@@ -45,8 +45,9 @@ type fakeVM struct {
 	jobs        int
 	// mute makes the guest not answer, as during a boot.
 	mute    bool
-	disk    lima.DiskState
-	balloon bool
+	disk         lima.DiskState
+	balloon      bool
+	guestBalloon bool
 }
 
 type fakeLima struct {
@@ -324,9 +325,9 @@ func (f *fakeLima) Shell(ctx context.Context, name string, stdin io.Reader, args
 	case cmd == "sudo "+guest.GuestPath+" drop-caches":
 		f.record("drop-caches " + name)
 		return []byte("dropped\n"), nil
-	case cmd == "sudo "+guest.GuestPath+" drop-caches --no-sync":
-		f.record("drop-caches-nosync " + name)
-		return []byte("dropped\n"), nil
+	case cmd == "sudo "+guest.GuestPath+" drop-caches --busy":
+		f.record("drop-caches-busy " + name)
+		return []byte("reclaimed\n"), nil
 	case cmd == "sudo "+guest.GuestPath+" version":
 		f.record("version " + name)
 		return []byte(guest.Version + "\n"), nil
@@ -352,7 +353,7 @@ func (f *fakeLima) Shell(ctx context.Context, name string, stdin io.Reader, args
 		return []byte("configured\n"), nil
 	case cmd == "sudo "+guest.GuestPath+" status":
 		var b strings.Builder
-		fmt.Fprintf(&b, "kind=%s slots=%d paused=%s ready=1 runner_version=2.330.0 version=%s settings=%s\n", vm.kind, vm.nslots, b01(vm.paused), guest.Version, vm.settings)
+		fmt.Fprintf(&b, "kind=%s slots=%d paused=%s ready=1 runner_version=2.330.0 version=%s settings=%s balloon=%s\n", vm.kind, vm.nslots, b01(vm.paused), guest.Version, vm.settings, b01(vm.guestBalloon))
 		if vm.kind == "buildbox" {
 			fmt.Fprintf(&b, "jobs=%d\n", vm.jobs)
 		} else {
@@ -1588,10 +1589,13 @@ pools:
 	}
 }
 
-// Linux QEMU VMs with an active virtio-balloon device drop guest page cache
-// once idle (and again only if RSS grows), and busy VMs drop clean caches
-// (--no-sync) when host available memory falls below the reclaim threshold.
-// VMs without a balloon device are left alone.
+// Linux QEMU VMs with both a host virtio-balloon device and guest
+// VIRTIO_BALLOON_F_REPORTING drop page cache after 5m idle when host memory is
+// ample (or 1m when tight), re-drop only when RSS grows by >= 128MiB (never
+// looping on flat RSS even under tight host memory), and run gentle --busy
+// reclaim only when host memory is below the job floor (backing off from 2m to
+// 5m when RSS does not fall). VMs without both host and guest balloon are left
+// alone, and Busy() reports true while a background reclaim is running.
 func TestManagerReclaimsGuestPageCache(t *testing.T) {
 	m, fl, _, _ := newManager(t, `
 host:
@@ -1619,32 +1623,58 @@ pools:
 
 	// Without balloon, idle VM never drops caches.
 	fl.calls = nil
-	now = now.Add(2 * time.Minute)
+	now = now.Add(6 * time.Minute)
 	pass(t, m)
 	if strings.Contains(strings.Join(fl.calls, "|"), "drop-caches") {
 		t.Fatalf("VM without balloon must not drop caches: %v", fl.calls)
 	}
 
-	// Simulate restart with active virtio-balloon device (new PID).
+	// Host QEMU balloon present, but guest driver has not negotiated reporting:
+	// still must not drop caches.
 	vm.inst.DriverPID = 4243
 	vm.balloon = true
+	vm.guestBalloon = false
+	fl.calls = nil
+	now = now.Add(6 * time.Minute)
+	pass(t, m)
+	if strings.Contains(strings.Join(fl.calls, "|"), "drop-caches") {
+		t.Fatalf("VM without guest virtio_balloon reporting must not drop caches: %v", fl.calls)
+	}
+
+	// Enable guest virtio_balloon reporting: reset idle clock via a short job.
+	vm.guestBalloon = true
+	vm.jobs = 1
+	pass(t, m)
+	vm.jobs = 0
+	pass(t, m)
+
+	// With ample host memory (8GiB), 2m idle must NOT drop warm caches (waits 5m).
 	fl.calls = nil
 	now = now.Add(2 * time.Minute)
 	pass(t, m)
-	if !strings.Contains(strings.Join(fl.calls, "|"), "drop-caches packmule-build-1") {
-		t.Fatalf("idle balloon VM should drop caches with sync, got: %v", fl.calls)
+	if strings.Contains(strings.Join(fl.calls, "|"), "drop-caches") {
+		t.Fatalf("idle VM on ample host must keep warm caches at 2m: %v", fl.calls)
 	}
 
-	// Post-reclaim RSS settles to 700MiB; subsequent idle passes with flat RSS
-	// do not keep dropping caches every minute.
+	// At 6m idle with ample memory, idle VM drops caches once.
+	fl.calls = nil
+	now = now.Add(4 * time.Minute)
+	pass(t, m)
+	if !strings.Contains(strings.Join(fl.calls, "|"), "drop-caches packmule-build-1") {
+		t.Fatalf("idle balloon VM should drop caches after 5m, got: %v", fl.calls)
+	}
+
+	// Post-reclaim RSS settles to 700MiB; even if host memory becomes tight
+	// (3.5GiB < 4GiB ReclaimThreshold), flat RSS must NOT loop drop-caches.
 	currentRSS = int64(700 * config.MiB)
+	m.Sampler = fixedLoad{hostload.Load{MemAvailable: int64(3500 * config.MiB), MemPSI: 0}}
 	fl.calls = nil
 	now = now.Add(30 * time.Second)
 	pass(t, m) // records settled RSS baseline
 	now = now.Add(2 * time.Minute)
 	pass(t, m)
 	if strings.Contains(strings.Join(fl.calls, "|"), "drop-caches") {
-		t.Fatalf("idle VM with flat RSS must not drop caches repeatedly: %v", fl.calls)
+		t.Fatalf("idle VM with flat RSS must not loop drop-caches under lowHostMem: %v", fl.calls)
 	}
 
 	// If idle VM RSS grows by >= 128MiB, drop caches again.
@@ -1656,28 +1686,47 @@ pools:
 		t.Fatalf("idle VM whose RSS grew must drop caches again, got: %v", fl.calls)
 	}
 
-	// Busy VM with ample host memory does NOT drop caches.
+	// Busy VM above JobMemoryFloor (3.5GiB > 3GiB) does NOT drop caches.
 	vm.jobs = 1
+	currentRSS = int64(2 * config.GiB)
 	fl.calls = nil
-	now = now.Add(2 * time.Minute)
+	now = now.Add(3 * time.Minute)
 	pass(t, m)
 	if strings.Contains(strings.Join(fl.calls, "|"), "drop-caches") {
-		t.Fatalf("busy VM with ample host memory must not drop caches: %v", fl.calls)
+		t.Fatalf("busy VM above job memory floor must not drop caches: %v", fl.calls)
 	}
 
-	// Busy VM when host drops below ReclaimThreshold (3GiB + 1GiB = 4GiB)
-	// drops clean page cache with --no-sync, respecting the 1-minute cooldown.
-	m.Sampler = fixedLoad{hostload.Load{MemAvailable: int64(3500 * config.MiB), MemPSI: 0}}
+	// Busy VM below JobMemoryFloor (2.5GiB < 3GiB) runs gentle --busy reclaim.
+	m.Sampler = fixedLoad{hostload.Load{MemAvailable: int64(2500 * config.MiB), MemPSI: 0}}
 	fl.calls = nil
-	now = now.Add(2 * time.Minute)
+	now = now.Add(3 * time.Minute)
 	pass(t, m)
-	if !strings.Contains(strings.Join(fl.calls, "|"), "drop-caches-nosync packmule-build-1") {
-		t.Fatalf("busy VM below reclaim threshold must drop clean caches (--no-sync), got: %v", fl.calls)
+	if !strings.Contains(strings.Join(fl.calls, "|"), "drop-caches-busy packmule-build-1") {
+		t.Fatalf("busy VM below job floor must run --busy reclaim, got: %v", fl.calls)
 	}
+
+	// If RSS did not shrink by >= 64MiB (anonymous memory pressure), busy reclaim
+	// backs off from 2m to 5m instead of thrashing every 2m.
 	fl.calls = nil
-	now = now.Add(30 * time.Second)
+	now = now.Add(3 * time.Minute)
 	pass(t, m)
 	if strings.Contains(strings.Join(fl.calls, "|"), "drop-caches") {
-		t.Fatalf("reclaim cooldown must prevent re-dropping within 1m, got: %v", fl.calls)
+		t.Fatalf("busy reclaim must back off to 5m when RSS did not drop, got: %v", fl.calls)
 	}
+	now = now.Add(3 * time.Minute) // 6m total since last busy reclaim
+	pass(t, m)
+	if !strings.Contains(strings.Join(fl.calls, "|"), "drop-caches-busy packmule-build-1") {
+		t.Fatalf("busy reclaim should retry after 5m backoff, got: %v", fl.calls)
+	}
+
+	// Busy() must include active background reclaims so hot-reload waits.
+	m.mu.Lock()
+	m.reclaiming["packmule-build-1"] = true
+	m.mu.Unlock()
+	if !m.Busy() {
+		t.Fatal("Manager.Busy() must report true while reclaiming is active")
+	}
+	m.mu.Lock()
+	delete(m.reclaiming, "packmule-build-1")
+	m.mu.Unlock()
 }

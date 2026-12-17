@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/url"
 	"os"
@@ -582,8 +583,11 @@ func (c *Config) Validate() error {
 	if c.Host.MaxCPUPercent < 0 || c.Host.MaxCPUPercent > 100 {
 		add("host.max_cpu_percent must be between 0 and 100")
 	}
-	if c.Host.MaxMemoryPSI < 0 || c.Host.MaxMemoryPSI > 100 {
+	if math.IsNaN(c.Host.MaxMemoryPSI) || math.IsInf(c.Host.MaxMemoryPSI, 0) || c.Host.MaxMemoryPSI < 0 || c.Host.MaxMemoryPSI > 100 {
 		add("host.max_memory_psi must be between 0 and 100")
+	}
+	if c.Host.MinAvailableMemory > 0 && c.Host.MinAvailableMemory < c.Host.ReserveMemory {
+		add("host.min_available_memory must be at least host.reserve_memory")
 	}
 	if c.Host.IdleSeconds < 0 {
 		add("host.idle_seconds must not be negative")
@@ -901,10 +905,24 @@ func (h Host) EffectiveMaxMemoryPSI() float64 {
 }
 
 // ReclaimThreshold returns the host available memory threshold below which
-// packmule drops clean guest page cache on all running QEMU VMs (1 GiB above
-// the job admission floor).
+// idle QEMU VMs shorten their guest page-cache reclaim delay (1 GiB above the
+// job admission floor).
 func (h Host) ReclaimThreshold() Size {
 	return h.JobMemoryFloor() + 1*GiB
+}
+
+// HasIOPSCaps reports whether the host or any pool sets read_iops or write_iops.
+func (c *Config) HasIOPSCaps() bool {
+	if len(c.Pools) == 0 {
+		return c.Host.DiskIO.ReadIOPS > 0 || c.Host.DiskIO.WriteIOPS > 0
+	}
+	for i := range c.Pools {
+		d := c.PoolDiskIO(&c.Pools[i])
+		if d.ReadIOPS > 0 || d.WriteIOPS > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // ValidHostName reports whether s is a valid Packmule host name.

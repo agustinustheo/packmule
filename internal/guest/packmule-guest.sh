@@ -57,9 +57,19 @@ cmd_status() {
   k=$(kind)
   [[ -f $etc/paused ]] && paused=1
   [[ -f /run/packmule/ready ]] && ready=1
-  printf 'kind=%s slots=%s paused=%s ready=%s runner_version=%s version=%s settings=%s\n' "$k" "$slots" "$paused" "$ready" \
+  local balloon=0 f feat
+  for f in /sys/bus/virtio/drivers/virtio_balloon/virtio*/features; do
+    if [[ -r $f ]]; then
+      feat=$(<"$f")
+      if [[ ${feat:5:1} == 1 ]]; then
+        balloon=1
+        break
+      fi
+    fi
+  done
+  printf 'kind=%s slots=%s paused=%s ready=%s runner_version=%s version=%s settings=%s balloon=%s\n' "$k" "$slots" "$paused" "$ready" \
     "$(cat "$dist/version" 2>/dev/null || printf 'none')" '@VERSION@' \
-    "$(tr -dc '0-9a-f' < "$etc/settings" 2>/dev/null || printf 'none')"
+    "$(tr -dc '0-9a-f' < "$etc/settings" 2>/dev/null || printf 'none')" "$balloon"
   if [[ $k == buildbox ]]; then
     printf 'jobs=%s\n' "$(builder_jobs)"
     return 0
@@ -383,9 +393,22 @@ cmd_runner_update() {
   printf 'updated\n'
 }
 
+# drop-caches releases clean guest page cache so virtio-balloon free page
+# reporting returns unused RAM to the host. Never runs sync, because flushing
+# dirty pages on a slow or bandwidth-capped disk can exceed the host timeout.
+# With --busy, uses proactive LRU reclaim (512 MiB of coldest pages) via
+# /sys/fs/cgroup/memory.reclaim when available, falling back to page cache only
+# (1) so active dentries and inodes stay warm. Without --busy (idle VMs), drops
+# page cache and reclaimable slabs (3).
 cmd_drop_caches() {
-  if [[ ${1:-} != --no-sync ]]; then
-    sync
+  if [[ ${1:-} == --busy ]]; then
+    if [[ -w /sys/fs/cgroup/memory.reclaim ]]; then
+      printf '536870912\n' > /sys/fs/cgroup/memory.reclaim 2>/dev/null || true
+    else
+      printf '1\n' > /proc/sys/vm/drop_caches
+    fi
+    printf 'reclaimed\n'
+    return 0
   fi
   printf '3\n' > /proc/sys/vm/drop_caches
   printf 'dropped\n'

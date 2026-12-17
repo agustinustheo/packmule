@@ -113,13 +113,13 @@ type Limactl struct {
 var _ Driver = (*Limactl)(nil)
 
 func (l *Limactl) cmd(ctx context.Context, args ...string) *exec.Cmd {
+	return l.cmdWithEnv(ctx, nil, args...)
+}
+
+func (l *Limactl) cmdWithEnv(ctx context.Context, extraEnv []string, args ...string) *exec.Cmd {
 	c := exec.CommandContext(ctx, l.Path, args...)
 	env := append(os.Environ(), "LIMA_HOME="+l.Home, "LIMA_SHELLENV_BLOCK=*")
-	if len(args) > 0 && args[0] == "start" {
-		if kv := qemuBalloonEnv(runtime.GOOS, runtime.GOARCH, os.Getenv, QEMUBalloonSupported); kv != "" {
-			env = append(env, kv)
-		}
-	}
+	env = append(env, extraEnv...)
 	c.Env = env
 	c.Dir = os.TempDir()
 	return c
@@ -137,7 +137,11 @@ func (l *Limactl) logw() io.Writer {
 var waitDelay = 5 * time.Second
 
 func (l *Limactl) run(ctx context.Context, what string, args ...string) error {
-	c := l.cmd(ctx, args...)
+	return l.runWithEnv(ctx, nil, what, args...)
+}
+
+func (l *Limactl) runWithEnv(ctx context.Context, extraEnv []string, what string, args ...string) error {
+	c := l.cmdWithEnv(ctx, extraEnv, args...)
 	var tail tailBuffer
 	w := io.MultiWriter(l.logw(), &tail)
 	c.Stdout, c.Stderr = w, w
@@ -317,7 +321,19 @@ func (l *Limactl) Start(ctx context.Context, name string) error {
 		}
 		boot <- line
 	}()
-	err := l.run(sctx, "starting VM "+name, append(args, name)...)
+	var extraEnv []string
+	if !balloonDisabled.Load() {
+		if kv := qemuBalloonEnv(runtime.GOOS, runtime.GOARCH, os.Getenv, QEMUBalloonSupported); kv != "" {
+			extraEnv = []string{kv}
+		}
+	}
+	startArgs := append(args, name)
+	err := l.runWithEnv(sctx, extraEnv, "starting VM "+name, startArgs...)
+	if err != nil && len(extraEnv) > 0 && ctx.Err() == nil && isBalloonStartError(err) {
+		balloonDisabled.Store(true)
+		fmt.Fprintf(l.logw(), "packmule: starting %s with virtio-balloon failed (%v); retrying without virtio-balloon injection\n", name, err)
+		err = l.runWithEnv(sctx, nil, "starting VM "+name, startArgs...)
+	}
 	cancel()
 	// A start that ended well wins over a marker seen at the same time.
 	if line := <-boot; line != "" && err != nil {

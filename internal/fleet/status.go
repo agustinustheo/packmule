@@ -98,11 +98,15 @@ func (m *Manager) Status(ctx context.Context) (*Report, error) {
 	} else {
 		rep.Verdict = hostload.Decide(load, m.Cfg.Host)
 		running, _, _ := m.vmMemory(insts)
+		maxPSI := m.Cfg.Host.MaxMemoryPSI
+		if load.MemPSI >= 0 {
+			maxPSI = m.Cfg.Host.EffectiveMaxMemoryPSI()
+		}
 		rep.Memory = &MemoryReport{
 			Total: load.MemTotal, Available: load.MemAvailable, Reserve: int64(m.Cfg.Host.ReserveMemory),
 			MinAvailable: int64(m.Cfg.Host.MinAvailableMemory),
 			VMs:          running, Budget: int64(m.Cfg.Host.MaxVMMemory),
-			Pressure: load.MemPressure, PSI: load.MemPSI, MaxPSI: m.Cfg.Host.MaxMemoryPSI,
+			Pressure: load.MemPressure, PSI: load.MemPSI, MaxPSI: maxPSI,
 			Other: hostload.OtherVMs("/proc", m.Cfg.Lima.Home),
 		}
 	}

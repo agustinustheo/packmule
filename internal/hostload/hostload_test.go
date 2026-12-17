@@ -176,4 +176,33 @@ func TestDecideConfigurableMemoryThresholds(t *testing.T) {
 	if v := Decide(Load{MemAvailable: int64(8 * config.GiB), MemPSI: -1, MemPressure: "warning"}, h); v.Allow || v.Cause != "memory pressure" {
 		t.Fatalf("macOS warning pressure must block: %+v", v)
 	}
+	// Fractional PSI limit formats cleanly without rounding to 0%.
+	h.MaxMemoryPSI = 0.5
+	if v := Decide(Load{MemAvailable: int64(8 * config.GiB), MemPSI: 0.8}, h); v.Allow || !strings.Contains(v.Reason, "limit 0.5%") {
+		t.Fatalf("fractional PSI limit: %+v", v)
+	}
+}
+
+func TestDecideMemoryWithHysteresis(t *testing.T) {
+	h := config.Host{
+		ReserveMemory:      2 * config.GiB,
+		MinAvailableMemory: 3 * config.GiB,
+		MaxMemoryPSI:       10,
+	}
+	// Not blocked: 3.1GiB and 8% PSI are allowed.
+	if v := DecideMemoryWithHysteresis(Load{MemAvailable: int64(3100 * config.MiB), MemPSI: 8}, h, false); !v.Allow {
+		t.Fatalf("open gate should allow above floor and below limit: %+v", v)
+	}
+	// Blocked: 3.2GiB (< 3GiB + 512MiB = 3.5GiB) stays blocked.
+	if v := DecideMemoryWithHysteresis(Load{MemAvailable: int64(3200 * config.MiB), MemPSI: 1}, h, true); v.Allow || v.Cause != "low memory" {
+		t.Fatalf("closed gate must require 512MiB reopen margin: %+v", v)
+	}
+	// Blocked: 6% PSI (> 10% * 0.5 = 5%) stays blocked even with 6GiB free.
+	if v := DecideMemoryWithHysteresis(Load{MemAvailable: int64(6 * config.GiB), MemPSI: 6}, h, true); v.Allow || v.Cause != "memory pressure" {
+		t.Fatalf("closed gate must require PSI <= half limit: %+v", v)
+	}
+	// Blocked: 3.5GiB free and 5% PSI reopens.
+	if v := DecideMemoryWithHysteresis(Load{MemAvailable: int64(3584 * config.MiB), MemPSI: 5}, h, true); !v.Allow {
+		t.Fatalf("past both hysteresis margins should reopen: %+v", v)
+	}
 }

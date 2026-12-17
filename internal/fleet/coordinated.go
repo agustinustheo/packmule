@@ -96,20 +96,32 @@ func (m *Manager) HeartbeatOnly(ctx context.Context) bool {
 		return false
 	}
 	// Check live host memory and pressure before posting cached capacity: if
-	// the admission gate just closed or reopened, run a full Pass immediately
-	// so the coordinator and build boxes react within one heartbeat tick.
+	// the admission gate just closed or stayed past its reopen hysteresis
+	// margin for memReopenDwell, run a full Pass immediately so the coordinator
+	// and build boxes react within one heartbeat tick.
 	if ms, ok := m.Sampler.(hostload.MemorySampler); ok {
 		if load, err := ms.SampleMemory(ctx); err == nil {
-			mv := hostload.DecideMemory(load, m.Cfg.Host)
+			now := m.Now()
 			m.mu.Lock()
 			last := m.lastVerdict
+			memBlocked := m.memBlocked
+			memLastBadAt := m.memLastBadAt
 			m.mu.Unlock()
 			if last != nil {
-				if last.Allow && !mv.Allow {
-					return true
-				}
-				if !last.Allow && (last.Cause == "low memory" || last.Cause == "memory pressure") && mv.Allow {
-					return true
+				if memBlocked {
+					mv := hostload.DecideMemoryWithHysteresis(load, m.Cfg.Host, true)
+					if !mv.Allow {
+						m.mu.Lock()
+						m.memLastBadAt = now
+						m.memLastCause = mv.Cause
+						m.mu.Unlock()
+					} else if now.Sub(memLastBadAt) >= memReopenDwell {
+						return true
+					}
+				} else if last.Allow || last.UserActive {
+					if mv := hostload.DecideMemory(load, m.Cfg.Host); !mv.Allow {
+						return true
+					}
 				}
 			}
 		}
@@ -222,6 +234,7 @@ func (m *Manager) passCoordinatedPools(ctx context.Context, inputs []coordPoolIn
 		}
 		startedAny := m.provisionPendingReservations(ctx, cs, acted, plan, cs.verdict)
 		m.cleanSlots(ctx, cs, acted)
+		m.reclaimPoolMemory(ctx, cs.views, insts, planActed(plan))
 		// The planner charged the memory of the VMs it starts: the next
 		// reports must count them as starting, not as cold VMs again.
 		for i := range cs.views {

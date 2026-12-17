@@ -10,9 +10,9 @@ packmule checks three host limits before accepting new work:
 - **CPU:** host CPU outside packmule VMs below `host.max_cpu_percent`.
 - **Activity (macOS):** when `host.idle_seconds > 0`, keyboard/mouse input and display-awake apps (video, calls) reset the idle timer.
 
-While busy, no new work starts (unless `slots_when_active` applies), coordinated pools report no free capacity, standalone runner pools drain idle listeners, build boxes reject jobs, and running jobs finish. On coordinated hosts, the agent checks memory and pressure every 2 seconds so both coordinator capacity and build boxes pause right away. When no build box is free, `packmule run` prints the cause per box (`memory pressure`, `low memory`, `high CPU use`, `the owner uses it`, `idle time unknown`, or `load unknown`).
+While busy, no new work starts (unless `slots_when_active` applies), coordinated pools report no free capacity, build boxes reject jobs, and running jobs finish. Standalone runner pools also drain idle listeners on low memory or memory pressure. On coordinated hosts, the agent checks memory and pressure every 2 seconds so both coordinator capacity and build boxes pause right away. Once closed for memory or pressure, the gate reopens only after memory stays at least 512 MiB above `min_available_memory` and PSI stays at or below half of `max_memory_psi` for 15 seconds. When no build box is free, `packmule run` prints the cause per box (`memory pressure`, `low memory`, `high CPU use`, `the owner uses it`, `idle time unknown`, or `load unknown`).
 
-With `host.stop_vms_when_busy: true`, idle VMs stop (or delete with `recycle: vm`). Low memory or high CPU stops them right away; user activity waits for 5 minutes of sustained use, so a stray key press will not stop VMs.
+With `host.stop_vms_when_busy: true`, idle VMs stop (or delete with `recycle: vm`). Low memory or high CPU stops them right away; user activity waits for 5 minutes of sustained use, so a stray key press will not stop VMs. Avoid combining `stop_vms_when_busy: true` with a high `min_available_memory` on `vms.min >= 1` pools, or stopping an idle VM can free enough RAM to start it back up.
 
 ## Fewer jobs while you work
 
@@ -31,11 +31,11 @@ New jobs use only slots `1..slots_when_active` per VM. Extra build box requests 
 VMs can grow up to their configured `memory`, so packmule separates starting new VMs from admitting individual jobs:
 
 - `host.reserve_memory` (default `2GiB`): a new VM starts only if the reserve stays free after its configured `memory` and any unallocated memory of running QEMU VMs. On macOS `vz`, packmule cannot inspect live VM RSS, so set `max_vm_memory` as the hard cap.
-- `host.min_available_memory` (default `host.reserve_memory`): no new runner or build-box job starts while available host memory is below this floor. Set this higher than `reserve_memory` when a tight host can fit its VMs at boot but should stop taking jobs earlier.
+- `host.min_available_memory` (default `host.reserve_memory`): no new runner or build-box job starts while available host memory is below this floor (must be at least `reserve_memory`). Set this higher than `reserve_memory` when a tight host can fit its VMs at boot but should stop taking jobs earlier.
 - `host.max_memory_psi` (Linux only, default `10`): no new job starts while Linux memory PSI `some avg10` is above this percentage (for example `5` on a memory-tight host).
 - `host.max_vm_memory` (default `0`, unlimited): total configured `memory` across all running packmule VMs. Pools that do not fit wait and log why. Coordinated pools mark those slots unavailable and report the reason in `/v1/status` and `full` replies. If two pools race for the same memory, the losing reservation fails immediately so the router overflows or retries.
 
-On Linux QEMU (QEMU 5.1+), packmule starts each VM with `virtio-balloon-pci` and `free-page-reporting=on` unless you set `QEMU_SYSTEM_<ARCH>` yourself. The agent drops guest page cache on idle balloon VMs after 1 minute. When host memory falls within 1 GiB of `min_available_memory` or memory pressure hits the limit, it also drops clean caches without `sync` on busy balloon VMs. QEMU then returns unused pages to the host instead of keeping peak RSS. Restart existing Linux VMs once after upgrading so they attach the balloon device.
+On Linux QEMU (QEMU 5.1+), packmule starts each VM with `virtio-balloon-pci` and `free-page-reporting=on` unless you set `QEMU_SYSTEM_<ARCH>` yourself. When both QEMU and the guest `virtio_balloon` driver support free page reporting, the agent reclaims guest page cache without `sync`. Idle balloon VMs drop caches after 5 minutes (or 1 minute when host memory is within 1 GiB of `min_available_memory`), and again only if QEMU RSS grows by 128 MiB. Busy balloon VMs run gentle LRU reclaim (512 MiB via cgroup `memory.reclaim`, or page cache only) only below `min_available_memory` or above `max_memory_psi`. If QEMU RSS does not shrink, busy reclaim backs off to every 5 minutes. After upgrading, stop existing Linux VMs (`packmule down` or `limactl stop`) and let `packmule agent` or `packmule up` start them so QEMU attaches the balloon device; do not start them with plain `limactl start`.
 
 External VMs (like Incus) count only through available memory. On Linux, `packmule status` and `packmule doctor` list them, and `doctor` suggests a `max_vm_memory` that fits alongside them and the reserve.
 
@@ -54,7 +54,7 @@ Bandwidth and IOPS caps apply **per VM** via QEMU (Linux always; macOS only with
 
 `priority` (Linux only: `low` or `idle`) lowers VM read and flushed-write `ioprio` (use write caps for cached writes). `low` requires BFQ; `idle` also works with `mq-deadline` (Linux 5.14+). Under BFQ with the cgroup `io` controller enabled, sibling cgroups compete by `IOWeight` first (`user.slice` vs `system.slice`, or `packmule-agent.service` under `Delegate=io`), while caps always protect every process.
 
-On Linux with `disk_io` set, `packmule doctor` flags missing BFQ, disk swap without zram, dirty-page limits above 512 MiB, and uncapped external QEMU VMs. `packmule status` shows active limits in `DISK` and Linux I/O pressure (`/proc/pressure/io`).
+On Linux with `disk_io` set, `packmule doctor` flags IOPS caps, missing BFQ, disk swap without zram, dirty-page limits above 512 MiB, and uncapped external QEMU VMs. `packmule status` shows active limits in `DISK` and Linux I/O pressure (`/proc/pressure/io`).
 
 ## AirDrop and macOS sharing
 

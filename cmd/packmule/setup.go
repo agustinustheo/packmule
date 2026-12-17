@@ -370,6 +370,9 @@ func diskChecks(cfg *config.Config, add func(bool, string, ...any), warn func(st
 	if !capped && priority == "normal" {
 		return
 	}
+	if cfg.HasIOPSCaps() {
+		warn("disk caps: read_iops or write_iops caps are set. Small-file workloads such as pnpm install and Docker builds slow down sharply under IOPS caps; prefer read_bandwidth and write_bandwidth instead")
+	}
 	if capped && runtime.GOOS == "darwin" && cfg.Lima.VMType != "qemu" {
 		warn("disk caps: VMs on vz have no QEMU monitor, so packmule cannot cap their disks. Set lima.vm_type: qemu; VMs made after that get the caps")
 	}

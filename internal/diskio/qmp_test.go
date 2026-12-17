@@ -14,10 +14,11 @@ import (
 // fakeQEMU answers QMP like QEMU with a writable disk, a read-only cloud-init
 // disk, an empty drive and a drive without a name.
 type fakeQEMU struct {
-	mu      sync.Mutex
-	limits  map[string]Limits
-	calls   []map[string]any
-	balloon bool
+	mu           sync.Mutex
+	limits       map[string]Limits
+	calls        []map[string]any
+	balloon      bool
+	qomReporting *bool // nil: packmule-balloon QOM path absent
 }
 
 func (f *fakeQEMU) serve(t *testing.T) string {
@@ -83,6 +84,12 @@ func (f *fakeQEMU) conn(c net.Conn) {
 			} else {
 				enc.Encode(map[string]any{"error": map[string]any{"class": "DeviceNotActive", "desc": "No balloon device has been activated"}})
 			}
+		case "qom-get":
+			if f.qomReporting != nil {
+				enc.Encode(map[string]any{"return": *f.qomReporting})
+			} else {
+				enc.Encode(map[string]any{"error": map[string]any{"class": "DeviceNotFound", "desc": "Device 'packmule-balloon' not found"}})
+			}
 		default:
 			enc.Encode(map[string]any{"error": map[string]any{"class": "CommandNotFound", "desc": "unknown"}})
 		}
@@ -146,6 +153,20 @@ func TestQMPHasBalloon(t *testing.T) {
 	f.balloon = true
 	f.mu.Unlock()
 	if has, err := q.HasBalloon(); err != nil || !has {
-		t.Fatalf("with balloon: got %v, %v", has, err)
+		t.Fatalf("with balloon (custom id): got %v, %v", has, err)
+	}
+	fprOff := false
+	f.mu.Lock()
+	f.qomReporting = &fprOff
+	f.mu.Unlock()
+	if has, err := q.HasBalloon(); err != nil || has {
+		t.Fatalf("packmule-balloon with free-page-reporting=false must return false: got %v, %v", has, err)
+	}
+	fprOn := true
+	f.mu.Lock()
+	f.qomReporting = &fprOn
+	f.mu.Unlock()
+	if has, err := q.HasBalloon(); err != nil || !has {
+		t.Fatalf("packmule-balloon with free-page-reporting=true must return true: got %v, %v", has, err)
 	}
 }

@@ -14,8 +14,11 @@ import (
 // Tunable intervals for guest page-cache reclaim on QEMU VMs with virtio-balloon.
 // Tests lower them.
 var (
-	reclaimInterval        = time.Minute
-	reclaimIdleAfter       = time.Minute
+	reclaimIdleAfter       = 5 * time.Minute
+	reclaimIdleTightAfter  = time.Minute
+	reclaimBusyInterval    = 2 * time.Minute
+	reclaimBusyBackoff     = 5 * time.Minute
+	reclaimMinDrop         = int64(64 * config.MiB)
 	reclaimGrowthThreshold = int64(128 * config.MiB)
 	reclaimTimeout         = 20 * time.Second
 )
@@ -26,7 +29,7 @@ type balloonInfo struct {
 }
 
 // hasBalloon reports whether a running QEMU VM has an active virtio-balloon
-// device, caching the probe result per QEMU process PID.
+// device with free-page-reporting enabled, caching the probe result per QEMU PID.
 func (m *Manager) hasBalloon(in lima.Instance) bool {
 	if in.VMType != "qemu" || in.Status != lima.StatusRunning {
 		return false
@@ -46,7 +49,7 @@ func (m *Manager) hasBalloon(in lima.Instance) bool {
 	m.balloonState[in.Name] = balloonInfo{pid: in.DriverPID, has: has}
 	m.mu.Unlock()
 	if !has && runtime.GOOS == "linux" && (!hadPrev || prev.pid != in.DriverPID || prev.has) {
-		m.Log.Printf("%s: no active virtio-balloon device; restart the VM to reclaim memory", in.Name)
+		m.Log.Printf("%s: no active virtio-balloon device; stop the VM and let packmule start it to reclaim memory", in.Name)
 	}
 	return has
 }
@@ -62,14 +65,20 @@ func (m *Manager) processRSS(pid int) int64 {
 	return rss(pid)
 }
 
-// reclaimPoolMemory drops guest page cache on running QEMU VMs that have an
-// active virtio-balloon device so free-page-reporting returns unused host RAM:
-//   - Idle VMs drop caches (with sync) after reclaimIdleAfter, and again only
-//     when host memory is tight or the QEMU process RSS grows by at least 128 MiB.
-//   - Busy VMs drop clean caches (--no-sync) at most once per reclaimInterval
-//     when host available memory drops below ReclaimThreshold or memory pressure
-//     closes the admission gate.
-func (m *Manager) reclaimPoolMemory(ctx context.Context, views []VMView, insts []lima.Instance) {
+// reclaimPoolMemory releases clean guest page cache on running QEMU VMs whose
+// host balloon device and guest virtio_balloon driver both support free page
+// reporting:
+//   - Idle VMs drop caches (without sync) once after reclaimIdleAfter (5 min,
+//     or 1 min when host memory is below ReclaimThreshold or pressure triggers),
+//     and again only if QEMU RSS grows by at least 128 MiB.
+//   - Busy VMs run gentle LRU reclaim (--busy: 512 MiB via cgroup memory.reclaim
+//     or page cache only, keeping dentries/inodes hot) only when host memory is
+//     below the job admission floor or memory pressure triggers, backing off
+//     from 2 min to 5 min if QEMU RSS did not drop by at least 64 MiB.
+//
+// Callers must pass acted with any VMs scheduled for Stop/Delete/Recycle/Restart
+// in this pass so reclaim never races a lifecycle action.
+func (m *Manager) reclaimPoolMemory(ctx context.Context, views []VMView, insts []lima.Instance, acted map[string]bool) {
 	if m.Foreground {
 		return
 	}
@@ -79,7 +88,9 @@ func (m *Manager) reclaimPoolMemory(ctx context.Context, views []VMView, insts [
 	if !loadOK {
 		return
 	}
-	lowHostMem := load.MemAvailable < int64(m.Cfg.Host.ReclaimThreshold()) || !hostload.DecideMemory(load, m.Cfg.Host).Allow
+	memDenied := !hostload.DecideMemory(load, m.Cfg.Host).Allow
+	hostTight := load.MemAvailable < int64(m.Cfg.Host.JobMemoryFloor()) || memDenied
+	idleTight := load.MemAvailable < int64(m.Cfg.Host.ReclaimThreshold()) || memDenied
 
 	byName := make(map[string]lima.Instance, len(insts))
 	for _, in := range insts {
@@ -87,7 +98,7 @@ func (m *Manager) reclaimPoolMemory(ctx context.Context, views []VMView, insts [
 	}
 	now := m.Now()
 	for _, v := range views {
-		if v.InFlight || v.Leaving || v.Status != lima.StatusRunning || v.Guest == nil || v.Guest.Version != guest.Version {
+		if acted[v.Name] || v.InFlight || v.Leaving || v.Status != lima.StatusRunning || v.Guest == nil || v.Guest.Version != guest.Version || !v.Guest.Balloon {
 			continue
 		}
 		in, ok := byName[v.Name]
@@ -98,30 +109,40 @@ func (m *Manager) reclaimPoolMemory(ctx context.Context, views []VMView, insts [
 		busy := v.activeWork()
 
 		shouldRun := false
-		noSync := false
+		busyMode := false
 
 		m.mu.Lock()
-		if m.reclaiming[v.Name] {
+		if m.reclaiming[v.Name] || m.inflight[v.Name] != "" {
 			m.mu.Unlock()
 			continue
 		}
 		lastAt := m.lastReclaim[v.Name]
-		cooldown := !lastAt.IsZero() && now.Sub(lastAt) < reclaimInterval
 		if busy {
 			m.reclaimDoneIdle[v.Name] = false
 			m.lastReclaimRSS[v.Name] = 0
-			if lowHostMem && !cooldown {
-				shouldRun = true
-				noSync = true
+			if hostTight {
+				interval := reclaimBusyInterval
+				if prevRSS := m.busyReclaimRSS[v.Name]; prevRSS > 0 && rss > 0 && prevRSS-rss < reclaimMinDrop {
+					interval = reclaimBusyBackoff
+				}
+				if lastAt.IsZero() || now.Sub(lastAt) >= interval {
+					shouldRun = true
+					busyMode = true
+				}
 			}
 		} else {
+			m.busyReclaimRSS[v.Name] = 0
 			if m.reclaimDoneIdle[v.Name] && m.lastReclaimRSS[v.Name] == 0 && rss > 0 && !lastAt.IsZero() && now.Sub(lastAt) >= 10*time.Second {
 				m.lastReclaimRSS[v.Name] = rss
 			}
 			grew := rss > 0 && m.lastReclaimRSS[v.Name] > 0 && rss >= m.lastReclaimRSS[v.Name]+reclaimGrowthThreshold
-			if !cooldown && (lowHostMem || (v.IdleFor >= reclaimIdleAfter && (!m.reclaimDoneIdle[v.Name] || grew))) {
+			idleAfter := reclaimIdleAfter
+			if idleTight {
+				idleAfter = reclaimIdleTightAfter
+			}
+			cooldown := !lastAt.IsZero() && now.Sub(lastAt) < reclaimIdleTightAfter
+			if !cooldown && v.IdleFor >= idleAfter && (!m.reclaimDoneIdle[v.Name] || grew) {
 				shouldRun = true
-				noSync = false
 			}
 		}
 		if shouldRun {
@@ -134,9 +155,10 @@ func (m *Manager) reclaimPoolMemory(ctx context.Context, views []VMView, insts [
 		}
 		name := v.Name
 		wasIdle := !busy
+		preRSS := rss
 		args := []string{"sudo", guest.GuestPath, "drop-caches"}
-		if noSync {
-			args = append(args, "--no-sync")
+		if busyMode {
+			args = append(args, "--busy")
 		}
 		run := func() {
 			defer func() {
@@ -149,9 +171,13 @@ func (m *Manager) reclaimPoolMemory(ctx context.Context, views []VMView, insts [
 			_, err := m.Lima.Shell(rctx, name, nil, args...)
 			m.mu.Lock()
 			m.lastReclaim[name] = m.Now()
-			if err == nil && wasIdle {
-				m.reclaimDoneIdle[name] = true
-				m.lastReclaimRSS[name] = 0
+			if err == nil {
+				if wasIdle {
+					m.reclaimDoneIdle[name] = true
+					m.lastReclaimRSS[name] = 0
+				} else if preRSS > 0 {
+					m.busyReclaimRSS[name] = preRSS
+				}
 			}
 			m.mu.Unlock()
 			if err != nil {

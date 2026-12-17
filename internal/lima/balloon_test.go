@@ -1,6 +1,9 @@
 package lima
 
-import "testing"
+import (
+	"errors"
+	"testing"
+)
 
 func TestQEMUBalloonEnv(t *testing.T) {
 	empty := func(string) string { return "" }
@@ -29,5 +32,26 @@ func TestQEMUBalloonEnv(t *testing.T) {
 	}
 	if got := qemuBalloonEnv("linux", "amd64", preset, yes); got != "" {
 		t.Fatalf("caller override must be preserved, got %q", got)
+	}
+}
+
+func TestIsBalloonStartError(t *testing.T) {
+	for _, msg := range []string{
+		"qemu-system-x86_64: Only one balloon device is supported",
+		"Property 'virtio-balloon-pci.free-page-reporting' not found",
+		"Duplicate ID 'packmule-balloon' for device",
+		"invalid QEMU_SYSTEM_X86_64",
+	} {
+		if !isBalloonStartError(errors.New(msg)) {
+			t.Errorf("expected balloon start error for %q", msg)
+		}
+	}
+	for _, msg := range []string{
+		"timed out waiting for readiness probe",
+		"disk locked by another instance",
+	} {
+		if isBalloonStartError(errors.New(msg)) {
+			t.Errorf("unexpected balloon start error for %q", msg)
+		}
 	}
 }
