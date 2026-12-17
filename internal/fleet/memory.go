@@ -42,6 +42,7 @@ func (m *Manager) vmMemory(insts []lima.Instance) (running, starting, unused int
 	}
 	listed := map[string]bool{}
 	baseRuns := map[string]bool{}
+	baseUnknown := map[string]int64{}
 	for _, in := range insts {
 		listed[in.Name] = true
 		switch a := inflight[in.Name]; {
@@ -57,8 +58,9 @@ func (m *Manager) vmMemory(insts []lima.Instance) (running, starting, unused int
 			}
 			if pool, ok := strings.CutSuffix(strings.TrimPrefix(in.Name, vmspec.Prefix), "-base"); ok {
 				if used <= 0 {
-					// What a base VM still takes is unknown (vz): leave the
-					// create it builds for counted as starting instead.
+					// What a base VM still takes is unknown (vz): the create
+					// it builds for counts as starting instead, below.
+					baseUnknown[pool] = in.Memory
 					continue
 				}
 				baseRuns[pool] = true
@@ -77,11 +79,20 @@ func (m *Manager) vmMemory(insts []lima.Instance) (running, starting, unused int
 		}
 		// A create first builds the pool's base image: while that runs, one
 		// create's memory is the base VM's, counted above.
-		if pool, _, ok := vmspec.ParseVMName(name); ok && baseRuns[pool] {
+		pool, _, ok := vmspec.ParseVMName(name)
+		if ok && baseRuns[pool] {
 			baseRuns[pool] = false
 			continue
 		}
+		if ok {
+			delete(baseUnknown, pool)
+		}
 		starting += m.poolMemory(name)
+	}
+	// A base VM with no create left, after a restart of the agent, still
+	// holds its memory.
+	for _, mem := range baseUnknown {
+		running += mem
 	}
 	return running, starting, unused
 }

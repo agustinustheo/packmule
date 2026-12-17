@@ -766,13 +766,14 @@ func (m *Manager) validatePendingReservations(cs *coordPoolState, verdict hostlo
 	noMem := ""
 	if room, limited, why := m.memRoom(&cs.pool); limited && room == 0 {
 		noMem = why
-		// A VM that starts, or a running one with a slot left, can still
-		// take the job.
+		// A VM that starts, or a running one with a slot left within the
+		// active slots, can still take the job.
+		limit := activeSlots(&cs.pool, verdict)
 		for _, v := range cs.views {
 			if v.Leaving {
 				continue
 			}
-			if v.InFlight || (v.Status == lima.StatusRunning && (v.Guest == nil || !v.Guest.Ready || v.Guest.Busy() < activeSlots(&cs.pool, verdict))) {
+			if v.InFlight || (v.Status == lima.StatusRunning && (v.Guest == nil || !v.Guest.Ready || hasOpenSlot(v.Guest, limit))) {
 				noMem = ""
 			}
 		}
@@ -1049,4 +1050,16 @@ func (m *Manager) DrainCoordinator() {
 	if _, err := m.Coordinator.Heartbeat(ctx, req); err != nil {
 		m.Log.Printf("coordinator drain: %v", err)
 	}
+}
+
+// hasOpenSlot reports whether one of slots 1..limit has no job and no
+// listener: a job in a slot above limit, left from before the owner became
+// active, does not fill the slots that may take work.
+func hasOpenSlot(g *guest.Status, limit int) bool {
+	for slot := 1; slot <= limit; slot++ {
+		if s, _ := g.Slot(slot); !s.Worker && !s.Listener {
+			return true
+		}
+	}
+	return false
 }

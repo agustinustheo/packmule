@@ -200,6 +200,12 @@ func TestBaseBuildCoversOneCreateOnly(t *testing.T) {
 	if running != 0 || starting != int64(8*config.GiB) {
 		t.Fatalf("a vz base VM leaves its creates counted: running %d, starting %d", running, starting)
 	}
+	// With no create left, as after an agent restart, it still counts.
+	m.inflight = map[string]string{}
+	running, starting, _ = m.vmMemory([]lima.Instance{base})
+	if running != int64(4*config.GiB) || starting != 0 {
+		t.Fatalf("a vz base VM with no create counts as running: running %d, starting %d", running, starting)
+	}
 }
 
 func TestPendingReservationWaitsForItsOwnCreate(t *testing.T) {
@@ -274,5 +280,20 @@ func TestPendingReservationFailsWhenTheRunningVMsAreFull(t *testing.T) {
 	m.validatePendingReservations(cs, allow)
 	if lr.State != coordinator.StatePending {
 		t.Fatalf("a running VM has a free slot: want the reservation pending, got %s", lr.State)
+	}
+	// While the owner is active, jobs above slots_when_active do not fill
+	// the slots that may take work.
+	cs.pool.Slots, cs.pool.SlotsWhenActive = 4, 2
+	active := poolVerdict(&cs.pool, hostload.Verdict{Reason: "someone used this machine", UserActive: true})
+	cs.verdict = active
+	cs.views = []VMView{runnerVM(1, "empty", "empty", "busy", "busy")}
+	m.validatePendingReservations(cs, active)
+	if lr.State != coordinator.StatePending {
+		t.Fatalf("slots 1 and 2 are free: want the reservation pending, got %s", lr.State)
+	}
+	cs.views = []VMView{runnerVM(1, "busy", "busy", "empty", "empty")}
+	m.validatePendingReservations(cs, active)
+	if lr.State != coordinator.StateFailed {
+		t.Fatalf("the active slots are full: want the reservation failed, got %s", lr.State)
 	}
 }
