@@ -677,3 +677,90 @@ esac`, 1))
 	}
 	t.Fatalf("a process of the cancelled job still runs 15s later")
 }
+
+// causeSSH answers like four build boxes, one per port: 1 refuses the
+// connection, 2 has all slots busy, 3 is paused for memory pressure, and 4 is
+// paused by a packmule from before v0.5, which names no reason.
+const causeSSH = `#!/bin/bash
+port=
+while [ $# -gt 0 ]; do
+  case $1 in
+    -p) port=$2; shift 2 ;;
+    -O) exit 0 ;;
+    -F|-i|-o) shift 2 ;;
+    -*) shift ;;
+    *) break ;;
+  esac
+done
+shift
+cmd="$*"
+if [ "$port" = 1 ]; then
+  echo "ssh: connect to host box port 1: Connection refused" >&2
+  exit 255
+fi
+export HOME=$FAKE_HOME/$port
+mkdir -p "$HOME"
+cd "$HOME" || exit 1
+case $cmd in
+  *" init "*) exit 0 ;;
+  git-receive-pack*)
+    eval "set -- $cmd"
+    repo=${2/#\~/$HOME}
+    git init --quiet --bare "$repo"
+    exec git receive-pack "$repo" ;;
+  *" run "*)
+    case $port in
+      2) echo "packmule: all 2 job slots are busy." >&2; exit 76 ;;
+      3) echo "packmule: this build box takes no new jobs now (its host is busy: memory pressure)." >&2; exit 77 ;;
+      4) echo "packmule: this build box takes no new jobs now (its host is busy)." >&2; exit 77 ;;
+    esac ;;
+esac
+exit 99
+`
+
+// When no build box takes the job, packmule run says why for each one, and
+// keeps its exit code and its last line.
+func TestRunNamesTheCauseOfEachTarget(t *testing.T) {
+	dir := t.TempDir()
+	sshPath := filepath.Join(dir, "ssh")
+	write(t, sshPath, causeSSH)
+	os.Chmod(sshPath, 0o755)
+	t.Setenv("FAKE_HOME", filepath.Join(dir, "homes"))
+	t.Setenv("GIT_CONFIG_GLOBAL", "/dev/null")
+	repo := newRepo(t)
+	var targets []Target
+	for i, name := range []string{"host2-packmule-build-1", "host1-packmule-build-1", "host3-packmule-build-1", "host4-packmule-build-1"} {
+		targets = append(targets, Target{Name: name, Host: "box", Port: i + 1, User: "builder", Key: "/dev/null", HostKey: "ssh-ed25519 AAAA" + strconv.Itoa(i)})
+	}
+	code, _, errOut, err := runWith(t, sshPath, repo, func(o *Options) {
+		o.Targets = targets
+		o.Timeout = 5 * time.Second
+		o.RetryEvery = time.Second
+	}, "true")
+	if code != codeWorktreeBusy || !errors.Is(err, ErrNothingRan) || err.Error() != "no build box took the job within 5s: nothing ran" {
+		t.Fatalf("want exit %d and nothing ran, got %d %v\n%s", codeWorktreeBusy, code, err, errOut)
+	}
+	causes := "host2-packmule-build-1: cannot connect (connection refused); host1-packmule-build-1: all 2 slots busy; " +
+		"host3-packmule-build-1: host takes no new work: memory pressure; host4-packmule-build-1: host takes no new work"
+	for _, want := range []string{
+		"packmule: build boxes: " + causes + ".\npackmule: no build box is free. Trying again in 1s.\n",
+	} {
+		if !strings.Contains(errOut, want) {
+			t.Errorf("stderr lacks %q:\n%s", want, errOut)
+		}
+	}
+}
+
+func TestConnectError(t *testing.T) {
+	for _, c := range []struct{ out, want string }{
+		{"ssh: connect to host 127.0.0.1 port 2322: Connection refused\r\n", "cannot connect (connection refused)"},
+		{"ssh: connect to host 10.0.0.2 port 2222: Operation timed out\n", "cannot connect (operation timed out)"},
+		{"kex_exchange_identification: read: Connection reset by peer\nConnection reset by 127.0.0.1 port 2322\n", "cannot connect (the SSH server closed the connection)"},
+		{"builder@127.0.0.1: Permission denied (publickey).\n", "cannot log in (builder@127.0.0.1: Permission denied (publickey).)"},
+		{"Host key verification failed.\n", "cannot reach it: SSH host key verification failed. Check the host_key against packmule targets on the server"},
+	} {
+		if got := connectError([]byte(c.out), errors.New("exit status 255")); got != c.want {
+			t.Errorf("connectError(%q) = %q, want %q", c.out, got, c.want)
+		}
+	}
+}

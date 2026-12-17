@@ -413,3 +413,94 @@ func TestRunnerSlotsWhenActive(t *testing.T) {
 		}
 	}
 }
+
+// A build box with a closed port holds its place for vms.min but takes no
+// jobs, so a full pool still grows; it restarts only after portClosedAfter,
+// only when no job runs, and not while the host takes no new work.
+func TestClosedPortBuildbox(t *testing.T) {
+	closed := buildVM(1, 0, 2)
+	closed.PortClosed = true
+	in := Input{Pool: buildPool(1, 3, 2), VMs: []VMView{closed, buildVM(2, 2, 2)}, Verdict: allow}
+	if plan := Decide(in); !reflect.DeepEqual(plan.Create, []int{3}) || len(plan.Restart)+len(plan.Stop)+len(plan.Delete) != 0 {
+		t.Fatalf("just closed, other VM full: grow and wait, got %+v", plan)
+	}
+	in.VMs = []VMView{closed}
+	if plan := Decide(in); len(plan.Create)+len(plan.Start)+len(plan.Restart) != 0 {
+		t.Fatalf("just closed: it keeps vms.min, got %+v", plan)
+	}
+	closed.PortClosedFor = portClosedAfter
+	in.VMs = []VMView{closed}
+	if plan := Decide(in); !reflect.DeepEqual(plan.Restart, []string{"packmule-build-1"}) || len(plan.Create) != 0 {
+		t.Fatalf("closed for 3 minutes: restart it in place, got %+v", plan)
+	}
+	in.Verdict = hostload.Verdict{Reason: "busy"}
+	if plan := Decide(in); len(plan.Restart)+len(plan.Stop) != 0 {
+		t.Fatalf("host takes no new work: wait, got %+v", plan)
+	}
+	// stop_vms_when_busy stops an idle closed box at once.
+	young := closed
+	young.PortClosedFor = time.Minute
+	busyStop := Input{Pool: buildPool(1, 3, 2), VMs: []VMView{young}, Verdict: hostload.Verdict{Reason: "busy"}, StopWhenBusy: true}
+	if plan := Decide(busyStop); !reflect.DeepEqual(plan.Stop, []string{"packmule-build-1"}) {
+		t.Fatalf("stop_vms_when_busy: stop the idle closed box, got %+v", plan)
+	}
+	in.Verdict = allow
+	closed.Guest.Jobs = 1
+	in.VMs = []VMView{closed}
+	if plan := Decide(in); len(plan.Restart) != 0 {
+		t.Fatalf("a job runs: leave it, got %+v", plan)
+	}
+	// Its status cannot be read: a job may still run in it.
+	unknown := closed
+	unknown.Guest = nil
+	in.VMs = []VMView{unknown}
+	if plan := Decide(in); len(plan.Restart)+len(plan.Stop)+len(plan.Delete) != 0 {
+		t.Fatalf("status unknown: leave it, got %+v", plan)
+	}
+	// packmule down: an idle closed box stops, before and after 3 minutes,
+	// and a busy one waits for its job.
+	closed.Guest.Jobs = 0
+	for _, after := range []time.Duration{time.Minute, portClosedAfter} {
+		closed.PortClosedFor = after
+		down := Input{Pool: buildPool(0, 0, 2), Pinned: true, Verdict: allow, VMs: []VMView{closed}}
+		if plan := Decide(down); !reflect.DeepEqual(plan.Stop, []string{"packmule-build-1"}) || len(plan.Restart) != 0 {
+			t.Fatalf("scaled to 0, closed for %s: stop it, got %+v", after, plan)
+		}
+	}
+	// Scaled to 1 with two idle closed boxes: box 1 restarts, box 2 stops.
+	two := buildVM(2, 0, 2)
+	two.PortClosed, two.PortClosedFor = true, portClosedAfter
+	closed.PortClosedFor = portClosedAfter
+	one := Input{Pool: buildPool(1, 1, 2), Pinned: true, Verdict: allow, VMs: []VMView{two, closed}}
+	if plan := Decide(one); !reflect.DeepEqual(plan.Stop, []string{"packmule-build-2"}) || !reflect.DeepEqual(plan.Restart, []string{"packmule-build-1"}) {
+		t.Fatalf("scaled to 1: restart box 1 and stop box 2, got %+v", plan)
+	}
+	// A busy box counts first: the idle one stops, even with a lower number.
+	busyTwo := buildVM(2, 1, 2)
+	busyTwo.PortClosed, busyTwo.PortClosedFor = true, portClosedAfter
+	mixed := Input{Pool: buildPool(1, 1, 2), Pinned: true, Verdict: allow, VMs: []VMView{closed, busyTwo}}
+	if plan := Decide(mixed); !reflect.DeepEqual(plan.Stop, []string{"packmule-build-1"}) || len(plan.Restart) != 0 {
+		t.Fatalf("scaled to 1 with box 2 busy: stop box 1, got %+v", plan)
+	}
+	// A box whose status cannot be read does not fill the pool: the idle
+	// one is kept and restarts, here with the lower number.
+	quiet := buildVM(2, 0, 2)
+	quiet.Guest = nil
+	quiet.PortClosed, quiet.PortClosedFor = true, portClosedAfter
+	if plan := Decide(Input{Pool: buildPool(1, 1, 2), Pinned: true, Verdict: allow, VMs: []VMView{closed, quiet}}); !reflect.DeepEqual(plan.Restart, []string{"packmule-build-1"}) || len(plan.Stop) != 0 {
+		t.Fatalf("box 2 without status: restart box 1, got %+v", plan)
+	}
+	// The same with the numbers swapped: the unreadable box 1 does not take
+	// box 2's place.
+	quiet1, closed2 := quiet, closed
+	quiet1.Name, quiet1.N = "packmule-build-1", 1
+	closed2.Name, closed2.N = "packmule-build-2", 2
+	if plan := Decide(Input{Pool: buildPool(1, 1, 2), Pinned: true, Verdict: allow, VMs: []VMView{quiet1, closed2}}); !reflect.DeepEqual(plan.Restart, []string{"packmule-build-2"}) || len(plan.Stop) != 0 {
+		t.Fatalf("box 1 without status: restart box 2, got %+v", plan)
+	}
+	closed.Guest.Jobs = 1
+	down := Input{Pool: buildPool(0, 0, 2), Pinned: true, Verdict: allow, VMs: []VMView{closed}}
+	if plan := Decide(down); len(plan.Stop)+len(plan.Restart) != 0 {
+		t.Fatalf("scaled to 0 with a job: wait, got %+v", plan)
+	}
+}

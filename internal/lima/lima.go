@@ -111,12 +111,20 @@ func (l *Limactl) logw() io.Writer {
 	return l.Log
 }
 
+// waitDelay is how long run waits for limactl's output after limactl ends.
+// Tests lower it.
+var waitDelay = 5 * time.Second
+
 func (l *Limactl) run(ctx context.Context, what string, args ...string) error {
 	c := l.cmd(ctx, args...)
 	var tail tailBuffer
 	w := io.MultiWriter(l.logw(), &tail)
 	c.Stdout, c.Stderr = w, w
-	if err := c.Run(); err != nil {
+	// A child of limactl that keeps its output open must not hold up the
+	// end of a command that was stopped, as a start that a boot marker ends.
+	c.WaitDelay = waitDelay
+	// ErrWaitDelay alone means limactl itself ended well.
+	if err := c.Run(); err != nil && !errors.Is(err, exec.ErrWaitDelay) {
 		return fmt.Errorf("%s failed: %v%s", what, err, tail.Summary())
 	}
 	return nil
@@ -260,7 +268,27 @@ func (l *Limactl) Start(ctx context.Context, name string) error {
 	wctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	go l.watchProbes(wctx, name)
-	return l.run(ctx, "starting VM "+name, append(args, name)...)
+	// The guest writes this boot's console output after the current end of
+	// each serial log.
+	dir := filepath.Join(l.Home, name)
+	offs := logOffsets(dir)
+	sctx, stop := context.WithCancel(ctx)
+	defer stop()
+	boot := make(chan string, 1)
+	go func() {
+		line := watchBoot(wctx, dir, offs)
+		if line != "" {
+			stop()
+		}
+		boot <- line
+	}()
+	err := l.run(sctx, "starting VM "+name, append(args, name)...)
+	cancel()
+	// A start that ended well wins over a marker seen at the same time.
+	if line := <-boot; line != "" && err != nil {
+		return &BootError{VM: name, Line: line}
+	}
+	return err
 }
 
 // StartLock is the name of the state lock that Start holds.

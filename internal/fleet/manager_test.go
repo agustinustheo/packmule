@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -33,11 +34,13 @@ type fakeVM struct {
 	inst     lima.Instance
 	settings string
 	paused   bool
-	slots    map[int]*fakeSlot
-	kind     string
-	nslots   int
-	scripts  bool
-	jobs     int
+	// pauseReason is the pause_reason setting of the last configure.
+	pauseReason string
+	slots       map[int]*fakeSlot
+	kind        string
+	nslots      int
+	scripts     bool
+	jobs        int
 	// mute makes the guest not answer, as during a boot.
 	mute bool
 	disk lima.DiskState
@@ -51,10 +54,24 @@ type fakeLima struct {
 	failSlot  bool
 	diskErr   error
 	diskCalls int
+	// closedPorts holds the forwarded ports that refuse connections.
+	closedPorts map[string]bool
+	// bootFail makes the start of a VM fail as a guest that stops in the
+	// initramfs does.
+	bootFail map[string]bool
 }
 
 func newFakeLima() *fakeLima {
-	return &fakeLima{vms: map[string]*fakeVM{}, failStart: map[string]bool{}}
+	return &fakeLima{vms: map[string]*fakeVM{}, failStart: map[string]bool{}, closedPorts: map[string]bool{}, bootFail: map[string]bool{}}
+}
+
+func (f *fakeLima) dialPort(ctx context.Context, addr string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.closedPorts[addr] {
+		return fmt.Errorf("dial tcp %s: connect: %w", addr, syscall.ECONNREFUSED)
+	}
+	return nil
 }
 
 func (f *fakeLima) record(s string) { f.calls = append(f.calls, s) }
@@ -109,6 +126,10 @@ func (f *fakeLima) Start(ctx context.Context, name string) error {
 		return fmt.Errorf("boom")
 	}
 	f.vms[name].inst.Status = lima.StatusRunning
+	if f.bootFail[name] {
+		// Lima still shows the VM as Running: QEMU runs the initramfs shell.
+		return &lima.BootError{VM: name, Line: "(initramfs) "}
+	}
 	return nil
 }
 
@@ -209,6 +230,7 @@ func (f *fakeLima) Shell(ctx context.Context, name string, stdin io.Reader, args
 	case strings.HasPrefix(cmd, "sudo "+guest.GuestPath+" configure "):
 		in, _ := io.ReadAll(stdin)
 		vm.settings = args[len(args)-1]
+		vm.pauseReason = ""
 		for _, line := range strings.Split(string(in), "\n") {
 			k, v, _ := strings.Cut(line, " ")
 			dec := decode(v)
@@ -219,6 +241,8 @@ func (f *fakeLima) Shell(ctx context.Context, name string, stdin io.Reader, args
 				vm.nslots, _ = strconv.Atoi(dec)
 			case "paused":
 				vm.paused = dec == "1"
+			case "pause_reason":
+				vm.pauseReason = dec
 			}
 		}
 		f.record("configure " + name)
@@ -345,7 +369,7 @@ func newManager(t *testing.T, yml string) (*Manager, *fakeLima, *fakeGitHub, *by
 	}
 	fl, gh := newFakeLima(), &fakeGitHub{}
 	var logs bytes.Buffer
-	m := &Manager{Cfg: cfg, Lima: fl, GH: gh, Store: st, Sampler: fixedLoad{plenty}, Log: log.New(&logs, "", 0), Wait: true}
+	m := &Manager{Cfg: cfg, Lima: fl, GH: gh, Store: st, Sampler: fixedLoad{plenty}, Log: log.New(&logs, "", 0), Wait: true, DialPort: fl.dialPort}
 	return m, fl, gh, &logs
 }
 
@@ -503,6 +527,9 @@ pools:
 	pass(t, m)
 	if !fl.vms["packmule-build-1"].paused {
 		t.Fatal("a busy host must pause its build boxes")
+	}
+	if got := fl.vms["packmule-build-1"].pauseReason; got != "high CPU use" {
+		t.Fatalf("the build box must learn why its host takes no new work, got %q", got)
 	}
 	m.Sampler = fixedLoad{plenty}
 	pass(t, m)
@@ -1032,5 +1059,149 @@ func TestManagerLeavesDisksAloneWithoutDiskIO(t *testing.T) {
 	pass(t, m)
 	if fl.diskCalls != 0 {
 		t.Fatalf("without disk_io the agent must not touch the VMs' disk limits, got %d calls", fl.diskCalls)
+	}
+}
+
+// Lima can show a build box as Running while its forwarded port refuses
+// connections. The agent waits portClosedAfter, then restarts the VM, and
+// holds its place meanwhile, so no other VM replaces it.
+func TestManagerRestartsBuildboxWithClosedPort(t *testing.T) {
+	m, fl, _, logs := newManager(t, `
+host: {name: host1}
+pools:
+  - name: build
+    kind: buildbox
+    vms: {min: 1, max: 2}
+    slots: 1
+`)
+	now := time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC)
+	m.Now = func() time.Time { return now }
+	pass(t, m)
+	name, addr := "packmule-build-1", "127.0.0.1:2222"
+	fl.closedPorts[addr] = true
+	fl.calls = nil
+	acts := func() string {
+		var out []string
+		for _, c := range fl.calls {
+			if f := strings.Fields(c); f[0] == "stop" || f[0] == "start" || f[0] == "clone" || f[0] == "delete" {
+				out = append(out, c)
+			}
+		}
+		return strings.Join(out, ",")
+	}
+	pass(t, m)
+	rep, err := m.Status(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v := rep.Pools[0].VMs[0]; !v.PortClosed {
+		t.Fatalf("status must show the closed port: %+v\n%s", v.VMView, logs)
+	}
+	now = now.Add(2 * time.Minute)
+	pass(t, m)
+	if got := acts(); got != "" {
+		t.Fatalf("closed for 2 minutes: nothing may happen yet, got %v\n%s", got, logs)
+	}
+	// A job runs in it: it stays.
+	fl.vms[name].jobs = 1
+	now = now.Add(2 * time.Minute)
+	pass(t, m)
+	if got := acts(); got != "" {
+		t.Fatalf("a job runs: leave it alone, got %v\n%s", got, logs)
+	}
+	fl.vms[name].jobs = 0
+	pass(t, m)
+	if got := acts(); got != "stop "+name+",start "+name {
+		t.Fatalf("closed for 4 minutes: restart it in place, got %v\n%s", got, logs)
+	}
+	// The count starts again after the restart.
+	fl.calls = nil
+	pass(t, m)
+	if got := acts(); got != "" {
+		t.Fatalf("right after the restart: wait again, got %v\n%s", got, logs)
+	}
+	delete(fl.closedPorts, addr)
+	pass(t, m)
+	rep, err = m.Status(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v := rep.Pools[0].VMs[0]; v.PortClosed {
+		t.Fatalf("the port is open again: %+v", v.VMView)
+	}
+}
+
+// A guest that stops in the initramfs is handled as a Broken VM: its logs are
+// saved and it is stopped; when it stops booting again before it has worked,
+// it is deleted and replaced.
+func TestManagerBootFailureIsBroken(t *testing.T) {
+	m, fl, _, logs := newManager(t, `
+host: {name: host1}
+pools:
+  - name: build
+    kind: buildbox
+    vms: {min: 1, max: 1}
+`)
+	name := "packmule-build-1"
+	pass(t, m)
+	fl.calls = nil
+	fl.vms[name].inst.Status = lima.StatusStopped
+	fl.bootFail[name] = true
+	pass(t, m)
+	if got := strings.Join(fl.calls, ","); !strings.Contains(got, "start "+name+",savelogs "+name+",forcestop "+name) || strings.Contains(got, "delete") {
+		t.Fatalf("first boot failure: save the logs and stop it, got %v\n%s", got, logs)
+	}
+	if st := fl.vms[name].inst.Status; st != lima.StatusStopped {
+		t.Fatalf("after a boot failure the VM must be stopped, is %s", st)
+	}
+	fl.calls = nil
+	pass(t, m)
+	if got := strings.Join(fl.calls, ","); !strings.Contains(got, "start "+name+",savelogs "+name+",forcestop "+name+",delete "+name) {
+		t.Fatalf("second boot failure before it worked: delete it, got %v\n%s", got, logs)
+	}
+	delete(fl.bootFail, name)
+	fl.calls = nil
+	pass(t, m)
+	if got := strings.Join(fl.calls, ","); !strings.Contains(got, "clone packmule-build-base "+name) {
+		t.Fatalf("the deleted VM is replaced, got %v\n%s", got, logs)
+	}
+}
+
+// Only a refused connection means a closed forward. A timeout, as when the
+// listen address is down, says nothing about it.
+func TestCheckPortCountsOnlyARefusedConnection(t *testing.T) {
+	m, _, _, _ := newManager(t, `
+host: {name: host1}
+pools:
+  - name: build
+    kind: buildbox
+    vms: {min: 1, max: 1}
+    slots: 1
+`)
+	m.init()
+	pool := &m.Cfg.Pools[0]
+	now := time.Now()
+	m.DialPort = func(context.Context, string) error { return context.DeadlineExceeded }
+	v := VMView{Name: "packmule-build-1"}
+	m.checkPort(t.Context(), pool, &v, now, true)
+	if v.PortClosed || len(m.portClosedAt) != 0 {
+		t.Fatalf("a timeout counted as a closed port: %+v", v)
+	}
+	m.DialPort = func(_ context.Context, addr string) error {
+		return fmt.Errorf("dial tcp %s: connect: %w", addr, syscall.ECONNREFUSED)
+	}
+	m.checkPort(t.Context(), pool, &v, now, true)
+	if !v.PortClosed {
+		t.Fatalf("a refused connection must count as a closed port: %+v", v)
+	}
+	// A timeout between two refusals starts the count again.
+	refuse := m.DialPort
+	m.DialPort = func(context.Context, string) error { return context.DeadlineExceeded }
+	m.checkPort(t.Context(), pool, &VMView{Name: v.Name}, now.Add(time.Minute), true)
+	m.DialPort = refuse
+	v = VMView{Name: "packmule-build-1"}
+	m.checkPort(t.Context(), pool, &v, now.Add(5*time.Minute), true)
+	if !v.PortClosed || v.PortClosedFor != 0 {
+		t.Fatalf("refusals must be in a row: %+v", v)
 	}
 }

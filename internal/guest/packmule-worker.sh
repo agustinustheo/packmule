@@ -145,7 +145,17 @@ cleanup() {
 }
 trap cleanup EXIT
 
-[[ -f /etc/packmule/paused ]] && fail 77 "this build box takes no new jobs now (its host is busy)."
+# The paused file holds why the host takes no new work, if the host said so.
+paused_msg() {
+  local why
+  why=$(head -c 120 /etc/packmule/paused 2>/dev/null | tr -cd 'a-zA-Z0-9 ,.:%-' || true)
+  if [[ -n $why ]]; then
+    printf 'this build box takes no new jobs now (its host is busy: %s).' "$why"
+  else
+    printf 'this build box takes no new jobs now (its host is busy).'
+  fi
+}
+[[ -f /etc/packmule/paused ]] && fail 77 "$(paused_msg)"
 
 slots=$(tr -dc '0-9' 2>/dev/null < /etc/packmule/slots || true)
 [[ $slots =~ ^[1-9][0-9]*$ ]] || slots=1
@@ -154,7 +164,7 @@ slot_fd=
 deadline=$((SECONDS + wait))
 while :; do
   # The host may pause the build box while this job waits for a slot.
-  [[ -f /etc/packmule/paused ]] && fail 77 "this build box takes no new jobs now (its host is busy)."
+  [[ -f /etc/packmule/paused ]] && fail 77 "$(paused_msg)"
   for ((slot = 1; slot <= slots; slot++)); do
     exec {fd}>"$state/locks/slot-$slot.lock"
     if flock -n "$fd"; then

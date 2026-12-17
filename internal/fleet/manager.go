@@ -59,6 +59,9 @@ type Manager struct {
 	// RSS returns the memory a process uses. Tests replace it; nil is
 	// hostload.ProcessRSS.
 	RSS func(pid int) int64
+	// DialPort connects to the forwarded SSH port of a build box. Tests
+	// replace it.
+	DialPort func(ctx context.Context, addr string) error
 
 	mu       sync.Mutex
 	inflight map[string]string
@@ -98,8 +101,11 @@ type Manager struct {
 	// holds the VMs the agent stopped because they were Broken.
 	brokenAt      map[string]time.Time
 	brokenStopped map[string]bool
-	awdlDown      bool
-	awdlFailed    bool
+	// portClosedAt is when the forwarded port of a running build box was
+	// first seen closed in a row.
+	portClosedAt map[string]time.Time
+	awdlDown     bool
+	awdlFailed   bool
 	// AWDL turns the awdl0 interface off (up false) or on. Tests replace it.
 	AWDL         func(ctx context.Context, up bool) error
 	reservations map[string]*localReservation
@@ -133,11 +139,15 @@ func (m *Manager) init() {
 	m.pinnedKeys = map[string]bool{}
 	m.brokenAt = map[string]time.Time{}
 	m.brokenStopped = map[string]bool{}
+	m.portClosedAt = map[string]time.Time{}
 	m.reservations = map[string]*localReservation{}
 	m.lastReports = map[string]coordinator.PoolReport{}
 	m.wakeCh = make(chan struct{}, 1)
 	if m.Now == nil {
 		m.Now = time.Now
+	}
+	if m.DialPort == nil {
+		m.DialPort = dialPort
 	}
 	if m.Log == nil {
 		m.Log = log.New(os.Stderr, "", log.LstdFlags)
@@ -246,7 +256,7 @@ func (m *Manager) verdict(ctx context.Context, insts []lima.Instance) hostload.V
 	var v hostload.Verdict
 	now := m.Now()
 	if err != nil {
-		v = hostload.Verdict{Reason: "cannot measure the host load: " + err.Error()}
+		v = hostload.Verdict{Reason: "cannot measure the host load: " + err.Error(), Cause: "load unknown"}
 	} else {
 		m.mu.Lock()
 		// The idle time starts again when an app stops keeping the display
@@ -451,10 +461,63 @@ func (m *Manager) setDiskIO(pool, name string, lim diskio.Limits, prio string, c
 // diskPoll is how often startVM tries to give a booting VM its disk limits.
 var diskPoll = 2 * time.Second
 
-// startVM runs limactl start. With disk_io set, it gives the VM its disk
-// limits as soon as QEMU runs, so the boot and the provisioning, the busiest
-// time of the disk, are capped too.
+// startVM runs limactl start. A guest that stops booting is handled as a
+// Broken VM.
 func (m *Manager) startVM(ctx context.Context, pool *config.Pool, name string) error {
+	err := m.startWithDiskIO(ctx, pool, name)
+	var be *lima.BootError
+	if errors.As(err, &be) {
+		m.bootFailed(ctx, name, be)
+	}
+	return err
+}
+
+// bootFailed handles a VM whose guest stopped booting, as in the initramfs
+// shell or at a manual fsck, the way the agent handles a Broken VM: it saves
+// the Lima logs and stops the VM, so the next start boots it from its own
+// disk. A VM that stops booting again before it has worked is deleted, so the
+// next pass replaces it.
+func (m *Manager) bootFailed(ctx context.Context, name string, be *lima.BootError) {
+	m.Log.Printf("%s: the guest stopped booting (its serial log shows %q); handling it as Broken", name, be.Line)
+	m.saveLogs(name)
+	if err := m.Lima.ForceStop(ctx, name); err != nil {
+		m.Log.Printf("%s: cannot stop it: %v", name, err)
+		return
+	}
+	// ensureBase deletes a base image that does not boot itself.
+	if _, _, pooled := vmspec.ParseVMName(name); !pooled {
+		return
+	}
+	m.mu.Lock()
+	again := m.brokenStopped[name]
+	m.brokenStopped[name] = true
+	m.mu.Unlock()
+	if !again {
+		return
+	}
+	m.Log.Printf("%s: it stopped booting again before it worked; deleting it", name)
+	m.clearPinnedKey(name)
+	m.mu.Lock()
+	delete(m.brokenStopped, name)
+	m.mu.Unlock()
+	if err := m.Lima.Delete(ctx, name); err != nil {
+		m.Log.Printf("%s: cannot delete it: %v", name, err)
+	}
+}
+
+// saveLogs keeps Lima's logs of a VM in the broken folder.
+func (m *Manager) saveLogs(name string) {
+	if dir, err := m.Lima.SaveLogs(name); err != nil {
+		m.Log.Printf("%s: cannot save its Lima logs: %v", name, err)
+	} else if dir != "" {
+		m.Log.Printf("%s: saved its Lima logs in %s", name, dir)
+	}
+}
+
+// startWithDiskIO runs limactl start. With disk_io set, it gives the VM its
+// disk limits as soon as QEMU runs, so the boot and the provisioning, the
+// busiest time of the disk, are capped too.
+func (m *Manager) startWithDiskIO(ctx context.Context, pool *config.Pool, name string) error {
 	lim, prio, configured := m.poolLimits(pool)
 	if !configured {
 		return m.Lima.Start(ctx, name)
@@ -542,6 +605,8 @@ func (m *Manager) observe(ctx context.Context, pool *config.Pool, insts []lima.I
 		v.InFlight, v.Leaving = inFlight, action == "stop" || action == "delete"
 		if mutate && in.Status != lima.StatusRunning {
 			m.vmBusy[in.Name] = false
+			// A new start opens the port again: count from zero.
+			delete(m.portClosedAt, in.Name)
 		}
 		if in.Status == lima.StatusBroken && !v.InFlight {
 			at, ok := m.brokenAt[in.Name]
@@ -581,6 +646,9 @@ func (m *Manager) observe(ctx context.Context, pool *config.Pool, insts []lima.I
 			go func() {
 				defer wg.Done()
 				defer func() { <-sem }()
+				if pool.Kind == config.KindBuildbox {
+					m.checkPort(ctx, pool, &views[idx], now, mutate)
+				}
 				m.trustHostKey(pool, name, false)
 				st, err := m.guestStatus(ctx, name)
 				if err != nil {
@@ -655,6 +723,9 @@ func (m *Manager) settings(pool *config.Pool, verdict hostload.Verdict) (guest.S
 	}
 	if pool.Kind == config.KindBuildbox {
 		s.Paused = !verdict.Allow
+		if s.Paused {
+			s.PauseReason = verdict.Cause
+		}
 		s.Slots = activeSlots(pool, verdict)
 		keys, err := m.authorizedKeys(pool)
 		if err != nil {
@@ -956,11 +1027,7 @@ func (m *Manager) apply(ctx context.Context, pool *config.Pool, plan Plan, views
 			}
 			if v.Status == lima.StatusBroken {
 				// Keep Lima's logs: the delete removes them.
-				if dir, err := m.Lima.SaveLogs(name); err != nil {
-					m.Log.Printf("%s: cannot save its Lima logs: %v", name, err)
-				} else if dir != "" {
-					m.Log.Printf("%s: saved its Lima logs in %s", name, dir)
-				}
+				m.saveLogs(name)
 			}
 			m.Log.Printf("%s: deleting", name)
 			m.clearPinnedKey(name)
@@ -1009,6 +1076,28 @@ func (m *Manager) apply(ctx context.Context, pool *config.Pool, plan Plan, views
 			return m.syncGuest(ctx, pool, name, verdict, "")
 		})
 	}
+	for _, name := range plan.Restart {
+		m.long(ctx, name, "restart", func(ctx context.Context) error {
+			m.Log.Printf("%s: its port %s has refused connections for %.0f minutes; restarting it", name, buildboxAddr(pool, name), portClosedAfter.Minutes())
+			if err := m.Lima.Stop(ctx, name); err != nil {
+				m.Log.Printf("%s: %v; stopping it with --force", name, err)
+				if err := m.Lima.ForceStop(ctx, name); err != nil {
+					return err
+				}
+			}
+			// The start opens the port again: count from zero.
+			m.mu.Lock()
+			delete(m.portClosedAt, name)
+			m.mu.Unlock()
+			m.clearPinnedKey(name)
+			m.trustHostKey(pool, name, true)
+			if err := m.startVM(ctx, pool, name); err != nil {
+				return err
+			}
+			m.clearPinnedKey(name)
+			return m.syncGuest(ctx, pool, name, verdict, "")
+		})
+	}
 	for _, n := range plan.Create {
 		name := vmspec.VMName(pool.Name, n)
 		n := n
@@ -1034,6 +1123,10 @@ func (m *Manager) apply(ctx context.Context, pool *config.Pool, plan Plan, views
 			continue
 		}
 		s.Paused = paused
+		if g := byName[vm].Guest; !paused || g == nil || g.Version != guest.Version {
+			// A guest whose scripts could not be updated refuses the key.
+			s.PauseReason = ""
+		}
 		input, hash := guest.ConfigureInput(s)
 		if _, err := m.Lima.Shell(ctx, vm, bytes.NewReader(input), "sudo", guest.GuestPath, "configure", hash); err != nil {
 			m.Log.Printf("%s: cannot change the paused flag: %v", vm, err)
@@ -1332,6 +1425,11 @@ func (m *Manager) forgetGone(insts []lima.Instance) {
 	for name := range m.brokenStopped {
 		if !have[name] {
 			delete(m.brokenStopped, name)
+		}
+	}
+	for name := range m.portClosedAt {
+		if !have[name] {
+			delete(m.portClosedAt, name)
 		}
 	}
 	for name := range m.diskSet {

@@ -89,7 +89,7 @@ func (m *Manager) Status(ctx context.Context) (*Report, error) {
 		rep.DiskPressure = &p
 	}
 	if load, err := m.sampleLoad(ctx, insts); err != nil {
-		rep.Verdict = hostload.Verdict{Reason: "cannot measure the host load: " + err.Error()}
+		rep.Verdict = hostload.Verdict{Reason: "cannot measure the host load: " + err.Error(), Cause: "load unknown"}
 	} else {
 		rep.Verdict = hostload.Decide(load, m.Cfg.Host)
 		running, _, _ := m.vmMemory(insts)

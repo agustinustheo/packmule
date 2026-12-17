@@ -94,3 +94,45 @@ func TestShellcheck(t *testing.T) {
 		}
 	}
 }
+
+// The host tells a paused build box why its host takes no new work, and
+// packmule-worker tells the client. Without a reason, as from an older host,
+// the worker keeps its old message.
+func TestPauseReasonReachesTheWorker(t *testing.T) {
+	dir := t.TempDir()
+	etc := filepath.Join(dir, "etc")
+	guestSh := filepath.Join(dir, "packmule-guest")
+	workerSh := filepath.Join(dir, "packmule-worker")
+	os.WriteFile(guestSh, []byte(strings.ReplaceAll(GuestScript(), "etc=/etc/packmule", "etc="+etc)), 0o700)
+	os.WriteFile(workerSh, []byte(strings.ReplaceAll(WorkerScript(), "/etc/packmule", etc)), 0o700)
+	configure := func(s Settings) {
+		t.Helper()
+		in, hash := ConfigureInput(s)
+		c := exec.Command("bash", guestSh, "configure", hash)
+		c.Stdin = bytes.NewReader(in)
+		if out, err := c.CombinedOutput(); err != nil {
+			t.Fatalf("configure: %v\n%s", err, out)
+		}
+	}
+	work := func() (int, string) {
+		t.Helper()
+		hex := func(n int) string { return strings.Repeat("a", n) }
+		c := exec.Command("bash", workerSh, "run", "--checkout", hex(64), "--repo", hex(64), "--ref", "refs/heads/job-"+hex(32),
+			"--snapshot", hex(40), "--base", "-", "--token", hex(32), "--wait", "0", "--", "dHJ1ZQ==")
+		c.Env = append(os.Environ(), "HOME="+dir)
+		out, _ := c.CombinedOutput()
+		return c.ProcessState.ExitCode(), strings.TrimSpace(string(out))
+	}
+	configure(Settings{Kind: "buildbox", Slots: 2, Paused: true, PauseReason: "memory pressure"})
+	if code, out := work(); code != 77 || out != "packmule: this build box takes no new jobs now (its host is busy: memory pressure)." {
+		t.Fatalf("paused with a reason: exit %d, %q", code, out)
+	}
+	configure(Settings{Kind: "buildbox", Slots: 2, Paused: true})
+	if code, out := work(); code != 77 || out != "packmule: this build box takes no new jobs now (its host is busy)." {
+		t.Fatalf("paused without a reason: exit %d, %q", code, out)
+	}
+	configure(Settings{Kind: "buildbox", Slots: 2, PauseReason: "memory pressure"})
+	if _, err := os.Stat(filepath.Join(etc, "paused")); err == nil {
+		t.Fatal("a reason without paused must not pause the build box")
+	}
+}

@@ -239,7 +239,13 @@ cmd_configure() {
         if [[ $decoded == 1 ]]; then touch "$etc/sudo"; else rm -f "$etc/sudo"; fi
         ;;
       paused)
-        if [[ $decoded == 1 ]]; then touch "$etc/paused"; else rm -f "$etc/paused"; fi
+        if [[ $decoded == 1 ]]; then : > "$etc/paused"; else rm -f "$etc/paused"; fi
+        ;;
+      pause_reason)
+        # packmule-worker tells the client why: one short line of plain words.
+        if [[ -f $etc/paused ]]; then
+          printf '%s\n' "${decoded//[^a-zA-Z0-9 ,.:%-]/}" | head -c 120 > "$etc/paused"
+        fi
         ;;
       keep_cache)
         [[ $decoded == 1 ]] && keep_cache=1

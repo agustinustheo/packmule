@@ -46,7 +46,7 @@ func (m *Manager) vmMemory(insts []lima.Instance) (running, starting, unused int
 	for _, in := range insts {
 		listed[in.Name] = true
 		switch a := inflight[in.Name]; {
-		case in.Status != lima.StatusRunning && in.VMType != "qemu" && (a == "start" || a == "create" || a == "recycle"):
+		case in.Status != lima.StatusRunning && in.VMType != "qemu" && (a == "start" || a == "restart" || a == "create" || a == "recycle"):
 			// A vz VM that boots has a process but its memory is unknown:
 			// count it as starting until it runs.
 			starting += m.poolMemory(in.Name)
@@ -69,7 +69,7 @@ func (m *Manager) vmMemory(insts []lima.Instance) (running, starting, unused int
 			if used > 0 {
 				unused += max(0, in.Memory-used)
 			}
-		case a == "start" || a == "create" || a == "recycle":
+		case a == "start" || a == "restart" || a == "create" || a == "recycle":
 			starting += m.poolMemory(in.Name)
 		}
 	}
