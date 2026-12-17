@@ -278,7 +278,8 @@ func TestBrokenVMIsCheckedStoppedThenDeleted(t *testing.T) {
 	// While it waits or gets its stop, it counts: no new VM takes its place.
 	wide := buildPool(1, 2, 1)
 	for _, vm := range []VMView{{Name: "packmule-build-1", N: 1, Status: lima.StatusBroken},
-		{Name: "packmule-build-1", N: 1, Status: lima.StatusBroken, BrokenFor: brokenAfter}} {
+		{Name: "packmule-build-1", N: 1, Status: lima.StatusBroken, BrokenFor: brokenAfter},
+		{Name: "packmule-build-1", N: 1, Status: lima.StatusBroken, BrokenFor: brokenAfter, InFlight: true}} {
 		if plan := Decide(Input{Pool: wide, Verdict: allow, VMs: []VMView{vm}}); len(plan.Create) != 0 {
 			t.Fatalf("a Broken VM that may come back: no new VM, got %+v", plan)
 		}

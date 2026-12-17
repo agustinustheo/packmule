@@ -109,6 +109,10 @@ func Decide(in Input) Plan {
 		switch {
 		case vm.InFlight:
 			capacity++
+			if vm.Status == lima.StatusBroken {
+				// Its stop or delete is still running: it does no work yet.
+				recovering++
+			}
 		case vm.Status == lima.StatusBroken:
 			acted[vm.Name] = true
 			switch {
