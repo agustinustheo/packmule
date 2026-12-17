@@ -64,7 +64,12 @@ it, not what the VM uses at that moment:
   VMs of the host may have together, counted by their configured `memory`. A
   pool whose VM does not fit waits, and logs why. A coordinated pool reports
   the slots of such VMs as unavailable, so the coordinator sends the job to
-  another host. When two pools get jobs that need the same memory, the
+  another host. It still takes work, and its `reason` in the coordinator's
+  `/v1/status` names the limit with the numbers, for example `not enough
+  memory for another 10GiB VM: host.reserve_memory 6GiB, 12GiB available`.
+  When no pool has room, the coordinator's `full` reply to a reservation
+  lists the reasons of the pools that serve the job's repository and labels.
+  When two pools get jobs that need the same memory, the
   reservation whose VM cannot start fails at once. The routing action then
   runs the job on `fallback_runner` (`packmule-preferred`), or makes a new
   reservation, which may land on another host (`packmule-only`).

@@ -18,6 +18,8 @@ type memBudget struct {
 	left int64
 	// why names the limit that left comes from, for the planner's note.
 	why string
+	// live is why with the numbers of this pass, for the coordinator.
+	live string
 }
 
 // vmMemory returns the memory of the packmule VMs whose QEMU or VM process
@@ -118,13 +120,18 @@ func (m *Manager) newMemBudget(load hostload.Load, loadOK bool, insts []lima.Ins
 	if loadOK {
 		b = memBudget{limited: true,
 			left: load.MemAvailable - unused - starting - int64(m.Cfg.Host.ReserveMemory),
-			why:  fmt.Sprintf("host.reserve_memory (%s) would not stay available once the VMs use their memory", m.Cfg.Host.ReserveMemory)}
+			why:  fmt.Sprintf("host.reserve_memory (%s) would not stay available once the VMs use their memory", m.Cfg.Host.ReserveMemory),
+			live: fmt.Sprintf("host.reserve_memory %s, %s available", m.Cfg.Host.ReserveMemory, config.Size(load.MemAvailable))}
+		if promised := unused + starting; promised > 0 {
+			b.live += fmt.Sprintf(", of which packmule VMs will still take %s", config.Size(promised))
+		}
 	}
 	if max := int64(m.Cfg.Host.MaxVMMemory); max > 0 {
 		left := max - running - starting
 		if !b.limited || left < b.left {
 			b = memBudget{limited: true, left: left,
-				why: fmt.Sprintf("packmule VMs would have more than host.max_vm_memory (%s)", config.Size(max))}
+				why:  fmt.Sprintf("packmule VMs would have more than host.max_vm_memory (%s)", config.Size(max)),
+				live: fmt.Sprintf("host.max_vm_memory %s, packmule VMs have %s", config.Size(max), config.Size(running+starting))}
 		}
 	}
 	return b
@@ -141,6 +148,15 @@ func (m *Manager) memRoom(pool *config.Pool) (room int, limited bool, why string
 	}
 	return int(max(0, b.left) / int64(pool.Memory)), true,
 		fmt.Sprintf("not enough memory for another %s VM: %s", pool.Memory, b.why)
+}
+
+// memReason is memRoom's why with the numbers of this pass, for the
+// coordinator, which shows it once per heartbeat instead of logging it.
+func (m *Manager) memReason(pool *config.Pool) string {
+	m.mu.Lock()
+	live := m.mem.live
+	m.mu.Unlock()
+	return fmt.Sprintf("not enough memory for another %s VM: %s", pool.Memory, live)
 }
 
 // takeMem counts the memory of VMs the planner just started.

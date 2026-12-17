@@ -511,3 +511,43 @@ func TestWarmOnlyAndUnknownBindings(t *testing.T) {
 	request.WarmOnly = true
 	check(201)
 }
+
+// A pool that takes work but has no room says why, in /v1/status and in the
+// 409 "full" reply; a pool for another repo does not.
+func TestFullReplyNamesWhyMatchingPoolsHaveNoRoom(t *testing.T) {
+	_, agent, router, _, _ := newTestCoordinator(t, nil)
+	ctx := context.Background()
+	const why = "not enough memory for another 10GiB VM: host.reserve_memory 6GiB, 12GiB available"
+	for _, hb := range []HeartbeatRequest{
+		{Host: "host1", Pools: []PoolReport{{
+			Pool: "ci", Scope: "repos/acme/app", Repos: []string{"acme/app"}, Labels: []string{"self-hosted", "packmule"},
+			AcceptingWork: true, Reason: why, MaxVMs: 2, SlotsPerVM: 1, UnavailableSlots: 2,
+		}}},
+		{Host: "host2", Pools: []PoolReport{{
+			Pool: "other", Scope: "repos/acme/other", Repos: []string{"acme/other"}, Labels: []string{"self-hosted", "packmule"},
+			AcceptingWork: false, Reason: "pool scaled to 0", SlotsPerVM: 1,
+		}}},
+	} {
+		if _, err := agent.Heartbeat(ctx, hb); err != nil {
+			t.Fatal(err)
+		}
+	}
+	st, err := agent.Status(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, h := range st.Hosts {
+		if p := h.Pools[0]; h.Host == "host1" && (!p.AcceptingWork || p.Reason != why || p.AvailableSlots != 0) {
+			t.Fatalf("status of host1/ci = %+v; want accepting work, no slot and the memory reason", p)
+		}
+	}
+	_, code, err := router.Reserve(ctx, ReserveRequest{IdempotencyKey: "k", Repo: "acme/app", Labels: []string{"packmule"}})
+	var ae *APIError
+	if !errors.As(err, &ae) || code != http.StatusConflict || ae.Code != "full" {
+		t.Fatalf("reserve = code %d, err %v; want 409 full", code, err)
+	}
+	want := "no available runner capacity for requested repository and labels: host1/ci: " + why
+	if ae.Message != want {
+		t.Fatalf("message = %q, want %q", ae.Message, want)
+	}
+}

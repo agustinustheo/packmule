@@ -528,15 +528,14 @@ func (s *Server) handleReserve(w http.ResponseWriter, r *http.Request) {
 		inFlight      int
 	}
 	var cands []candidate
+	// reasons say why pools that serve the repo and labels have no room.
+	var reasons []string
 	counts := s.slotCountsLocked()
 	for _, h := range s.hosts {
 		if s.isStaleLocked(h, now) {
 			continue
 		}
 		for _, pe := range h.pools {
-			if !pe.report.AcceptingWork {
-				continue
-			}
 			if !pe.repoSet[repoLower] {
 				continue
 			}
@@ -544,7 +543,10 @@ func (s *Server) handleReserve(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 			avail, warmAvail, inFlight := counts[pe].capacity(pe.report)
-			if avail <= 0 || (req.WarmOnly && warmAvail == 0) {
+			if !pe.report.AcceptingWork || avail <= 0 || (req.WarmOnly && warmAvail == 0) {
+				if pe.report.Reason != "" {
+					reasons = append(reasons, h.host+"/"+pe.report.Pool+": "+pe.report.Reason)
+				}
 				continue
 			}
 			cands = append(cands, candidate{
@@ -558,7 +560,12 @@ func (s *Server) handleReserve(w http.ResponseWriter, r *http.Request) {
 	}
 	if len(cands) == 0 {
 		s.mu.Unlock()
-		writeError(w, http.StatusConflict, "full", "no available runner capacity for requested repository and labels")
+		msg := "no available runner capacity for requested repository and labels"
+		if len(reasons) > 0 {
+			sort.Strings(reasons)
+			msg += ": " + strings.Join(reasons, "; ")
+		}
+		writeError(w, http.StatusConflict, "full", msg)
 		return
 	}
 	sort.Slice(cands, func(i, j int) bool {

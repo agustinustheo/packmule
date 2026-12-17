@@ -101,6 +101,48 @@ func TestCoordinatedReportsVMsThatDoNotFitAsUnavailable(t *testing.T) {
 	}
 }
 
+// The real case: 10 GiB VMs, a 6 GiB reserve and 12 GiB available. The pool
+// still takes work, but the coordinator must say why its slots are gone.
+func TestCoordinatedReportSaysWhyMemoryMakesSlotsUnavailable(t *testing.T) {
+	h := newCoordHarness(t)
+	m, _, _, _ := newCoordinatedManager(t, h, coordinatedYAML(h.agent.BaseURL))
+	pass(t, m)
+	pool := runnerPool(0, 2, 1)
+	pool.Memory = 10 * config.GiB
+	cs := &coordPoolState{pool: pool, verdict: allow, baseValid: true}
+	m.Cfg.Host.ReserveMemory = 6 * config.GiB
+	mem := m.newMemBudget(hostload.Load{MemAvailable: int64(12 * config.GiB)}, true, nil)
+	m.mu.Lock()
+	m.mem = mem
+	m.mu.Unlock()
+	r, _ := m.buildPoolReport(cs, false)
+	want := "not enough memory for another 10GiB VM: host.reserve_memory 6GiB, 12GiB available"
+	if r.UnavailableSlots != 2 || !r.AcceptingWork || r.Reason != want {
+		t.Fatalf("want 2 unavailable slots, accepting work and reason %q, got %+v", want, r)
+	}
+
+	m.Cfg.Host.MaxVMMemory = 15 * config.GiB
+	mem = m.newMemBudget(hostload.Load{MemAvailable: int64(64 * config.GiB)}, true,
+		[]lima.Instance{{Name: "packmule-ci-1", Status: lima.StatusRunning, Memory: int64(10 * config.GiB)}})
+	m.mu.Lock()
+	m.mem = mem
+	m.mu.Unlock()
+	cs.views = []VMView{runnerVM(1, "empty")}
+	r, _ = m.buildPoolReport(cs, false)
+	want = "not enough memory for another 10GiB VM: host.max_vm_memory 15GiB, packmule VMs have 10GiB"
+	if r.UnavailableSlots != 1 || !r.AcceptingWork || r.Reason != want {
+		t.Fatalf("want 1 unavailable slot, accepting work and reason %q, got %+v", want, r)
+	}
+
+	// No reason when the VMs fit.
+	m.mu.Lock()
+	m.mem.left = int64(10 * config.GiB)
+	m.mu.Unlock()
+	if r, _ = m.buildPoolReport(cs, false); r.UnavailableSlots != 0 || r.Reason != "" {
+		t.Fatalf("the second VM fits: want no unavailable slot and no reason, got %+v", r)
+	}
+}
+
 func TestStoppedVMsAboveMaxAreNotColdCapacity(t *testing.T) {
 	h := newCoordHarness(t)
 	m, _, _, _ := newCoordinatedManager(t, h, coordinatedYAML(h.agent.BaseURL))

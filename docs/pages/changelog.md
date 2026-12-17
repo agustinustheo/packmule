@@ -8,6 +8,8 @@ User-visible changes in each packmule release, newest first.
 
 ## Unreleased (main)
 
+- **Coordinated pools say why memory holds slots back.** When VMs do not fit in memory, the pool's `reason` in the coordinator's `/v1/status` names the limit with the numbers, such as `not enough memory for another 10GiB VM: host.reserve_memory 6GiB, 12GiB available`, while the pool still takes work. The coordinator's 409 `full` reply to a reservation now adds the reasons of the pools that serve the repository and labels but have no room, as in `no available runner capacity for requested repository and labels: host1/ci: not enough memory for ...`. The status code and the `full` code do not change.
+
 ## v0.5.0
 
 - **Disk caps and disk priority (`disk_io`).** `host.disk_io` caps the read and write bandwidth and IOPS of each VM's disks, and on Linux sets the VMs' disk priority to `low` or `idle`, so a slow disk stays usable for the owner. Pools can override each value. The agent applies them to running VMs on every pass, without a restart and without root. Caps need QEMU VMs (on macOS, `lima.vm_type: qemu`).
