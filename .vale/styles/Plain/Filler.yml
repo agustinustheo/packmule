@@ -1,0 +1,16 @@
+extends: existence
+message: "'%s' is filler. Delete it and say the point."
+level: error
+ignorecase: true
+tokens:
+  - it'?s (worth|important to) (noting|note|mention(ing)?|remember(ing)?)( that)?
+  - it should be noted( that)?
+  - please note( that)?
+  - at its core
+  - when it comes to
+  - in today'?s [a-z-]+ (world|landscape|era)
+  - the fact that
+  - (basically|essentially|simply put)
+  - a (wide|broad|diverse) (range|array|variety) of
+  - plays? a (key|crucial|vital|pivotal|central) role
+  - designed to (help|make|ensure)

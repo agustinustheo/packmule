@@ -16,7 +16,7 @@ Run `make test` and `make lint` before each commit. CI runs the same checks.
 The guest scripts in `internal/guest/*.sh` run inside the VMs:
 `packmule-guest.sh` as root, `packmule-worker.sh` as the build box user
 `builder`. Keep them shellcheck-clean, and keep their exit codes (2, 75, 76, 77, 78, 79) and
-the `configure` keys compatible: a new host must work with an old guest until
+the `configure` keys compatible. A new host must work with an old guest until
 the agent installs the new guest scripts, and the other way around.
 
 ## Rules for changes
@@ -87,3 +87,18 @@ Every release must update the docs site. Do these steps in this order:
   `git log -10 --format=%s` for the style.
 - Do not add a `Co-Authored-By` line or any other attribution line.
 - Commit or push only when the user tells you to.
+
+## Prose lint
+
+Run Vale on each Markdown file that you add or change: `vale <files>`. The
+rules are in `.vale/styles/Plain`. Fix every error before you finish. A
+warning is advice: fix it when the plain version reads better.
+
+Vale checks words, not structure. Also:
+
+- Write prose. Use a list only for real lists, such as steps or options.
+- Do not end a section with a summary of that section.
+- Delete a sentence that only repeats the sentence before it.
+- Use a heading only for a section longer than a few sentences.
+- If a rule flags correct text, such as a product name, tell the user. Do not
+  add a Vale ignore comment.

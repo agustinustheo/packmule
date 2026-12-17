@@ -71,7 +71,12 @@ function readPage(dir, slug) {
   const meta = Object.fromEntries(
     match[1].split("\n").map((line) => {
       const i = line.indexOf(":");
-      return [line.slice(0, i).trim(), line.slice(i + 1).trim()];
+      const val = line.slice(i + 1).trim();
+      const unquoted =
+        (val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))
+          ? val.slice(1, -1)
+          : val;
+      return [line.slice(0, i).trim(), unquoted];
     }),
   );
   return { slug, ...meta, body: raw.slice(match[0].length) };

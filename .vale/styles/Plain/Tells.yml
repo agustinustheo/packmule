@@ -1,0 +1,9 @@
+extends: existence
+message: "'%s' is a common AI tell. Keep it only if it reads better than the plain version."
+level: warning
+ignorecase: true
+nonword: true
+tokens:
+  - '—'
+  - ' -- '
+  - '\b(no|zero) [a-z-]+, (no|zero) [a-z-]+(, (no|zero) [a-z-]+)?\b'

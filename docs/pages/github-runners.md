@@ -1,82 +1,50 @@
 ---
-title: Step 3: Add GitHub runners
+title: "Step 3: Add GitHub runners"
 step: 3
 ---
 
 # Step 3: Add GitHub runners
 
-This step adds a self-hosted GitHub Actions runner pool on your machine and
-connects a workflow to it.
+Add a runner pool to `~/.config/packmule/packmule.yaml` (or run `packmule init --repo you/app`):
 
-## Actions
+```yaml
+pools:
+  - name: runner
+    kind: runner
+    vms: {min: 0, max: 3}
+    slots: 2
+    cpus: 4
+    memory: 8GiB
+    disk: 60GiB
+    runner:
+      repo: you/app        # or org: your-org with repos: [app, lib]
+      labels: [packmule]
+```
 
-1. Add a runner pool to `~/.config/packmule/packmule.yaml`. If you have no
-   config file yet, run `packmule init --repo you/app` to generate one. See
-   [the config reference](config.md) for every field.
+Check access and make sure the agent is running (`vms.min: 0` needs the agent to start VMs on demand):
 
-   ```yaml
-   pools:
-     - name: runner
-       kind: runner
-       vms: {min: 0, max: 3}
-       slots: 2
-       cpus: 4
-       memory: 8GiB
-       disk: 60GiB
-       runner:
-         repo: you/app
-         labels: [packmule]
-   ```
+```sh
+packmule doctor
+packmule service install   # skip if already installed
+```
 
-   Point `runner.repo` at a repository, or use `runner.org` with `runner.repos`
-   for an organization.
+Target the pool in GitHub Actions:
 
-2. Check GitHub access and make sure the agent runs:
+```yaml
+jobs:
+  test:
+    runs-on: [self-hosted, packmule]
+```
 
-   ```sh
-   packmule doctor
-   ```
+Push a commit and watch `packmule status`.
 
-   If you installed the agent in Step 2, it picks up the new pool on its next
-   pass. Otherwise, start it with `packmule service install`. With
-   `vms.min: 0`, `packmule up` alone starts no VMs while no jobs wait, so the
-   agent must run to answer new jobs.
+## Scaling and lifecycle
 
-3. Use the pool's labels in your GitHub Actions workflow:
+1. The agent counts queued jobs (across queued and in-progress runs) whose labels all match the pool.
+2. It sizes VMs to `[vms.min, vms.max]`, starting stopped VMs before cloning new ones.
+3. Each empty slot registers one single-use JIT runner.
+4. Extra VMs idle for `idle_timeout` stop or delete (`scale_down`) after removing idle GitHub registrations. Running jobs are never interrupted.
 
-   ```yaml
-   jobs:
-     test:
-       runs-on: [self-hosted, packmule]
-   ```
+After each job, packmule wipes the slot user or deletes the VM (`recycle: vm`). With `runner.keep_cache: true`, `_work`, tool cache, and the pnpm store stay, while pnpm's side-effects cache stays off so native modules (like Electron) do not leak across jobs.
 
-4. Push a commit or trigger the workflow to run a job.
-
-## What you should see
-
-- `packmule doctor` confirms GitHub API access for your repository or organization.
-- When a matching workflow job queues, the agent starts a VM, registers a single-use JIT runner, and `packmule status` shows the running job.
-- After the job finishes, the runner exits and packmule wipes the slot user before registering a fresh runner. With [`runner.keep_cache: true`](config.md), the slot keeps its `_work` folder, tool cache and pnpm store, and turns off pnpm's side-effects cache, so a native module that one job built for another target, such as Electron, does not reach the next job.
-- When Lima reports a VM as Broken for a minute, packmule stops it, so its next start uses its own disk. If it is Broken again before it has worked, packmule saves its Lima logs in the `broken/` folder of the fleet's state directory (`packmule doctor` prints it) and deletes it.
-
-## How runner scaling works
-
-1. The agent counts queued jobs whose labels all appear in the pool's labels. It checks both queued runs and in-progress runs, because a run with one finished job is "in progress" while its next job waits.
-2. It calculates how many VMs it needs for running and waiting jobs, clamped between `vms.min` and `vms.max`.
-3. It starts stopped VMs first, then clones new VMs from the base image.
-4. It fills each empty slot with a fresh JIT runner.
-5. The agent stops (or deletes, depending on `scale_down`) any VM above `vms.min` that runs no job for `idle_timeout`. It removes waiting runners from GitHub first, so no job lands on a stopping VM. It never stops a VM with a running job.
-
-Runners are named `<host>-<pool>-<vm>-<slot>-<unix time>`. The agent deletes
-offline runners with this host's prefix that are older than 10 minutes so dead
-VMs do not leave ghosts behind. Give each host its own `host.name` when several
-hosts serve the same repository.
-
-If a runner exits within 90 seconds without taking a job, packmule puts that
-slot on hold for 5 minutes. Run `packmule logs VM SLOT` to see why.
-
-With `version: latest`, the agent checks for runner binary updates once a day.
-GitHub rejects runners that are too old, so keep `version: latest` unless you
-need to pin a specific version.
-
-Next, [share build boxes between machines](share-build-boxes.md).
+Runners register as `<host>-<pool>-<vm>-<slot>-<unix-time>`; offline runners matching this host older than 10m are pruned, so give each host a unique `host.name`. A runner exiting within 90s without a job puts its slot on a 5m hold (`packmule logs VM SLOT`). `version: latest` checks daily for runner updates. Broken VMs recover automatically ([Troubleshooting](troubleshooting.md)).

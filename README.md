@@ -20,71 +20,41 @@
 
 </div>
 
-packmule is a Go CLI that turns spare Macs and Linux machines into [Lima](https://lima-vm.io)
-VM pools for two jobs:
+packmule turns spare Macs and Linux hosts into [Lima](https://lima-vm.io) VM pools:
 
-- **GitHub Actions runners.** Single-use JIT runners start when jobs wait and exit after one job.
-- **Build boxes.** `packmule run -- make test` runs a command in a VM on a snapshot of your Git checkout, on this machine or another host. It installs dependencies there first, keeps secret files such as `.env` local, and with `--staged` checks only what you are about to commit.
+- **GitHub Actions runners:** single-use JIT runners that scale with queued jobs.
+- **Build boxes:** `packmule run -- make test` runs commands on a Git snapshot in a local or remote VM, with auto-installed dependencies, local secret exclusion (`.env`), and `--staged` for pre-commit hooks.
 
-packmule pauses new work when the host is busy, so your machine stays usable.
-Standalone runner pools need no Kubernetes, no public IP and no webhooks. An
-optional coordinator routes CI jobs to free machines and overflows to cloud
-runners (Blacksmith or GitHub-hosted) when your fleet is full, busy or offline.
+New work pauses when the host is busy. Standalone pools need no Kubernetes, public IP, or webhooks; an optional coordinator routes CI across hosts and overflows to cloud runners (Blacksmith or GitHub-hosted).
 
 > [!CAUTION]
-> Jobs run code on your hardware. Use packmule only for people and private
-> repositories you trust. packmule refuses public repositories by default.
+> Jobs run code on your hardware. Use only for trusted people and private repos (public repos are refused by default).
 
 ## Quick start
 
-You need Lima 2.0 or newer. Install packmule with Go 1.27.5 or newer, or take a
-binary from the [latest release](https://github.com/agustinustheo/packmule/releases/latest).
+Needs [Lima](https://lima-vm.io/docs/installation/) 2.0+ and Go 1.27.5+ (or a [release binary](https://github.com/agustinustheo/packmule/releases/latest)).
 
 ```sh
 go install github.com/agustinustheo/packmule/cmd/packmule@latest
-packmule init        # write ~/.config/packmule/packmule.yaml
-packmule doctor      # check Lima, keys, ports and GitHub access
-packmule up          # build the base image and start the VMs
-cd ~/your-repo       # packmule run sends a snapshot of this Git checkout
-packmule run -- hostname
+packmule init        # write ~/.config/packmule/packmule.yaml (macOS: set idle_seconds: 0 to test now)
+packmule doctor      # check Lima, keys, ports, and GitHub access
+packmule up          # build base image and start VMs
+cd ~/your-repo && packmule run -- hostname
 ```
 
-On a Mac, `packmule init` sets `host.idle_seconds: 600`, so `packmule up`
-starts no VM while you use the Mac. To try it now, set `idle_seconds: 0` in
-the config first ([details](https://docs.packmule.run/first-build-box)).
+## Docs
 
-## Learn more
+Steps: [Install](https://docs.packmule.run/install) → [First build box](https://docs.packmule.run/first-build-box) → [GitHub runners](https://docs.packmule.run/github-runners) → [Share build boxes](https://docs.packmule.run/share-build-boxes) → [Coordinator](https://docs.packmule.run/coordinator)
 
-The docs go one step at a time:
-
-1. [Install packmule](https://docs.packmule.run/install)
-2. [Run your first build box](https://docs.packmule.run/first-build-box)
-3. [Add GitHub runners](https://docs.packmule.run/github-runners)
-4. [Share build boxes between machines](https://docs.packmule.run/share-build-boxes)
-5. [Route CI across machines](https://docs.packmule.run/coordinator)
-
-Reference: [commands](https://docs.packmule.run/commands),
-[config](https://docs.packmule.run/config),
-[security](https://docs.packmule.run/security),
-[troubleshooting](https://docs.packmule.run/troubleshooting) and
-[FAQ](https://docs.packmule.run/faq).
+Reference: [Commands](https://docs.packmule.run/commands) · [Config](https://docs.packmule.run/config) · [Busy host](https://docs.packmule.run/busy-host) · [Security](https://docs.packmule.run/security) · [Troubleshooting](https://docs.packmule.run/troubleshooting) · [FAQ](https://docs.packmule.run/faq)
 
 ## Development
 
 ```sh
-make test        # unit tests
-make lint        # go vet and shellcheck
-make build
-make smoke       # opt-in end-to-end test with a real Lima build box (needs Python 3 and internet)
+make test    # unit tests
+make lint    # go vet + shellcheck
+make build   # bin/packmule
+make smoke   # real Lima VM end-to-end test (needs Python 3 + internet)
 ```
 
-The guest side is two shell scripts in `internal/guest`. packmule installs them
-into each VM and updates them when they change.
-
-The docs pages are Markdown in `docs/pages`. The homepage is
-`site/home/index.html`. To build and deploy both sites to Cloudflare, run
-`npm ci` and `npm run deploy` in `site/`, logged in with `cf auth login`.
-
-## License
-
-Apache License 2.0. See [LICENSE](LICENSE).
+Guest scripts live in `internal/guest` and auto-update inside VMs. Docs live in `docs/pages`; deploy from `site/` via `cf auth login && npm ci && npm run deploy`. Apache 2.0 ([LICENSE](LICENSE)).

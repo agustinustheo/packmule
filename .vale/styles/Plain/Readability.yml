@@ -1,0 +1,6 @@
+extends: metric
+message: "Flesch-Kincaid grade is %s. Aim for 10 or below: shorter sentences, plainer words."
+level: warning
+formula: |
+  (0.39 * (words / sentences)) + (11.8 * (syllables / words)) - 15.59
+condition: "> 10"

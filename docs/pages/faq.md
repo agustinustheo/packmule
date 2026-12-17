@@ -4,25 +4,22 @@ title: FAQ and limits
 
 # FAQ and limits
 
-**Will this slow down my laptop while I work or run coding agents?**
-No. Before starting new VMs or accepting new jobs, packmule checks free memory, CPU usage outside packmule VMs, and (on macOS) recent keyboard or mouse activity or an app keeping the display awake. With `stop_vms_when_busy: true`, idle VMs stop to hand memory back.
+**Will this slow down my laptop?**
+No. packmule checks free memory, non-VM CPU, and (on macOS) recent input or display-awake apps before accepting work. `stop_vms_when_busy: true` stops idle VMs to free memory ([When the host is busy](busy-host.md)).
 
-**What happens to my CI if my machines are full, busy, or asleep?**
-Use a coordinated pool with `policy: packmule-preferred` (the default in [route/action.yml](https://github.com/agustinustheo/packmule/blob/main/route/action.yml)). Jobs use your local machines when slots are free and overflow immediately to Blacksmith or GitHub-hosted runners when your fleet is full or unreachable.
+**What if my machines are full, busy, or asleep?**
+Use a coordinated pool with `policy: packmule-preferred` ([Route CI across machines](coordinator.md)). Jobs overflow immediately to Blacksmith or GitHub-hosted runners.
 
 **Do I need Kubernetes, a public IP, or webhooks?**
-No. packmule is a single Go binary driving Lima. Standalone runner pools poll the GitHub API directly, so they work behind home Wi-Fi and NAT with zero inbound ports.
+No. Standalone pools poll GitHub from one Go binary behind NAT with no open inbound ports.
 
-**Are my secrets and home network safe from CI jobs?**
-By default, VMs mount no host directories, block LAN, Tailscale, and host-gateway traffic, and refuse public repositories. Your GitHub token stays on the host; each VM receives only a single-use GitHub JIT runner registration. See [Security](security.md) for details.
-
-**Can I run macOS or Windows CI runners?**
-Not yet. Runner VMs are Linux (`x86_64` or `arm64`) running inside Lima on macOS or Linux hosts.
+**Are secrets and my LAN isolated?**
+By default, VMs mount no host files, block LAN/Tailscale/host traffic, refuse public repos, and never see your GitHub token ([Security](security.md)).
 
 ## Limits
 
-- Runner VMs are Linux only. macOS and Windows runners are out of scope for now.
-- Standalone scaling polls the GitHub API instead of using webhooks. A new job waits up to one poll interval plus VM start time.
-- On Linux hosts, `limactl clone` copies the whole base disk, so a new VM takes a minute or two. On macOS, APFS clones are nearly instant.
-- Build box worktrees store one checkout per slot, so disk usage grows with slots and repositories.
-- The owner idle check works only on macOS.
+- Linux VMs only (`x86_64` or `arm64`); macOS and Windows guests are not supported yet.
+- Standalone pools poll GitHub instead of using webhooks, adding up to one poll interval plus VM startup time.
+- On Linux, `limactl clone` copies the whole base disk (1–2 minutes); macOS APFS clones are near-instant.
+- Build box worktrees persist per repo and slot, so disk use grows with repos and slots.
+- `host.idle_seconds` works on macOS only.

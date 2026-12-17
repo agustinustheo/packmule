@@ -1,0 +1,14 @@
+extends: substitution
+message: "Use '%s' instead of '%s'."
+level: error
+ignorecase: true
+swap:
+  in order to: to
+  utiliz(e|es|ed|ing): use
+  (prior to): before
+  (a number of): some
+  (due to the fact that): because
+  (in the event that): if
+  (at this point in time): now
+  (allows you to|enables you to): lets you
+  (ensure that): make sure

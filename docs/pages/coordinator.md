@@ -1,33 +1,21 @@
 ---
-title: Step 5: Route CI across machines
+title: "Step 5: Route CI across machines"
 step: 5
 ---
 
 # Step 5: Route CI across machines
 
-This step adds a coordinator that routes GitHub Actions jobs across multiple
-packmule hosts and overflows to cloud runners (such as Blacksmith or
-GitHub-hosted runners) when your fleet is full or offline.
+The optional coordinator routes CI across multiple hosts and overflows to cloud runners (Blacksmith or GitHub-hosted) when your fleet is full or offline. Coordinated pools use [route/action.yml](https://github.com/agustinustheo/packmule/blob/main/route/action.yml) instead of GitHub polling and can coexist with standalone pools.
 
-Standalone runner pools (`coordinated: false`, the default) poll GitHub's job
-queue on their own. Coordinated pools use the coordinator and the composite
-routing action in [route/action.yml](https://github.com/agustinustheo/packmule/blob/main/route/action.yml).
-Both pool types can run side by side on the same host.
+## 1. Start the coordinator
 
-## Actions
-
-### 1. Run the coordinator
-
-Generate two **distinct** random tokens: one for `packmule agent` hosts and one
-for GitHub Actions routing jobs. `packmule coordinator` refuses to start if
-either token is missing or if both are identical.
+Use two **distinct** tokens (`--agent-token-file` / `--router-token-file` also work); matching or missing tokens fail startup:
 
 ```sh
 export PACKMULE_COORDINATOR_AGENT_TOKEN="$(openssl rand -hex 32)"
 export PACKMULE_COORDINATOR_ROUTER_TOKEN="$(openssl rand -hex 32)"
 
-# Defaults to loopback (127.0.0.1:8787). Bind a Tailscale/WireGuard/LAN IP or
-# pass --tls-cert / --tls-key when serving remote hosts and GitHub Actions.
+# Bind a private IP or add --tls-cert / --tls-key for remote callers.
 packmule coordinator \
   --listen 127.0.0.1:8787 \
   --allow-repo owner/app \
@@ -35,49 +23,26 @@ packmule coordinator \
   --reservation-ttl 10m
 ```
 
-You can also pass `--agent-token-file` and `--router-token-file` to read tokens
-from permission-restricted files instead of environment variables.
+## 2. Configure each agent host
 
-### 2. Opt a runner pool in on each agent host
-
-Add the `coordinator` block and set `runner.coordinated: true` in
-`~/.config/packmule/packmule.yaml`:
+Add `coordinator` and `runner.coordinated: true` to `packmule.yaml`, give each host a unique `host.name`, export `PACKMULE_COORDINATOR_AGENT_TOKEN`, check with `packmule doctor`, and run `packmule agent`:
 
 ```yaml
 coordinator:
-  url: https://packmule-coord.example.ts.net   # or private network / reverse proxy URL
+  url: https://packmule-coord.example.ts.net
   token_env: PACKMULE_COORDINATOR_AGENT_TOKEN
-
 pools:
   - name: runner
     kind: runner
     vms: {min: 0, max: 3}
     slots: 2
     idle_timeout: 15m
-    runner:
-      repo: owner/app
-      labels: [packmule]
-      coordinated: true
+    runner: {repo: owner/app, labels: [packmule], coordinated: true}
 ```
 
-Give each host a unique `host.name`. Export `PACKMULE_COORDINATOR_AGENT_TOKEN`
-on each agent host, run `packmule doctor` to verify, and start `packmule agent`.
+## 3. Route jobs in GitHub Actions
 
-### 3. Route jobs in GitHub Actions
-
-Store the **router** token (never the agent token) in repository secrets as
-`PACKMULE_ROUTER_TOKEN`. Store the coordinator URL in repository variables as
-`PACKMULE_COORDINATOR_URL`.
-
-The routing job needs Python 3 and network access to the coordinator URL. For a
-private endpoint, connect the routing job to your private network first.
-Loopback on a GitHub-hosted runner cannot reach your server.
-
-Replace `COMMIT_SHA` below with a trusted revision containing the action. Keep
-the routing job independent of pull request code. Grant the router token only to
-trusted repositories, and never make it an unrestricted organization secret. The
-caller supplies the repository name, so `--allow-repo` cannot authenticate a
-workflow. Restrict organization runner groups separately.
+Save the **router** token (never the agent token) in secret `PACKMULE_ROUTER_TOKEN` and the URL in variable `PACKMULE_COORDINATOR_URL`. The `route` job needs Python 3 and network access to the coordinator.
 
 ```yaml
 jobs:
@@ -96,7 +61,6 @@ jobs:
           labels: self-hosted,packmule
           fallback_runner: blacksmith-4vcpu-ubuntu-2404
           provision_timeout_seconds: "90"
-
   test:
     needs: route
     runs-on: ${{ fromJSON(needs.route.outputs.runner) }}
@@ -105,55 +69,22 @@ jobs:
       - run: make test
 ```
 
-Request one reservation per downstream job. For a matrix, put the route and
-build jobs in a reusable workflow and pass a distinct `job_key` for each leg.
-Sharing one routing output across multiple builds leaves all but one waiting on
-a single-use runner.
+Pin `COMMIT_SHA`, keep PR code out of `route`, and scope `PACKMULE_ROUTER_TOKEN` to trusted repos (never an unrestricted org secret; `--allow-repo` is not caller auth). Request one reservation per job; for a matrix, wrap `route` + build in a reusable workflow with a unique `job_key` per leg.
 
-## What you should see
+## How it works and policies
 
-- `packmule doctor` confirms the agent can reach the coordinator.
-- When a workflow runs, the `route` job reserves a free slot on an available host, waits for the JIT runner to come online, and passes its unique label to the `test` job.
-- When all local hosts are full, busy, or offline, `packmule-preferred` immediately outputs `fallback_runner` so the `test` job runs in the cloud without waiting.
+Agents report free slots to the coordinator. `route` reserves one matching slot (preferring warm VMs; identical `(repo, run, attempt, job_key)` calls reuse one reservation). The agent registers a JIT runner with that unique label; once online on GitHub, the lease restarts and `route` outputs the label. Cancelled or expired idle reservations clean up without interrupting running jobs.
 
-## How coordinated routing works
+When a job ends, the agent wipes its slot and unpacks the next runner in the background right away (helpful with `runner.keep_cache` on a slow disk). Reservations prefer clean slots and wait on cleaning ones while heartbeats continue.
 
-Each agent reports its capacity and active reservations to one coordinator. For
-a coordinated pool, reservations replace GitHub queue polling. The coordinator
-assigns one slot per request and prefers an idle slot on a running VM. Requests
-with the same repository, run, attempt, and job key share one reservation.
-
-Pool labels select which host can take the job. The agent asks GitHub for a JIT
-runner with only the unique reservation label. Once GitHub reports the runner
-online, the routing action returns that label as JSON and GitHub dispatches the
-downstream job. The lease timer restarts at readiness so a slow boot still
-leaves time for dispatch. The agent removes idle registrations after
-cancellation or expiry while protecting running jobs.
-
-When a job ends, the agent wipes its slot and unpacks the next runner right
-away, in the background. The next reservation then only registers and starts
-a runner, instead of waiting for the wipe of the last job's files, which takes
-longest with `runner.keep_cache` on a slow disk. A reservation goes to a slot
-that is already clean first, and waits for a slot that is being cleaned, while
-the agent keeps sending heartbeats.
-
-## Routing policies
-
-The `policy` input controls fallback and retry behavior. Unknown values fail
-immediately with a non-zero exit code.
-
-| Policy | Behavior |
+| Policy | Behavior (unknown policies fail non-zero) |
 | --- | --- |
-| `packmule-preferred` *(default)* | Reserves a packmule slot and waits up to `provision_timeout_seconds` for it to come online on GitHub. Overflows immediately to `fallback_runner` (no retry delay) when packmule is full, unreachable, or unconfigured. Cancels and overflows if provisioning times out. |
-| `packmule-only` | Retries for local packmule capacity until `provision_timeout_seconds` elapses. Fails with a non-zero exit code if unavailable, misconfigured, or timed out. Never routes to an external runner. |
-| `blacksmith-only` | Outputs `fallback_runner` as JSON right away. Makes no network calls and needs no coordinator URL or token secret. |
+| `packmule-preferred` *(default)* | Reserves a local slot and waits `provision_timeout_seconds`. Overflows to `fallback_runner` immediately if full/unreachable/unconfigured, or on timeout. |
+| `packmule-only` | Retries until `provision_timeout_seconds`, then fails non-zero. Never overflows. |
+| `blacksmith-only` | Outputs `fallback_runner` immediately with no coordinator calls or secrets. |
 
-## Deployment limits
+The policy governs the build job; `route` still runs on its own `runs-on`.
 
-- **Choosing a policy.** Use `packmule-preferred` for ordinary CI, `packmule-only` when work must stay local, and `blacksmith-only` for jobs that need external capacity. The policy applies to the build job. The routing job itself still runs on the runner you specify, even for `packmule-only`.
-- **Network and token isolation.** Use TLS or an encrypted private network. Keep agent and router tokens separate. Each router token grants access to every repository served by that coordinator, so run separate coordinators across trust boundaries and restrict `--allow-repo`.
-- **Single in-memory coordinator.** Run one coordinator instance. It stores reservations in memory, so restarting it clears current assignments. Agents report capacity again and clean up idle registrations while running jobs continue. An agent goes stale after 45 seconds by default.
-- **Cold boots and timeouts.** Cold boots can take longer than the default 90-second routing wait. Set `vms.min: 1` to keep a VM warm, or raise `provision_timeout_seconds` and `reservation_ttl_seconds` together. The action requests a 300-second lease by default, and the coordinator clamps leases to 30 to 900 seconds unless configured otherwise. For latency-sensitive jobs, set `warm_only: "true"` with `packmule-preferred` to overflow straight to `fallback_runner` when no running VM has an idle slot.
-- **No mid-job fallback.** Fallback happens before the build is queued. If the chosen runner disappears after routing, GitHub cannot move that job to the fallback runner. Rerun the routing job along with the build to get a new reservation.
+## Limits
 
-You have finished all five setup steps. See [Commands](commands.md) and [Config reference](config.md) for daily use.
+Run one coordinator: state is in-memory, so restarts clear reservations while running jobs finish (agents go stale after `45s`). Cold boots can exceed 90s; keep `vms.min: 1`, set `warm_only: "true"` with `packmule-preferred` to overflow when no warm slot is free, or raise `provision_timeout_seconds` and `reservation_ttl_seconds` together (default lease `300s`, clamped to `30s`–`900s`). Fallback happens before dispatch; if a runner vanishes mid-flight, rerun both `route` and the build. Use TLS or a private network, restrict `--allow-repo` and org runner groups, and isolate teams on separate coordinators.

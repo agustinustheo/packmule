@@ -1,65 +1,30 @@
 ---
-title: Step 1: Install packmule
+title: "Step 1: Install packmule"
 step: 1
 ---
 
 # Step 1: Install packmule
 
-This step checks the requirements, installs the `packmule` binary, and checks that it runs.
-
 ## Requirements
 
-- [Lima](https://lima-vm.io/docs/installation/) 2.0 or newer (`brew install lima` on macOS, or the release tarball on Linux).
-- On Linux: QEMU (`sudo apt install qemu-system-x86 ovmf`, or the arm64 packages) and access to `/dev/kvm` (`sudo usermod -aG kvm $USER`).
-- `git`, `ssh`, and `ssh-keygen`.
-- Go 1.27.5 or newer (only needed for `go install` or building from source).
-- For runner pools only: a GitHub token with admin rights on the repository or organization. packmule reads `$GITHUB_TOKEN`, or falls back to `gh auth token`.
+- [Lima](https://lima-vm.io/docs/installation/) 2.0+ (`brew install lima` on macOS, or Linux tarball)
+- **Linux:** QEMU (`sudo apt install qemu-system-x86 ovmf`, or arm64) and `/dev/kvm` (`sudo usermod -aG kvm $USER`)
+- `git`, `ssh`, `ssh-keygen`
+- Go 1.27.5+ (only for `go install` or source builds)
+- **Runners:** repo/org admin token in `$GITHUB_TOKEN` or `gh auth token`
 
-## Actions
+## Install
 
-1. Install the binary. Pick one way:
+```sh
+# With Go (add $(go env GOPATH)/bin to PATH)
+go install github.com/agustinustheo/packmule/cmd/packmule@latest
 
-   - **With Go**, from the latest release:
+# Or from a checkout (install shellcheck for `make lint`)
+make build && export PATH="$PWD/bin:$PATH"
+```
 
-     ```sh
-     go install github.com/agustinustheo/packmule/cmd/packmule@latest
-     ```
-
-     Add your Go bin directory (`$(go env GOPATH)/bin`) to `PATH`.
-
-   - **Prebuilt**, for macOS or Linux on amd64 or arm64: download the archive for
-     your platform from the
-     [latest release](https://github.com/agustinustheo/packmule/releases/latest),
-     check it against `checksums.txt`, unpack it, and put `packmule` on `PATH`.
-
-   - **From a checkout**, to work on packmule itself:
-
-     ```sh
-     make build
-     export PATH="$PWD/bin:$PATH"
-     ```
-
-     Install ShellCheck if you also plan to run `make lint`.
-
-2. Verify the binary:
-
-   ```sh
-   packmule version
-   ```
-
-## What you should see
-
-`packmule version` prints the version string and exits with code 0.
+Prebuilt macOS/Linux (`amd64`/`arm64`) binaries and `checksums.txt` are on the [latest release](https://github.com/agustinustheo/packmule/releases/latest). Verify with `packmule version`.
 
 ## Upgrade
 
-Install the new binary the same way. If the agent runs as a service, run
-`packmule service install` again, because it writes the service file for the
-new version. If you installed it with a config file other than the default,
-name the same file again (`packmule --config FILE service install`): the
-service runs with the config you name here. Once
-the install succeeds, restart the agent on Linux with
-`systemctl --user restart packmule-agent`. On macOS, `packmule service install`
-restarts it. The VMs keep running while the agent restarts.
-
-Next, [run your first build box](first-build-box.md).
+Install the new binary the same way. If the agent runs as a service, rerun `packmule service install` (passing the same `--config FILE` if non-default) to update the service file. On Linux, run `systemctl --user restart packmule-agent`; macOS restarts automatically. Running VMs stay up during the restart.

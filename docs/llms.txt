@@ -1,28 +1,20 @@
 # packmule
 
-> packmule is a Go CLI that turns spare Macs and Linux machines into pools of
-> Lima VMs. It runs single-use (JIT) GitHub Actions runners that scale with the
-> job queue, and remote build boxes that run a command on a snapshot of a Git
-> checkout. Both back off when the host is busy.
+> Go CLI turning spare Macs and Linux hosts into Lima VM pools: single-use JIT GitHub Actions runners and remote build boxes (`packmule run`). Both pause when the host is busy.
 
-Agents: every docs page is Markdown at https://docs.packmule.run/<page>.md.
-All pages in one file: https://docs.packmule.run/llms-full.txt. Read the
-relevant page before you change a packmule config or run packmule commands.
+Pages as Markdown: `https://docs.packmule.run/<page>.md` · All pages: `https://docs.packmule.run/llms-full.txt`
 Source: https://github.com/agustinustheo/packmule
 
 ## Rules for agents
 
-- The config is `~/.config/packmule/packmule.yaml` (or `$PACKMULE_CONFIG`, or `--config FILE`).
-- Run `packmule doctor` first. It checks Lima, KVM or Virtualization, keys, ports and GitHub access.
-- `packmule status --json` gives machine-readable pool, VM and slot state.
-- `packmule run -- CMD...` runs CMD in a build box on a snapshot of the current checkout, including uncommitted and untracked files (untracked secret files such as `.env` stay local). Use `--target NAME` to pick a box (a full name, or a host name for any free box of that host), `--fallback fail` so that nothing runs locally, and `--staged` in a pre-commit hook to send only the staged changes. Dependencies install in the box first (from the lock file, or `setup` in `.packmule.yaml`); `--no-setup` skips that.
-- `packmule destroy` deletes VMs and base images. Ask the user before you run it.
-- Each runner registration takes one job. Then packmule wipes the slot user (with `recycle: vm`, the whole VM). With `runner.keep_cache`, only `_work`, the tool cache and the pnpm store stay. Do not keep other state in a runner.
-- The first base image build downloads an OS image and can take many minutes. Do not kill it early.
+- Config: `~/.config/packmule/packmule.yaml` (`$PACKMULE_CONFIG` or `--config FILE`).
+- Run `packmule doctor` first; use `packmule status --json` for machine-readable state.
+- `packmule run -- CMD...` snapshots the checkout (untracked secrets like `.env` stay local). Flags: `--target NAME` (box or host alias), `--fallback fail`, `--staged`, `--no-setup`.
+- Ask before running `packmule destroy` (deletes VMs and base images).
+- Runners take one job then wipe the slot user (or VM with `recycle: vm`); `runner.keep_cache` keeps only `_work`, tool cache, and pnpm store.
+- First base image build downloads an OS image (several minutes). Do not kill it early.
 
 ## Steps
-
-Follow these in order to set packmule up.
 
 {{steps}}
 
@@ -35,5 +27,5 @@ Follow these in order to set packmule up.
 
 ## Optional
 
-- [Routing action](https://github.com/agustinustheo/packmule/blob/main/route/action.yml): GitHub composite action that reserves a coordinated packmule runner and falls back to cloud runners.
+- [Routing action](https://github.com/agustinustheo/packmule/blob/main/route/action.yml): composite action reserving a coordinated runner with cloud overflow.
 - [License: Apache 2.0](https://github.com/agustinustheo/packmule/blob/main/LICENSE)

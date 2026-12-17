@@ -4,127 +4,91 @@ title: Config reference
 
 # Config reference
 
-A full example with every field:
+Default path: `~/.config/packmule/packmule.yaml` (`$PACKMULE_CONFIG` or `--config`). Unknown fields fail validation. The agent hot-reloads before each pass and keeps the last valid config on error. Keep top-level `id` unchanged to keep the same fleet.
 
-```yaml
-# id: ...                   # keep the value written by packmule init
-host:
-  name: host1                 # goes into runner names. Default: the short host name
-  reserve_memory: 3GiB       # no new work while less memory than this is free, and a VM starts only if this stays free after it. Default 2GiB
-  max_vm_memory: 8GiB        # most memory all packmule VMs of this host may have together. Default 0: no limit
-  max_cpu_percent: 75        # no new work while CPU use outside packmule VMs is this high. Default 75
-  idle_seconds: 0            # macOS only: no new work until nobody used the Mac (input, video or call) for this long
-  stop_vms_when_busy: false  # stop VMs that run no job while the host takes no work
-  awdl_off_while_busy: false # macOS only: AirDrop (awdl0) off while a job runs; needs a sudoers rule
-  interval: 15s              # time between agent passes
-  state_dir: ~/.local/state/packmule  # root for per-config state
-  disk_io:                   # caps for EACH VM's disks, so a slow disk stays usable. Default: none
-    read_bandwidth: 60M      # bytes per second; 0 or unset: no cap
-    write_bandwidth: 30M
-    read_iops: 1500
-    write_iops: 600
-    priority: low            # Linux only: normal (default), low or idle; orders the VMs within their io cgroup, see busy-host
+## `host`
 
-lima:
-  limactl: limactl
-  template: ubuntu-24.04     # any Lima image template: debian-12, ubuntu-26.04, ...
-  vm_type: ""                # vz, qemu or krunkit. Empty lets Lima choose
-  dns: [1.1.1.1, 8.8.8.8]
-  start_timeout: 30m
+| Field | Default | Effect |
+| --- | --- | --- |
+| `name` | short hostname | Runner name prefix; must be unique per repo. |
+| `reserve_memory` | `2GiB` | Min free memory to accept work and start another VM. |
+| `max_vm_memory` | `0` (no limit) | Max combined configured `memory` of all running packmule VMs. |
+| `max_cpu_percent` | `75` | Max non-VM host CPU to accept work. |
+| `idle_seconds` | `0` | macOS: required idle seconds (`init` sets `600`). |
+| `stop_vms_when_busy` | `false` | Stop idle VMs while busy ([details](busy-host.md)). |
+| `awdl_off_while_busy` | `false` | macOS: turn `awdl0` off during jobs (needs `sudoers`). |
+| `interval` | `15s` | Time between agent passes. |
+| `state_dir` | `~/.local/state/packmule` | Root for per-fleet state and broken VM logs. |
+| `disk_io.read_bandwidth` / `write_bandwidth` | `0` (no cap) | Per-VM bytes/sec cap (e.g. `60M`, `30M`). |
+| `disk_io.read_iops` / `write_iops` | `0` (no cap) | Per-VM IOPS cap (e.g. `1500`, `600`). |
+| `disk_io.priority` | `normal` | Linux only: `normal`, `low`, or `idle` ([details](busy-host.md)). |
 
-github:
-  api_url: https://api.github.com   # change for GitHub Enterprise Server
-  token_env: GITHUB_TOKEN
-  token_command: [gh, auth, token]
+## `lima`, `github`, and `coordinator`
 
-# Optional: only needed when a runner pool sets runner.coordinated: true.
-coordinator:
-  url: http://100.64.0.1:8787       # private network (Tailscale/WireGuard/LAN) or HTTPS URL
-  token_env: PACKMULE_COORDINATOR_AGENT_TOKEN
-  # token_command: [...]            # optional command printing the agent token
+| Field | Default | Effect |
+| --- | --- | --- |
+| `lima.limactl` | `limactl` | Path or name of Lima CLI. |
+| `lima.template` | `ubuntu-24.04` | Default Lima image (e.g. `debian-12`, `ubuntu-26.04`). |
+| `lima.vm_type` | `""` | `vz`, `qemu`, or `krunkit` (empty = Lima default). |
+| `lima.dns` | `[1.1.1.1, 8.8.8.8]` | Public DNS resolvers inside VMs. |
+| `lima.start_timeout` | `30m` | Timeout to create and provision one VM. |
+| `github.api_url` | `https://api.github.com` | Override for GitHub Enterprise Server. |
+| `github.token_env` | `GITHUB_TOKEN` | Env var for GitHub token. |
+| `github.token_command` | `[gh, auth, token]` | Fallback command printing the GitHub token. |
+| `coordinator.url` | none | Coordinator URL (`http://` private or `https://`). |
+| `coordinator.token_env` | `PACKMULE_COORDINATOR_AGENT_TOKEN` | Env var for coordinator agent token. |
+| `coordinator.token_command` | none | Fallback command printing the agent token. |
 
-pools:
-  - name: runner             # lowercase letters and digits
-    kind: runner
-    vms: {min: 0, max: 3}
-    slots: 2                 # jobs per VM at once. Default 1
-    cpus: 4                  # default 2
-    memory: 8GiB             # default 4GiB
-    disk: 60GiB              # default 40GiB
-    template: ubuntu-24.04   # overrides lima.template
-    egress: internet         # internet (no LAN, no host) or open
-    docker: true             # install Docker Engine and let job users use it
-    packages: [build-essential, python3, unzip, zip]
-    provision: |             # root script, runs once when the base image is built
-      curl -fsSL https://deb.nodesource.com/setup_22.x | bash -
-      apt-get install -y nodejs
-    idle_timeout: 15m        # how long an extra VM may sit idle before it scales down. Default 10m
-    scale_down: stop         # stop keeps the disk for a fast start; delete frees the disk
-    disk_io: {write_bandwidth: 50M, read_iops: 0}  # each field set here, 0 too, replaces host.disk_io's
-    runner:
-      repo: you/app          # or org: your-org with repos: [app, lib]
-      labels: [packmule]       # self-hosted, linux and x64/arm64 are added
-      group: 1               # runner group ID; 1 is the default group
-      version: latest        # or a fixed actions/runner version such as 2.330.0
-      recycle: slot          # slot, or vm for a fresh VM after every job (needs slots: 1)
-      sudo: false            # passwordless sudo for job users
-      keep_cache: false      # keep _work, the tool cache and the pnpm store between jobs (trusted repos only)
-      allow_public_repos: false
-      coordinated: false     # true opts into coordinator reservations instead of queue polling
+## `pools`
 
-  - name: build
-    kind: buildbox
-    vms: {min: 1, max: 2}
-    slots: 3
-    slots_when_active: 1     # jobs per VM while the owner uses the host (idle_seconds); also for runner pools. Default 0: none
-    cpus: 6
-    memory: 12GiB
-    disk: 80GiB
-    packages: [build-essential, python3]
-    provision: |
-      su - builder -c 'curl -fsSL https://raw.githubusercontent.com/nvm-sh/nvm/v0.40.3/install.sh | bash'
-    buildbox:
-      listen: 127.0.0.1      # host address of the SSH port; a LAN or Tailscale IP shares it
-      port: 2222             # VM n listens on port + n - 1
-      authorized_keys:       # keys or key files of other machines that may run jobs
-        - ~/.ssh/laptop-packmule.pub
+Each pool sets `kind: runner` (with `runner:`) or `kind: buildbox` (with `buildbox:`):
 
-remote:
-  local: true                # use this host's build boxes first
-  fallback: fail             # or local: run here when no build box takes the job
-  timeout: 10m               # how long packmule run waits for a free slot
-  keep_local:                # more untracked files that packmule run never sends
-    - "secrets/**"
-    - "!secrets/README.md"   # "!" sends matching files after all
-  targets:                   # build boxes of other machines, from `packmule targets` there
-    - name: host2-packmule-build-1
-      host: host2              # optional short name; `packmule run --target host2` accepts it
-      address: 192.0.2.20:2222
-      # user: builder            # SSH user. Default builder
-      # key: ~/.ssh/custom_key   # defaults to this config's packmule key
-      host_key: ssh-ed25519 AAAA... packmule build
-```
+| Field | Default | Effect |
+| --- | --- | --- |
+| `name` | required | Pool name (`[a-z][a-z0-9]{0,15}`). |
+| `kind` | required | `runner` or `buildbox`. |
+| `vms` | required | `{min: N, max: M}` VM bounds. |
+| `slots` | `1` | Parallel jobs per VM. |
+| `slots_when_active` | `0` | Jobs/VM allowed when only user activity pauses host. |
+| `cpus` / `memory` / `disk` | `2` / `4GiB` / `40GiB` | Per-VM resources. |
+| `template` | `lima.template` | Per-pool Lima image override. |
+| `egress` | `internet` | `internet` (blocks LAN, Tailscale, host) or `open`. |
+| `docker` | `false` | Install Docker Engine for job users. |
+| `packages` | `[]` | Extra apt packages in base image. |
+| `provision` | `""` | Root shell script run once on base image build. |
+| `idle_timeout` | `10m` | Idle time before scaling down extra VMs. |
+| `scale_down` | `stop` | `stop` (fast restart) or `delete` (free disk). |
+| `disk_io` | `host.disk_io` | Overrides any `host.disk_io` field (`0` removes a cap). |
+| `runner.repo` | none | `owner/name` repo (or `runner.org` + `runner.repos`). |
+| `runner.labels` | `[]` | Custom labels (`self-hosted`, `linux`, arch added). |
+| `runner.group` | `1` | GitHub runner group ID. |
+| `runner.version` | `latest` | `actions/runner` version (e.g. `2.330.0`) or `latest`. |
+| `runner.recycle` | `slot` | `slot` (wipe user) or `vm` (delete VM; needs `slots: 1`). |
+| `runner.sudo` | `false` | Passwordless `sudo` inside the VM. |
+| `runner.keep_cache` | `false` | Keep `_work`, tool cache, pnpm store (trusted repos only). |
+| `runner.allow_public_repos` | `false` | Allow public repositories. |
+| `runner.coordinated` | `false` | Use coordinator reservations instead of polling. |
+| `buildbox.listen` | `127.0.0.1` | Host IP for SSH port (LAN/VPN IP to share). |
+| `buildbox.port` | `2222` | Starting host port (VM `n` uses `port + n - 1`). |
+| `buildbox.authorized_keys` | `[]` | Extra client public keys or `.pub` paths. |
 
-Unknown fields cause an error, so a typo never fails silently. The agent reloads
-the config before each pass. If an edit is invalid, the agent logs the error and
-keeps using the previous valid config.
+## `remote`
+
+| Field | Default | Effect |
+| --- | --- | --- |
+| `local` | `true` | Try local build boxes before `targets`. |
+| `fallback` | `fail` | `fail`, or `local` to run locally when no box is free. |
+| `timeout` | `10m` | Wait limit for a free slot. |
+| `keep_local` | `[]` | Extra untracked globs to skip (`!` forces send). |
+| `targets[].name` | `address` | Unique target name from `packmule targets`. |
+| `targets[].host` | none | Short alias for `packmule run --target`. |
+| `targets[].address` | required | Remote `host:port`. |
+| `targets[].user` | `builder` | SSH user. |
+| `targets[].key` | config key | SSH private key path. |
+| `targets[].host_key` | required | Pinned SSH host key from `packmule targets`. |
 
 ## Keeping fleets separate
 
-Each config gets its own Lima home under `~/.packmule/` and its own subdirectory
-under `host.state_dir` for keys, locks, and scaling overrides. Run
-`packmule doctor` to print both paths. packmule ignores the shell's `LIMA_HOME`
-and leaves VMs from older versions in their original Lima home. It refuses to
-manage a fleet if any VM there has a missing or mismatched ownership tag.
+Each config gets an isolated Lima home (`~/.packmule/<hash>`) and state dir (`<state_dir>/<hash>`), derived from the resolved config path, `host.state_dir`, and `id` (printed by `packmule doctor`). packmule ignores `$LIMA_HOME` and refuses VMs with missing or mismatched ownership tags.
 
-packmule derives these paths from the resolved config filename, the state
-directory root, and the optional `id` generated by `packmule init`. Editing pool
-settings keeps the same fleet. Copying or moving the config file, changing
-`host.state_dir`, or running `packmule init --force` creates a new fleet and
-leaves old VMs and keys in place. To keep access to an existing fleet, save the
-original config and restore it at its original path. Stop the old agent before
-switching fleets.
-
-Host ports are shared across fleets. Give simultaneous build box pools separate
-port ranges even when they live in different configs. When multiple fleets serve
-runners for the same repository, give each fleet a distinct `host.name`.
+Editing pools keeps the same fleet. Moving or copying the config, changing `host.state_dir`, or running `init --force` creates a new fleet and leaves old VMs behind. Restore the original config at its original path to regain access, and stop the old agent first. Host ports are shared across fleets, so keep `buildbox.port` ranges disjoint and give fleets sharing a repo distinct `host.name` values.
