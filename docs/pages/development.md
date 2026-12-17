@@ -36,8 +36,10 @@ past minor versions live in `docs/versions/<version>`. `site/build.mjs` builds
 them into HTML for [docs.packmule.run](https://docs.packmule.run) and publishes
 each latest page as Markdown, along with `llms.txt` and `llms-full.txt` for AI
 agents. The homepage at [packmule.run](https://packmule.run) is
-`site/home/index.html`, and the `packmule.sh` redirect page is
-`site/redirect/index.html`. All three deploy as static Cloudflare Workers. To
+`site/home/index.html`, and the redirect page for `packmule.sh` and
+`docs.packmule.sh` is `site/redirect/index.html`. All three deploy as static
+Cloudflare Workers. The icon and the cover images that link previews show are
+in `assets/`: `favicon.ico`, `icon-*.png` and `og-*.png`. To
 deploy, log in with `cf auth login`, then run `npm ci` and `npm run deploy`
 in `site/`.
 

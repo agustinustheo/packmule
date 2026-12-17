@@ -1,7 +1,7 @@
 // Builds the static sites:
 //   site/public/docs     -> docs.packmule.run (from docs/pages/*.md and docs/versions/*/*.md)
 //   site/public/home     -> packmule.run      (from site/home)
-//   site/public/redirect -> packmule.sh       (from site/redirect)
+//   site/public/redirect -> packmule.sh, docs.packmule.sh (from site/redirect)
 // Every docs page is also published as Markdown for agents, with
 // llms.txt as the index and llms-full.txt as all pages in one file.
 import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
@@ -14,6 +14,8 @@ const out = join(root, "site/public");
 const docsOut = join(out, "docs");
 const homeOut = join(out, "home");
 const DOCS_URL = "https://docs.packmule.run";
+// Pages about the owner's own use of the host share the "tired boss" cover.
+const BUSY_PAGES = new Set(["busy-host", "troubleshooting"]);
 
 // Sidebar order. Steps first, then reference pages.
 const NAV = [
@@ -209,6 +211,8 @@ for (const v of versions) {
     const html = template
       .replaceAll("{{title}}", escape(p.slug === "index" ? titleSuffix : `${p.title} · ${titleSuffix}`))
       .replaceAll("{{md}}", `${v.prefix}/${p.slug}.md`)
+      .replace("{{url}}", `${DOCS_URL}${v.prefix}/${p.slug === "index" ? "" : p.slug}`)
+      .replace("{{ogImage}}", `${DOCS_URL}/assets/${BUSY_PAGES.has(p.slug) ? "og-busy" : "og-docs"}.png`)
       .replaceAll("{{homeHref}}", href(v.prefix, "index"))
       .replace("{{versionSelect}}", renderVersionSelect(versions, v, p.slug))
       .replace("{{banner}}", renderBanner(latest, v, p.slug))
@@ -235,6 +239,7 @@ const llms = readFileSync(join(root, "docs/llms.txt"), "utf8")
   .replace("{{reference}}", list(latest.navGroups[2][1]));
 writeFileSync(join(docsOut, "llms.txt"), llms);
 cpSync(join(root, "docs/_headers"), join(docsOut, "_headers"));
+cpSync(join(root, "assets/favicon.ico"), join(docsOut, "favicon.ico"));
 cpSync(join(root, "site/404.html"), join(docsOut, "404.html"));
 
 mkdirSync(homeOut, { recursive: true });
@@ -242,9 +247,11 @@ cpSync(join(root, "site/home"), homeOut, { recursive: true });
 cpSync(join(root, "assets"), join(homeOut, "assets"), { recursive: true });
 writeFileSync(join(homeOut, "llms.txt"), llms);
 cpSync(join(root, "site/404.html"), join(homeOut, "404.html"));
+cpSync(join(root, "assets/favicon.ico"), join(homeOut, "favicon.ico"));
 
 cpSync(join(root, "site/redirect"), join(out, "redirect"), { recursive: true });
 cpSync(join(root, "assets/dragging-boss.png"), join(out, "redirect/dragging-boss.png"));
+cpSync(join(root, "assets/favicon.ico"), join(out, "redirect/favicon.ico"));
 
 checkInternalLinks(docsOut);
 console.log(
