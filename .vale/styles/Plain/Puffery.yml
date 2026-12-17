@@ -1,0 +1,31 @@
+extends: existence
+message: "'%s' is puffery. Say what it does, or cut it."
+level: error
+ignorecase: true
+tokens:
+  - robust
+  - seamless(ly)?
+  - comprehensive
+  - powerful
+  - cutting-edge
+  - state-of-the-art
+  - world-class
+  - game-chang(er|ing)
+  - supercharge[sd]?
+  - unlock(s|ed|ing)? (the|your) (full )?(power|potential)
+  - elevate[sd]?
+  - empower(s|ed|ing)?
+  - leverag(e|es|ed|ing)
+  - delv(e|es|ed|ing)
+  - harness(es|ed|ing)? the (power|potential)
+  - effortless(ly)?
+  - streamlin(e|es|ed|ing)
+  - crucial
+  - pivotal
+  - vital
+  - tapestry
+  - (ever[- ]evolving|ever[- ]changing|fast[- ]moving) landscape
+  - realm
+  - testament
+  - meticulous(ly)?
+  - blazing(ly)?[ -]fast

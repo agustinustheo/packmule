@@ -1,0 +1,11 @@
+extends: existence
+message: "'%s' is a stock AI pattern. State the point directly."
+level: error
+ignorecase: true
+nonword: true
+tokens:
+  - '\bnot (just|only|merely|simply) [^.;:!?]{1,60}?,? but( also)?\b'
+  - '\bisn''t (just|only|merely) [^.;:!?]{1,60}?[—–-]+ ?it''s\b'
+  - '\bmore than just\b'
+  - '\b(here''s|this is) (the thing|why it matters|the kicker)\b'
+  - '\bthe best part\?'

@@ -1,0 +1,18 @@
+extends: existence
+message: "'%s' is chat, not docs. Remove it."
+level: error
+ignorecase: true
+tokens:
+  - great question
+  - certainly!
+  - absolutely!
+  - let'?s (dive|take a (closer )?look|explore|break (it|this) down|get started)
+  - dive (into|deeper)
+  - deep dive
+  - without further ado
+  - in (summary|conclusion)
+  - to (summarize|sum up|wrap up)
+  - i hope this helps
+  - happy (coding|hacking)
+  - (feel free|don'?t hesitate) to
+  - whether you'?re a
