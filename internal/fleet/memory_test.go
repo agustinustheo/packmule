@@ -125,6 +125,13 @@ func TestMemoryCountsAStartThatEndedAfterTheList(t *testing.T) {
 	if starting != int64(4*config.GiB) {
 		t.Fatalf("starting = %d, want the 4 GiB of the VM whose start ended after the list", starting)
 	}
+	// A build box that restarts for a closed port keeps its memory while it
+	// is stopped.
+	m.listedInflight = map[string]string{}
+	m.inflight = map[string]string{"packmule-build-1": "restart"}
+	if _, starting, _ = m.vmMemory([]lima.Instance{{Name: "packmule-build-1", Status: lima.StatusStopped}}); starting != int64(4*config.GiB) {
+		t.Fatalf("starting = %d, want the 4 GiB of the VM that restarts", starting)
+	}
 }
 
 // A running VM that does not use its memory yet will: the next VM must leave
