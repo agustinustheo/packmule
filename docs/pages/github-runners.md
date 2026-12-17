@@ -47,4 +47,6 @@ Push a commit and watch `packmule status`.
 
 After each job, packmule wipes the slot user or deletes the VM (`recycle: vm`). With `runner.keep_cache: true`, `_work`, tool cache, and the pnpm store stay, while pnpm's side-effects cache stays off so native modules (like Electron) do not leak across jobs.
 
+Set `runner.cache_disk` (for example `40GiB`, requires `runner.keep_cache: true` or `docker: true`) to keep caches across base-image updates and VM replacements. Each VM number gets one persistent Lima disk. It holds Docker's data root (keeping images and build cache while pruning stopped containers on boot) and each slot's home folder, so `pnpm-store` and `_work` stay on one filesystem for hardlinks. Growing `cache_disk` resizes the disk on the next VM start. `packmule destroy` deletes cache disks along with the pool's VMs.
+
 Runners register as `<host>-<pool>-<vm>-<slot>-<unix-time>`; offline runners matching this host older than 10m are pruned, so give each host a unique `host.name`. A runner exiting within 90s without a job puts its slot on a 5m hold (`packmule logs VM SLOT`). `version: latest` checks daily for runner updates. Broken VMs recover automatically ([Troubleshooting](troubleshooting.md)).

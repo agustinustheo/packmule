@@ -264,6 +264,12 @@ type RunnerSpec struct {
 	// change these folders for the next job, so use it only for trusted
 	// repositories.
 	KeepCache bool `yaml:"keep_cache"`
+	// CacheDisk is the size of a persistent Lima disk attached to each VM of
+	// the pool (one per VM number). It holds Docker's data root (when docker
+	// is set) and the slot homes (keeping _work, toolcache and pnpm-store
+	// when keep_cache is set) so caches survive base-image updates and VM
+	// replacements. 0 disables it.
+	CacheDisk Size `yaml:"cache_disk"`
 	// AllowPublicRepos lets runners serve public repositories. Anyone can open
 	// a pull request there, so it is off by default.
 	AllowPublicRepos bool `yaml:"allow_public_repos"`
@@ -721,6 +727,14 @@ func (c *Config) Validate() error {
 			}
 			if r.Coordinated && c.Coordinator.URL == "" {
 				add("%s: runner.coordinated requires coordinator.url", where)
+			}
+			if r.CacheDisk > 0 {
+				if r.CacheDisk < 1*GiB {
+					add("%s: runner.cache_disk must be at least 1GiB", where)
+				}
+				if !r.KeepCache && !p.Docker {
+					add("%s: runner.cache_disk needs runner.keep_cache or docker", where)
+				}
 			}
 		case KindBuildbox:
 			if p.Runner != nil {

@@ -605,12 +605,37 @@ func (a *app) cmdDestroy(ctx context.Context, args []string) (int, error) {
 			}
 		}
 	}
+	disks, err := lc.ListDisks(ctx)
+	if err != nil {
+		return 1, err
+	}
+	var doomedDisks []lima.Disk
+	for _, d := range disks {
+		for n := range want {
+			if vmspec.CacheDiskBelongsToPool(d.Name, n) {
+				doomedDisks = append(doomedDisks, d)
+				break
+			}
+		}
+	}
+	sort.Slice(doomedDisks, func(i, j int) bool { return doomedDisks[i].Name < doomedDisks[j].Name })
 	sort.Strings(doomed)
-	if len(doomed) == 0 {
+	if len(doomed) == 0 && len(doomedDisks) == 0 {
 		fmt.Fprintln(a.stdout, "There are no VMs to delete.")
 		return 0, nil
 	}
-	fmt.Fprintf(a.stdout, "This deletes %d VMs and their disks: %s\n", len(doomed), strings.Join(doomed, ", "))
+	var diskNames []string
+	for _, d := range doomedDisks {
+		diskNames = append(diskNames, d.Name)
+	}
+	switch {
+	case len(doomed) > 0 && len(diskNames) > 0:
+		fmt.Fprintf(a.stdout, "This deletes %d VMs (%s) and %d cache disks (%s).\n", len(doomed), strings.Join(doomed, ", "), len(diskNames), strings.Join(diskNames, ", "))
+	case len(doomed) > 0:
+		fmt.Fprintf(a.stdout, "This deletes %d VMs and their disks: %s\n", len(doomed), strings.Join(doomed, ", "))
+	default:
+		fmt.Fprintf(a.stdout, "This deletes %d cache disks: %s\n", len(diskNames), strings.Join(diskNames, ", "))
+	}
 	if !*yes {
 		fmt.Fprint(a.stdout, "Type yes to continue: ")
 		var answer string
@@ -626,13 +651,32 @@ func (a *app) cmdDestroy(ctx context.Context, args []string) (int, error) {
 	}
 	m := a.manager(cfg, st, a.logger(), io.Discard)
 	failed := 0
+	failedVMs := map[string]bool{}
 	for _, name := range doomed {
 		if err := m.RemoveVM(ctx, name, insts); err != nil {
 			fmt.Fprintf(a.stderr, "packmule: %s: %v\n", name, err)
 			failed++
+			failedVMs[name] = true
 			continue
 		}
 		fmt.Fprintf(a.stdout, "Deleted %s.\n", name)
+	}
+	for _, d := range doomedDisks {
+		if d.Instance != "" && failedVMs[d.Instance] {
+			fmt.Fprintf(a.stderr, "packmule: cache disk %s: keeping it because %s was not deleted\n", d.Name, d.Instance)
+			failed++
+			continue
+		}
+		// A crashed VM deleted earlier may have left a stale disk lock.
+		if d.Instance != "" {
+			_ = lc.UnlockDisk(ctx, d.Name)
+		}
+		if err := lc.DeleteDisk(ctx, d.Name); err != nil {
+			fmt.Fprintf(a.stderr, "packmule: cache disk %s: %v\n", d.Name, err)
+			failed++
+			continue
+		}
+		fmt.Fprintf(a.stdout, "Deleted cache disk %s.\n", d.Name)
 	}
 	overrides, err := st.Overrides()
 	if err == nil {
@@ -642,7 +686,7 @@ func (a *app) cmdDestroy(ctx context.Context, args []string) (int, error) {
 		_ = st.SetOverrides(overrides)
 	}
 	if failed > 0 {
-		return 1, fmt.Errorf("%d VMs were not deleted", failed)
+		return 1, fmt.Errorf("%d items were not deleted", failed)
 	}
 	return 0, nil
 }

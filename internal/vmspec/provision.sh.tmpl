@@ -131,6 +131,54 @@ systemctl restart ssh.service
 {{- if and .Runner (not .Docker)}}
 mount -o remount,hidepid=invisible,gid=0 /proc || true
 {{- end}}
+{{- if .Runner}}
+cache_disk="${PARAM_PackmuleCacheDisk:-}"
+if [ -n "$cache_disk" ]; then
+  case $cache_disk in
+    *[!a-z0-9-]*|-*) echo "packmule: cache disk name '$cache_disk' is not valid" >&2; exit 1 ;;
+  esac
+  cache_mnt="/mnt/lima-${cache_disk}"
+  if ! mountpoint -q "$cache_mnt"; then
+    echo "packmule: cache disk $cache_disk is not mounted at $cache_mnt" >&2
+    exit 1
+  fi
+  printf '%s\n' "$cache_mnt" > /etc/packmule/cache_disk
+  install -d -m 755 "$cache_mnt/slots"
+{{- if .Docker}}
+  install -d -m 710 "$cache_mnt/docker"
+  systemctl stop docker.service docker.socket >/dev/null 2>&1 || true
+  install -d -m 755 /etc/docker
+  if [ -s /etc/docker/daemon.json ]; then
+    jq --arg root "$cache_mnt/docker" '. + {"data-root": $root}' /etc/docker/daemon.json > /etc/docker/daemon.json.new
+  else
+    jq -n --arg root "$cache_mnt/docker" '{"data-root": $root}' > /etc/docker/daemon.json.new
+  fi
+  mv /etc/docker/daemon.json.new /etc/docker/daemon.json
+  install -d -m 755 /etc/systemd/system/docker.service.d
+  cat > /etc/systemd/system/docker.service.d/60-packmule-cache.conf <<EOF
+[Unit]
+ConditionPathIsMountPoint=$cache_mnt
+EOF
+  systemctl daemon-reload
+  systemctl start docker.service
+  # Clean containers, networks and volumes left by a replaced or crashed VM,
+  # while keeping images and build cache warm on the cache disk.
+  docker ps -aq | xargs -r docker rm -f >/dev/null 2>&1 || true
+  docker volume prune -af >/dev/null 2>&1 || true
+  docker network prune -f >/dev/null 2>&1 || true
+{{- end}}
+  for d in "$cache_mnt"/slots/runner[0-9]*; do
+    [ -d "$d" ] || continue
+    u=${d##*/}
+    if id "$u" >/dev/null 2>&1; then
+      install -d -m 750 -o "$u" -g "$u" "/home/$u"
+      mountpoint -q "/home/$u" || mount --bind "$d" "/home/$u"
+    fi
+  done
+else
+  rm -f /etc/packmule/cache_disk
+fi
+{{- end}}
 {{- if .LockEgress}}
 nft -f /etc/packmule/egress.nft
 {{- else}}

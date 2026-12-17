@@ -8,6 +8,8 @@ User-visible changes in each packmule release, newest first.
 
 ## Unreleased (main)
 
+- **Persistent cache disks for runner pools (`runner.cache_disk`).** Runner pools can attach one persistent Lima disk per VM number (requires `runner.keep_cache` or `docker`, at least `1GiB`). The disk holds Docker's data root and bind-mounts each slot's home. Images, build cache, `_work`, tool cache, and `pnpm-store` stay warm across base-image updates, `recycle: vm`, and `scale_down: delete`. On boot, Docker clears stopped containers, unused networks, and unused volumes. packmule stops a running VM cleanly before deleting it, unlocks stale disk locks, grows disks when `cache_disk` increases, and removes them on `packmule destroy`.
+
 ## v0.6.2
 
 - **Jobs with `services:` containers run on runner pools with `docker`.** The runner reads `/proc/1/cgroup` before it starts service containers, but runner VMs mounted `/proc` with `hidepid`, so such jobs failed at once with `Could not find a part of the path '/proc/1/cgroup'`. Pools with `docker` no longer hide processes: Docker access is root in the VM, so it hid nothing from a job that wanted to look. Pools without `docker` still hide them. After the upgrade, each Docker pool builds a new base image and replaces its idle VMs.
