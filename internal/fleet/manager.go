@@ -37,17 +37,12 @@ type GitHubAPI interface {
 	LatestRunnerVersion(ctx context.Context) (string, error)
 }
 
-// CoordinatorClient is what the manager needs from a Packmule coordinator.
-type CoordinatorClient interface {
-	Heartbeat(ctx context.Context, req coordinator.HeartbeatRequest) (*coordinator.HeartbeatResponse, error)
-}
-
 // Manager runs passes that make the VMs match the config.
 type Manager struct {
 	Cfg         *config.Config
 	Lima        lima.Driver
 	GH          GitHubAPI
-	Coordinator CoordinatorClient
+	Coordinator *coordinator.Client
 	Store       *state.Store
 	Sampler     hostload.Sampler
 	Log         *log.Logger
@@ -201,14 +196,18 @@ func (m *Manager) Pass(ctx context.Context) (*PassResult, error) {
 	return res, nil
 }
 
-func (m *Manager) verdict(ctx context.Context, insts []lima.Instance) hostload.Verdict {
+func (m *Manager) sampleLoad(ctx context.Context, insts []lima.Instance) (hostload.Load, error) {
 	var pids []int
 	for _, in := range insts {
 		if strings.HasPrefix(in.Name, vmspec.Prefix) && in.Status == lima.StatusRunning && in.DriverPID > 0 {
 			pids = append(pids, in.DriverPID)
 		}
 	}
-	load, err := m.Sampler.Sample(ctx, pids)
+	return m.Sampler.Sample(ctx, pids)
+}
+
+func (m *Manager) verdict(ctx context.Context, insts []lima.Instance) hostload.Verdict {
+	load, err := m.sampleLoad(ctx, insts)
 	var v hostload.Verdict
 	if err != nil {
 		v = hostload.Verdict{Reason: "cannot measure the host load: " + err.Error()}
@@ -274,33 +273,49 @@ func poolVerdict(pool *config.Pool, v hostload.Verdict) hostload.Verdict {
 	return v
 }
 
-func (m *Manager) passPool(ctx context.Context, pool *config.Pool, pinned bool, insts []lima.Instance, verdict hostload.Verdict) (Plan, error) {
-	verdict = poolVerdict(pool, verdict)
-	_, spec, err := vmspec.Base(m.Cfg, pool)
+func (m *Manager) observeAndMaintain(ctx context.Context, pool *config.Pool, insts []lima.Instance, verdict hostload.Verdict) (spec string, views []VMView, block string, err error) {
+	_, spec, err = vmspec.Base(m.Cfg, pool)
 	if err != nil {
-		return Plan{}, err
+		return "", nil, "", err
 	}
-	views := m.observe(ctx, pool, insts, spec, verdict, true)
-	in := Input{
-		Pool:         *pool,
-		Pinned:       pinned,
-		VMs:          views,
-		Verdict:      verdict,
-		StopWhenBusy: m.stopWhenBusy(verdict),
-		InBackoff:    m.inBackoff,
-	}
+	views = m.observe(ctx, pool, insts, spec, verdict, true)
 	if pool.Kind == config.KindRunner {
-		in.RunnerBlock = m.runnerBlock(ctx, pool)
-		if in.RunnerBlock == "" {
-			in.Queued = m.queued(ctx, pool)
+		block = m.runnerBlock(ctx, pool)
+		if block == "" {
 			m.pruneRunners(ctx, pool)
 			m.updateRunners(ctx, pool, views)
 		}
 	}
-	plan := Decide(in)
+	return spec, views, block, nil
+}
+
+func (m *Manager) planAndApply(ctx context.Context, pool *config.Pool, pinned bool, views []VMView, queued int, verdict hostload.Verdict, runnerBlock string) Plan {
+	plan := Decide(Input{
+		Pool:         *pool,
+		Pinned:       pinned,
+		VMs:          views,
+		Queued:       queued,
+		Verdict:      verdict,
+		StopWhenBusy: m.stopWhenBusy(verdict),
+		RunnerBlock:  runnerBlock,
+		InBackoff:    m.inBackoff,
+	})
 	m.logNotes(pool.Name, plan.Notes)
 	m.apply(ctx, pool, plan, views, verdict)
-	return plan, nil
+	return plan
+}
+
+func (m *Manager) passPool(ctx context.Context, pool *config.Pool, pinned bool, insts []lima.Instance, verdict hostload.Verdict) (Plan, error) {
+	verdict = poolVerdict(pool, verdict)
+	_, views, block, err := m.observeAndMaintain(ctx, pool, insts, verdict)
+	if err != nil {
+		return Plan{}, err
+	}
+	queued := 0
+	if pool.Kind == config.KindRunner && block == "" {
+		queued = m.queued(ctx, pool)
+	}
+	return m.planAndApply(ctx, pool, pinned, views, queued, verdict, block), nil
 }
 
 func (m *Manager) logNotes(pool string, notes []string) {
@@ -568,7 +583,7 @@ func (m *Manager) noteQuickExits(vm string, st *guest.Status) {
 		}
 		started := time.Unix(s.Started, 0)
 		if now.Sub(started) < 90*time.Second {
-			key := vm + "/" + strconv.Itoa(s.Number)
+			key := slotKey(vm, s.Number)
 			m.mu.Lock()
 			if _, ok := m.backoff[key]; !ok {
 				m.backoff[key] = started.Add(5 * time.Minute)
@@ -580,7 +595,7 @@ func (m *Manager) noteQuickExits(vm string, st *guest.Status) {
 }
 
 func (m *Manager) inBackoff(vm string, slot int) bool {
-	key := vm + "/" + strconv.Itoa(slot)
+	key := slotKey(vm, slot)
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	until, ok := m.backoff[key]
@@ -808,9 +823,7 @@ func (m *Manager) apply(ctx context.Context, pool *config.Pool, plan Plan, views
 	for _, ref := range plan.Fill {
 		if err := m.startRunner(ctx, pool, ref); err != nil {
 			m.Log.Printf("%s: slot %d: %v", ref.VM, ref.Slot, err)
-			m.mu.Lock()
-			m.backoff[ref.VM+"/"+strconv.Itoa(ref.Slot)] = m.Now().Add(2 * time.Minute)
-			m.mu.Unlock()
+			m.putSlotBackoff(ref.VM, ref.Slot, 2*time.Minute)
 		}
 	}
 }
@@ -846,6 +859,19 @@ func (m *Manager) long(ctx context.Context, vm, action string, fn func(context.C
 	}()
 }
 
+// deleteRunner removes a runner from GitHub, ignoring 404 (already gone).
+func (m *Manager) deleteRunner(ctx context.Context, scope string, runnerID int64) error {
+	if runnerID == 0 || m.GH == nil {
+		return nil
+	}
+	err := m.GH.DeleteRunner(ctx, scope, runnerID)
+	var apiErr *github.APIError
+	if errors.As(err, &apiErr) && apiErr.Status == 404 {
+		return nil
+	}
+	return err
+}
+
 func (m *Manager) removeIdleRunners(ctx context.Context, pool *config.Pool, v VMView) error {
 	if pool.Kind != config.KindRunner || v.Guest == nil || m.GH == nil {
 		return nil
@@ -858,12 +884,7 @@ func (m *Manager) removeIdleRunners(ctx context.Context, pool *config.Pool, v VM
 		if s.Worker {
 			return fmt.Errorf("slot %d runs a job; leaving the VM alone", s.Number)
 		}
-		err := m.GH.DeleteRunner(ctx, scope, s.RunnerID)
-		var apiErr *github.APIError
-		if errors.As(err, &apiErr) && apiErr.Status == 404 {
-			err = nil
-		}
-		if err != nil {
+		if err := m.deleteRunner(ctx, scope, s.RunnerID); err != nil {
 			return fmt.Errorf("cannot remove the idle runner of slot %d (it may have just taken a job): %w", s.Number, err)
 		}
 	}
@@ -871,14 +892,18 @@ func (m *Manager) removeIdleRunners(ctx context.Context, pool *config.Pool, v VM
 }
 
 // RemoveVM deletes one packmule VM. For a runner VM it first removes the idle
-// runners from GitHub, and it refuses while a slot runs a job.
-func (m *Manager) RemoveVM(ctx context.Context, name string) error {
+// runners from GitHub, and it refuses while a slot runs a job. When insts is
+// non-nil, it is used instead of calling Lima.List again.
+func (m *Manager) RemoveVM(ctx context.Context, name string, insts []lima.Instance) error {
 	m.init()
 	if poolName, _, ok := vmspec.ParseVMName(name); ok {
 		if pool, ok := m.Cfg.Pool(poolName); ok && pool.Kind == config.KindRunner {
-			insts, err := m.Lima.List(ctx)
-			if err != nil {
-				return err
+			if insts == nil {
+				var err error
+				insts, err = m.Lima.List(ctx)
+				if err != nil {
+					return err
+				}
 			}
 			for _, in := range insts {
 				if in.Name != name || in.Status != lima.StatusRunning {
@@ -919,6 +944,25 @@ func (m *Manager) baseMarker(pool, spec string) string {
 	return filepath.Join(m.Store.Dir, "bases", pool+"."+spec+".ok")
 }
 
+func (m *Manager) baseValid(pool, spec string, base *lima.Instance) bool {
+	if base == nil || base.Params()[vmspec.ParamSpec] != spec {
+		return false
+	}
+	_, err := os.Stat(m.baseMarker(pool, spec))
+	return err == nil
+}
+
+func (m *Manager) baseBackoffAge(pool string) (time.Duration, bool) {
+	m.mu.Lock()
+	failedAt, ok := m.baseFail[pool]
+	m.mu.Unlock()
+	if !ok {
+		return 0, false
+	}
+	age := m.Now().Sub(failedAt)
+	return age, age < 10*time.Minute
+}
+
 // ensureBase builds the base image VM of a pool if it is missing or old. The
 // caller holds the base lock.
 func (m *Manager) ensureBase(ctx context.Context, pool *config.Pool) error {
@@ -933,9 +977,8 @@ func (m *Manager) ensureBase(ctx context.Context, pool *config.Pool) error {
 	}
 	_, base := poolInstances(pool.Name, insts)
 	marker := m.baseMarker(pool.Name, spec)
-	_, markerErr := os.Stat(marker)
 	if base != nil {
-		good := base.Params()[vmspec.ParamSpec] == spec && markerErr == nil
+		good := m.baseValid(pool.Name, spec, base)
 		switch {
 		case good && base.Status == lima.StatusStopped:
 			return nil
@@ -948,11 +991,8 @@ func (m *Manager) ensureBase(ctx context.Context, pool *config.Pool) error {
 			}
 		}
 	}
-	m.mu.Lock()
-	failedAt, failed := m.baseFail[pool.Name]
-	m.mu.Unlock()
-	if failed && m.Now().Sub(failedAt) < 10*time.Minute {
-		return fmt.Errorf("building the base image failed %s ago; the next try is after 10 minutes", m.Now().Sub(failedAt).Round(time.Second))
+	if age, inBackoff := m.baseBackoffAge(pool.Name); inBackoff {
+		return fmt.Errorf("building the base image failed %s ago; the next try is after 10 minutes", age.Round(time.Second))
 	}
 	m.Log.Printf("%s: building the base image for pool %s. The first build downloads an OS image and packages, which can take several minutes.", name, pool.Name)
 	if err := m.Lima.Create(ctx, name, tmpl); err != nil {

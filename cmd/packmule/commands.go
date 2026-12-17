@@ -562,7 +562,7 @@ func (a *app) cmdDestroy(ctx context.Context, args []string) (int, error) {
 	}
 	failed := 0
 	for _, name := range doomed {
-		if err := m.RemoveVM(ctx, name); err != nil {
+		if err := m.RemoveVM(ctx, name, insts); err != nil {
 			fmt.Fprintf(a.stderr, "packmule: %s: %v\n", name, err)
 			failed++
 			continue

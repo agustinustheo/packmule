@@ -129,7 +129,7 @@ func Decide(in Input) Plan {
 				}
 				occupied := 0
 				for n := 1; n <= pool.Slots; n++ {
-					s, _ := findSlot(vm.Guest, n)
+					s, _ := vm.Guest.Slot(n)
 					if s.Listener || s.Worker || (in.InBackoff != nil && in.InBackoff(vm.Name, n)) {
 						occupied++
 					}
@@ -225,12 +225,8 @@ func Decide(in Input) Plan {
 		if acted[vm.Name] || vm.Guest == nil || !vm.Guest.Ready {
 			continue
 		}
-		states := map[int]guest.Slot{}
-		for _, s := range vm.Guest.SlotStates {
-			states[s.Number] = s
-		}
 		for slot := 1; slot <= pool.Slots; slot++ {
-			s := states[slot]
+			s, _ := vm.Guest.Slot(slot)
 			if s.Listener {
 				continue
 			}
