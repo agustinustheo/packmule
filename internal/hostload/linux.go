@@ -7,11 +7,19 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"sync"
 	"time"
 )
 
-// System samples the real host.
-type System struct{}
+// System samples the real host. Reusing one System across passes lets Linux
+// compute CPU from the previous snapshot when it is 1-30 s old, avoiding a 1 s
+// sleep on every pass.
+type System struct {
+	mu     sync.Mutex
+	prevAt time.Time
+	prev   cpuTimes
+	prevVM map[int]uint64
+}
 
 func readCPU() (cpuTimes, error) {
 	data, err := os.ReadFile("/proc/stat")
@@ -29,6 +37,17 @@ func procTicks(pid int) uint64 {
 	return parsePIDStat(string(data))
 }
 
+func readVMTicks(pids []int) map[int]uint64 {
+	if len(pids) == 0 {
+		return nil
+	}
+	m := make(map[int]uint64, len(pids))
+	for _, p := range pids {
+		m[p] = procTicks(p)
+	}
+	return m
+}
+
 func memAvailable() (int64, error) {
 	f, err := os.Open("/proc/meminfo")
 	if err != nil {
@@ -38,34 +57,60 @@ func memAvailable() (int64, error) {
 	return parseMeminfo(bufio.NewScanner(f))
 }
 
-// Sample measures CPU over one second, and the available memory.
-func (System) Sample(ctx context.Context, vmPIDs []int) (Load, error) {
-	a, err := readCPU()
-	if err != nil {
-		return Load{}, err
+// Sample measures CPU and available memory. When called again within 1-30 s on
+// the same System, it computes CPU from the previous snapshot without sleeping.
+func (s *System) Sample(ctx context.Context, vmPIDs []int) (Load, error) {
+	now := time.Now()
+	s.mu.Lock()
+	age := now.Sub(s.prevAt)
+	havePrev := !s.prevAt.IsZero() && age >= time.Second && age <= 30*time.Second
+	a := s.prev
+	prevVM := s.prevVM
+	s.mu.Unlock()
+
+	if !havePrev {
+		var err error
+		a, err = readCPU()
+		if err != nil {
+			return Load{}, err
+		}
+		prevVM = readVMTicks(vmPIDs)
+		timer := time.NewTimer(time.Second)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return Load{}, ctx.Err()
+		case <-timer.C:
+		}
+		now = time.Now()
 	}
-	var vmA uint64
-	for _, p := range vmPIDs {
-		vmA += procTicks(p)
-	}
-	select {
-	case <-ctx.Done():
-		return Load{}, ctx.Err()
-	case <-time.After(time.Second):
-	}
+
 	b, err := readCPU()
 	if err != nil {
 		return Load{}, err
 	}
-	var vmB uint64
-	for _, p := range vmPIDs {
-		vmB += procTicks(p)
-	}
+	curVM := readVMTicks(vmPIDs)
+
+	s.mu.Lock()
+	s.prevAt = now
+	s.prev = b
+	s.prevVM = curVM
+	s.mu.Unlock()
+
 	var l Load
-	if total := float64(b.total - a.total); total > 0 {
-		l.CPUPercent = 100 * float64(b.busy-a.busy) / total
-		if vmB > vmA {
-			l.VMCPUPercent = min(100*float64(vmB-vmA)/total, l.CPUPercent)
+	if b.total > a.total {
+		total := float64(b.total - a.total)
+		if b.busy > a.busy {
+			l.CPUPercent = 100 * float64(b.busy-a.busy) / total
+		}
+		var vmDelta uint64
+		for p, cur := range curVM {
+			if prev, ok := prevVM[p]; ok && cur > prev {
+				vmDelta += cur - prev
+			}
+		}
+		if vmDelta > 0 {
+			l.VMCPUPercent = min(100*float64(vmDelta)/total, l.CPUPercent)
 		}
 	}
 	if l.MemAvailable, err = memAvailable(); err != nil {

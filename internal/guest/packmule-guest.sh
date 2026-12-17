@@ -63,12 +63,21 @@ cmd_status() {
     printf 'jobs=%s\n' "$(builder_jobs)"
     return 0
   fi
-  local slot user listener worker used ran runner_id started
+  local slot user listener worker used ran runner_id started puser pargs
+  local -A listeners=() workers=()
+  while read -r puser pargs; do
+    case $puser in
+      runner[0-9]*)
+        if [[ $pargs == *Runner.Listener* ]]; then listeners[$puser]=1; fi
+        if [[ $pargs == *Runner.Worker* ]]; then workers[$puser]=1; fi
+        ;;
+    esac
+  done < <(ps -eo user:32=,args= 2>/dev/null || true)
   for ((slot = 1; slot <= slots; slot++)); do
     user=runner$slot
-    listener=0 worker=0 used=0 ran=0
-    has_proc "$user" 'Runner.Listener' && listener=1
-    has_proc "$user" 'Runner.Worker' && worker=1
+    listener=${listeners[$user]:-0}
+    worker=${workers[$user]:-0}
+    used=0 ran=0
     [[ -f $lib/slot-$slot.used ]] && used=1
     grep -q 'Running job:' "/home/$user/runner.log" 2>/dev/null && ran=1
     runner_id=$(tr -dc '0-9' < "$lib/slot-$slot.runner-id" 2>/dev/null || true)

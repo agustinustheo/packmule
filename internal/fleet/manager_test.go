@@ -127,6 +127,8 @@ func (f *fakeLima) Delete(ctx context.Context, name string) error {
 func (f *fakeLima) Version(ctx context.Context) (string, error) { return "2.3.1", nil }
 
 func (f *fakeLima) TrustHostKey(name, pub string, pin bool) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.record(fmt.Sprintf("trust %s %v", name, pin))
 	return nil
 }
@@ -146,6 +148,7 @@ func (f *fakeLima) Shell(ctx context.Context, name string, stdin io.Reader, args
 	case !vm.scripts:
 		return nil, &lima.ShellError{VM: name, Code: 1, Stderr: "sudo: packmule-guest: command not found"}
 	case cmd == "sudo "+guest.GuestPath+" version":
+		f.record("version " + name)
 		return []byte(guest.Version + "\n"), nil
 	case strings.HasPrefix(cmd, "sudo "+guest.GuestPath+" configure "):
 		in, _ := io.ReadAll(stdin)
@@ -689,5 +692,33 @@ pools:
 	pass(t, m)
 	if vm.inst.Status == lima.StatusRunning {
 		t.Fatalf("low memory: the idle VM must stop at once\n%s", logs)
+	}
+}
+
+func TestManagerObserveCachesPinnedKeysAndSkipsVersionCheck(t *testing.T) {
+	m, fl, _, _ := newManager(t, `
+host: {name: host1}
+pools:
+  - name: build
+    kind: buildbox
+    vms: {min: 3, max: 3}
+`)
+	pass(t, m)
+	fl.calls = nil
+	// Settled pass must not call TrustHostKey again for already-pinned VMs.
+	pass(t, m)
+	for _, c := range fl.calls {
+		if strings.HasPrefix(c, "trust ") {
+			t.Fatalf("already-pinned VM called TrustHostKey again: %v", fl.calls)
+		}
+	}
+	// Changing settings (paused) when scripts are already current must skip `version`.
+	fl.calls = nil
+	m.Sampler = fixedLoad{hostload.Load{CPUPercent: 99, MemAvailable: int64(32 * config.GiB)}}
+	pass(t, m)
+	for _, c := range fl.calls {
+		if strings.HasPrefix(c, "version ") {
+			t.Fatalf("syncGuest ran redundant version check when observed version matched: %v", fl.calls)
+		}
 	}
 }

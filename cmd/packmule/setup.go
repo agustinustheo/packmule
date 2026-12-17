@@ -196,7 +196,7 @@ func (a *app) cmdDoctor(ctx context.Context, args []string) (int, error) {
 		}
 	}
 
-	load, err := hostload.System{}.Sample(ctx, nil)
+	load, err := (&hostload.System{}).Sample(ctx, nil)
 	if err != nil {
 		add(false, "host load: %v", err)
 	} else {

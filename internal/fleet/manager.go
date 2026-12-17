@@ -79,6 +79,7 @@ type Manager struct {
 	// lastJobAt is the last pass that saw a job run in a VM of this host.
 	lastJobAt  time.Time
 	vmBusy     map[string]bool
+	pinnedKeys map[string]bool
 	awdlDown   bool
 	awdlFailed bool
 	// AWDL turns the awdl0 interface off (up false) or on. Tests replace it.
@@ -109,6 +110,7 @@ func (m *Manager) init() {
 	m.lastPrune = map[string]time.Time{}
 	m.updating = map[string]bool{}
 	m.vmBusy = map[string]bool{}
+	m.pinnedKeys = map[string]bool{}
 	m.reservations = map[string]*localReservation{}
 	m.lastReports = map[string]coordinator.PoolReport{}
 	m.wakeCh = make(chan struct{}, 1)
@@ -342,55 +344,88 @@ func (m *Manager) observe(ctx context.Context, pool *config.Pool, insts []lima.I
 	}
 	sort.Ints(nums)
 	now := m.Now()
-	var views []VMView
-	for _, n := range nums {
+	views := make([]VMView, len(nums))
+	var wantHash string
+	haveHash := false
+	var toProbe []int
+	for i, n := range nums {
 		in := vms[n]
 		v := VMView{Name: in.Name, N: n, Status: in.Status, Outdated: in.Params()[vmspec.ParamSpec] != spec}
 		m.mu.Lock()
 		_, v.InFlight = m.inflight[in.Name]
-		m.mu.Unlock()
 		if mutate && in.Status != lima.StatusRunning {
-			m.mu.Lock()
 			m.vmBusy[in.Name] = false
-			m.mu.Unlock()
 		}
-		if !v.InFlight && in.Status == lima.StatusRunning {
-			m.trustHostKey(pool, in.Name, false)
-			st, err := m.guestStatus(ctx, in.Name)
-			if err == nil && st.Settings == m.settingsHash(pool, verdict) {
-				m.trustHostKey(pool, in.Name, true)
-			}
-			if mutate && (err != nil || st.Version != guest.Version || st.Settings != m.settingsHash(pool, verdict)) {
-				if serr := m.syncGuest(ctx, pool, in.Name, verdict); serr != nil {
-					m.Log.Printf("%s: %v", in.Name, serr)
-				} else {
-					st, err = m.guestStatus(ctx, in.Name)
-				}
-			}
-			if err == nil {
-				v.Guest = &st
-				if mutate {
-					m.mu.Lock()
-					m.vmBusy[in.Name] = st.Busy() > 0
-					m.mu.Unlock()
-				}
-			} else if mutate {
-				m.Log.Printf("%s: cannot read its state: %v", in.Name, err)
-			}
-		}
-		m.mu.Lock()
-		if v.Guest != nil && v.Guest.Busy() > 0 {
-			m.lastBusy[in.Name] = now
-		}
-		if _, ok := m.lastBusy[in.Name]; !ok || in.Status != lima.StatusRunning {
-			m.lastBusy[in.Name] = now
-		}
-		v.IdleFor = now.Sub(m.lastBusy[in.Name])
 		m.mu.Unlock()
-		if v.Guest != nil && mutate {
-			m.noteQuickExits(in.Name, v.Guest)
+		views[i] = v
+		if !v.InFlight && in.Status == lima.StatusRunning {
+			if !haveHash {
+				wantHash = m.settingsHash(pool, verdict)
+				haveHash = true
+			}
+			toProbe = append(toProbe, i)
 		}
-		views = append(views, v)
+	}
+	if len(toProbe) > 0 {
+		const maxProbe = 8
+		sem := make(chan struct{}, min(len(toProbe), maxProbe))
+		var wg sync.WaitGroup
+		for _, idx := range toProbe {
+			idx := idx
+			name := views[idx].Name
+			wg.Add(1)
+			sem <- struct{}{}
+			go func() {
+				defer wg.Done()
+				defer func() { <-sem }()
+				m.trustHostKey(pool, name, false)
+				st, err := m.guestStatus(ctx, name)
+				if err == nil && st.Settings == wantHash {
+					m.trustHostKey(pool, name, true)
+				}
+				if mutate && (err != nil || st.Version != guest.Version || st.Settings != wantHash) {
+					obsVer := ""
+					if err == nil {
+						obsVer = st.Version
+					}
+					if serr := m.syncGuest(ctx, pool, name, verdict, obsVer); serr != nil {
+						m.Log.Printf("%s: %v", name, serr)
+					} else {
+						st, err = m.guestStatus(ctx, name)
+					}
+				}
+				if err == nil {
+					views[idx].Guest = &st
+					if mutate {
+						m.mu.Lock()
+						m.vmBusy[name] = st.Busy() > 0
+						m.mu.Unlock()
+					}
+				} else if mutate {
+					m.Log.Printf("%s: cannot read its state: %v", name, err)
+				}
+			}()
+		}
+		wg.Wait()
+	}
+	m.mu.Lock()
+	for i := range views {
+		v := &views[i]
+		if v.Guest != nil && v.Guest.Busy() > 0 {
+			m.lastBusy[v.Name] = now
+		}
+		if _, ok := m.lastBusy[v.Name]; !ok || v.Status != lima.StatusRunning {
+			m.lastBusy[v.Name] = now
+		}
+		v.IdleFor = now.Sub(m.lastBusy[v.Name])
+	}
+	m.mu.Unlock()
+	if mutate {
+		for i := range views {
+			if views[i].Guest != nil {
+				m.noteQuickExits(views[i].Name, views[i].Guest)
+			}
+		}
 	}
 	return views
 }
@@ -472,22 +507,43 @@ func (m *Manager) trustHostKey(pool *config.Pool, vm string, pin bool) {
 	if pool.Kind != config.KindBuildbox {
 		return
 	}
+	m.mu.Lock()
+	already := m.pinnedKeys[vm]
+	m.mu.Unlock()
+	if already {
+		return
+	}
 	_, pub, err := m.Store.HostKey(pool.Name)
 	if err == nil {
 		err = m.Lima.TrustHostKey(vm, pub, pin)
 	}
 	if err != nil {
 		m.Log.Printf("%s: cannot add its host key to Lima's known_hosts: %v", vm, err)
+		return
+	}
+	if pin {
+		m.mu.Lock()
+		m.pinnedKeys[vm] = true
+		m.mu.Unlock()
 	}
 }
 
+func (m *Manager) clearPinnedKey(vm string) {
+	m.mu.Lock()
+	delete(m.pinnedKeys, vm)
+	m.mu.Unlock()
+}
+
 // syncGuest installs the guest scripts if they are old and writes the settings.
-func (m *Manager) syncGuest(ctx context.Context, pool *config.Pool, vm string, verdict hostload.Verdict) error {
+// observedVersion is the version reported by a recent status check, or "" if unknown.
+func (m *Manager) syncGuest(ctx context.Context, pool *config.Pool, vm string, verdict hostload.Verdict, observedVersion string) error {
 	m.trustHostKey(pool, vm, false)
-	out, err := m.Lima.Shell(ctx, vm, nil, "sudo", guest.GuestPath, "version")
-	if err != nil || strings.TrimSpace(string(out)) != guest.Version {
-		if _, err := m.Lima.Shell(ctx, vm, strings.NewReader(guest.InstallScript()), "sudo", "bash", "-s"); err != nil {
-			return fmt.Errorf("cannot install the packmule scripts: %w", err)
+	if observedVersion != guest.Version {
+		out, err := m.Lima.Shell(ctx, vm, nil, "sudo", guest.GuestPath, "version")
+		if err != nil || strings.TrimSpace(string(out)) != guest.Version {
+			if _, err := m.Lima.Shell(ctx, vm, strings.NewReader(guest.InstallScript()), "sudo", "bash", "-s"); err != nil {
+				return fmt.Errorf("cannot install the packmule scripts: %w", err)
+			}
 		}
 	}
 	s, err := m.settings(pool, verdict)
@@ -692,6 +748,7 @@ func (m *Manager) apply(ctx context.Context, pool *config.Pool, plan Plan, views
 				return err
 			}
 			m.Log.Printf("%s: deleting", name)
+			m.clearPinnedKey(name)
 			return m.Lima.Delete(ctx, name)
 		})
 	}
@@ -710,11 +767,12 @@ func (m *Manager) apply(ctx context.Context, pool *config.Pool, plan Plan, views
 			m.Log.Printf("%s: starting", name)
 			// A stopped build box was configured before, so it shows the
 			// build box host key.
+			m.clearPinnedKey(name)
 			m.trustHostKey(pool, name, true)
 			if err := m.Lima.Start(ctx, name); err != nil {
 				return err
 			}
-			return m.syncGuest(ctx, pool, name, verdict)
+			return m.syncGuest(ctx, pool, name, verdict, "")
 		})
 	}
 	for _, n := range plan.Create {
@@ -728,6 +786,7 @@ func (m *Manager) apply(ctx context.Context, pool *config.Pool, plan Plan, views
 		_, n, _ := vmspec.ParseVMName(name)
 		m.long(ctx, name, "recycle", func(ctx context.Context) error {
 			m.Log.Printf("%s: its job finished; replacing the VM with a fresh one", name)
+			m.clearPinnedKey(name)
 			if err := m.Lima.Delete(ctx, name); err != nil {
 				return err
 			}
@@ -841,6 +900,7 @@ func (m *Manager) RemoveVM(ctx context.Context, name string) error {
 			_ = os.Remove(f)
 		}
 	}
+	m.clearPinnedKey(name)
 	return m.Lima.Delete(ctx, name)
 }
 
@@ -940,6 +1000,7 @@ func (m *Manager) provisionError(ctx context.Context, vm string) string {
 
 func (m *Manager) create(ctx context.Context, pool *config.Pool, n int, verdict hostload.Verdict) error {
 	name := vmspec.VMName(pool.Name, n)
+	m.clearPinnedKey(name)
 	lock := m.baseLock(pool.Name)
 	lock.Lock()
 	err := m.ensureBase(ctx, pool)
@@ -959,7 +1020,7 @@ func (m *Manager) create(ctx context.Context, pool *config.Pool, n int, verdict 
 	if err := m.Lima.Start(ctx, name); err != nil {
 		return err
 	}
-	if err := m.syncGuest(ctx, pool, name, verdict); err != nil {
+	if err := m.syncGuest(ctx, pool, name, verdict, ""); err != nil {
 		return err
 	}
 	m.Log.Printf("%s: ready", name)

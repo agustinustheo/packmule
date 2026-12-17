@@ -219,7 +219,7 @@ func (a *app) manager(cfg *config.Config, logger *log.Logger, limaLog io.Writer)
 		Cfg:     cfg,
 		Lima:    limactlFor(cfg, limaLog),
 		Store:   st,
-		Sampler: hostload.System{},
+		Sampler: &hostload.System{},
 		Log:     logger,
 	}
 	if hasRunnerPools(cfg) {
