@@ -8,6 +8,11 @@ User-visible changes in each packmule release, newest first.
 
 ## Unreleased (main)
 
+- **`runner.keep_cache`.** Keep the `_work` folder, the tool cache and the pnpm store of each runner slot between jobs, so CI does not download them again. Everything else in the slot user's home is still deleted. Use it only for trusted repositories. Runner slots now also set `npm_config_store_dir` to the slot's `pnpm-store`.
+- **`stop_vms_when_busy` grace.** When only the owner uses the host, idle VMs stop after 5 minutes of use, not at once. Low memory or high CPU still stop them at once.
+- **AirDrop delay.** With `awdl_off_while_busy`, `awdl0` goes on again only after no job has run for 2 minutes, so it does not flap between short jobs.
+- **Linux memory pressure.** On Linux, the memory PSI (`/proc/pressure/memory`) now counts like the macOS pressure level: `some avg10` above 10% is a warning and above 30% is critical, and the host takes no new work.
+
 - **macOS display-awake activity.** When `host.idle_seconds` is set on macOS, an app that keeps the display awake (such as a video or a call) now counts as owner activity. The host takes no new work while it is active, and the idle timer starts again when it stops.
 
 ## v0.3.1

@@ -60,6 +60,7 @@ pools:
       version: latest        # or a fixed actions/runner version such as 2.330.0
       recycle: slot          # slot, or vm for a fresh VM after every job (needs slots: 1)
       sudo: false            # passwordless sudo for job users
+      keep_cache: false      # keep _work, the tool cache and the pnpm store between jobs (trusted repos only)
       allow_public_repos: false
       coordinated: false     # true opts into coordinator reservations instead of queue polling
 
