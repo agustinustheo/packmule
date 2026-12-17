@@ -73,9 +73,14 @@ type Manager struct {
 	wg             sync.WaitGroup
 	lastVerdict    *hostload.Verdict
 	displayAwakeAt time.Time
-	vmBusy         map[string]bool
-	awdlDown       bool
-	awdlFailed     bool
+	// userActiveSince is when the host started to refuse work only because
+	// the owner uses it. Zero when it does not.
+	userActiveSince time.Time
+	// lastJobAt is the last pass that saw a job run in a VM of this host.
+	lastJobAt  time.Time
+	vmBusy     map[string]bool
+	awdlDown   bool
+	awdlFailed bool
 	// AWDL turns the awdl0 interface off (up false) or on. Tests replace it.
 	AWDL         func(ctx context.Context, up bool) error
 	reservations map[string]*localReservation
@@ -218,6 +223,13 @@ func (m *Manager) verdict(ctx context.Context, insts []lima.Instance) hostload.V
 		v = hostload.Decide(load, m.Cfg.Host)
 	}
 	m.mu.Lock()
+	if !v.Allow && v.UserActive {
+		if m.userActiveSince.IsZero() {
+			m.userActiveSince = m.Now()
+		}
+	} else {
+		m.userActiveSince = time.Time{}
+	}
 	changed := m.lastVerdict == nil || m.lastVerdict.Allow != v.Allow
 	m.lastVerdict = &v
 	m.mu.Unlock()
@@ -229,6 +241,24 @@ func (m *Manager) verdict(ctx context.Context, insts []lima.Instance) hostload.V
 		}
 	}
 	return v
+}
+
+// stopIdleAfter is how long the owner must use the host before
+// stop_vms_when_busy stops idle VMs, so a short visit does not stop them.
+const stopIdleAfter = 5 * time.Minute
+
+// stopWhenBusy says whether idle VMs stop now. Low memory or high CPU stop
+// them at once; owner activity only after stopIdleAfter.
+func (m *Manager) stopWhenBusy(v hostload.Verdict) bool {
+	if !m.Cfg.Host.StopVMsWhenBusy {
+		return false
+	}
+	if !v.UserActive {
+		return true
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return !m.userActiveSince.IsZero() && m.Now().Sub(m.userActiveSince) >= stopIdleAfter
 }
 
 // poolVerdict lets a buildbox pool with slots_when_active keep taking jobs
@@ -254,7 +284,7 @@ func (m *Manager) passPool(ctx context.Context, pool *config.Pool, pinned bool, 
 		Pinned:       pinned,
 		VMs:          views,
 		Verdict:      verdict,
-		StopWhenBusy: m.Cfg.Host.StopVMsWhenBusy,
+		StopWhenBusy: m.stopWhenBusy(verdict),
 		InBackoff:    m.inBackoff,
 	}
 	if pool.Kind == config.KindRunner {
@@ -377,6 +407,7 @@ func (m *Manager) settings(pool *config.Pool, verdict hostload.Verdict) (guest.S
 	s := guest.Settings{Kind: pool.Kind, Slots: pool.Slots}
 	if pool.Runner != nil {
 		s.Sudo = pool.Runner.Sudo
+		s.KeepCache = pool.Runner.KeepCache
 	}
 	if pool.Kind == config.KindBuildbox {
 		s.Paused = !verdict.Allow
@@ -959,6 +990,9 @@ func (m *Manager) startRunnerWithLabels(ctx context.Context, pool *config.Pool, 
 	return jit.Runner.ID, name, nil
 }
 
+// awdlOnAfter is how long no job must run before awdl0 goes on again.
+const awdlOnAfter = 2 * time.Minute
+
 // syncAWDL turns awdl0 off while a job runs in any VM of this host and on
 // again when none does, if host.awdl_off_while_busy is set. It turns the
 // interface on only if it turned it off.
@@ -971,9 +1005,14 @@ func (m *Manager) syncAWDL(ctx context.Context) {
 	for _, b := range m.vmBusy {
 		busy = busy || b
 	}
+	if busy {
+		m.lastJobAt = m.Now()
+	}
 	down := m.awdlDown
+	// Short gaps between jobs keep awdl0 off, so it does not flap.
+	wait := !busy && m.Now().Sub(m.lastJobAt) < awdlOnAfter
 	m.mu.Unlock()
-	if busy == down {
+	if busy == down || wait {
 		return
 	}
 	if err := m.setAWDL(ctx, !busy); err != nil {

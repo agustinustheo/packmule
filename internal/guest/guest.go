@@ -60,6 +60,7 @@ type Settings struct {
 	Kind           string
 	Slots          int
 	Sudo           bool
+	KeepCache      bool
 	Paused         bool
 	AuthorizedKeys string
 	HostKey        string
@@ -76,6 +77,10 @@ func ConfigureInput(s Settings) ([]byte, string) {
 	put("slots", strconv.Itoa(s.Slots))
 	put("sudo", boolStr(s.Sudo))
 	put("paused", boolStr(s.Paused))
+	// Sent only when set, so the settings hash of other pools does not change.
+	if s.KeepCache {
+		put("keep_cache", "1")
+	}
 	if s.AuthorizedKeys != "" {
 		put("authorized_keys", s.AuthorizedKeys)
 	}

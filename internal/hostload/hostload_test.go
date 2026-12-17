@@ -134,3 +134,16 @@ Listed by owning process:
 		t.Fatalf("without idle_seconds the display does not matter: %+v", v)
 	}
 }
+
+func TestParsePSI(t *testing.T) {
+	for in, want := range map[string]string{
+		"some avg10=0.00 avg60=0.00 avg300=0.00 total=0\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n":   "normal",
+		"some avg10=12.50 avg60=3.00 avg300=1.00 total=5\nfull avg10=40.00 avg60=0.00 avg300=0.00 total=0\n": "warning",
+		"some avg10=31.00 avg60=3.00 avg300=1.00 total=5\n":                                                  "critical",
+		"": "",
+	} {
+		if got := parsePSI(in); got != want {
+			t.Errorf("%q: got %q, want %q", in, got, want)
+		}
+	}
+}

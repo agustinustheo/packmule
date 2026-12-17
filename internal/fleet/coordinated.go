@@ -205,7 +205,7 @@ func (m *Manager) passCoordinatedPools(ctx context.Context, inputs []coordPoolIn
 			VMs:          cs.views,
 			Queued:       m.pendingCount(cs.pool.Name),
 			Verdict:      verdict,
-			StopWhenBusy: m.Cfg.Host.StopVMsWhenBusy,
+			StopWhenBusy: m.stopWhenBusy(verdict),
 			RunnerBlock:  cs.runnerBlock,
 			InBackoff:    m.inBackoff,
 		}

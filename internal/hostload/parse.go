@@ -14,6 +14,7 @@ type cpuTimes struct{ busy, total uint64 }
 var (
 	topCPU  = regexp.MustCompile(`CPU usage:\s*([0-9.]+)% user,\s*([0-9.]+)% sys`)
 	hidIdle = regexp.MustCompile(`"HIDIdleTime"\s*=\s*([0-9]+)`)
+	psiSome = regexp.MustCompile(`(?m)^some\s.*\bavg10=([0-9.]+)`)
 	// The system-wide count in `pmset -g assertions`.
 	displayAssert = regexp.MustCompile(`(?m)^\s*PreventUserIdleDisplaySleep\s+([0-9]+)\s*$`)
 	pageSize      = regexp.MustCompile(`page size of ([0-9]+) bytes`)
@@ -149,4 +150,25 @@ func parseMeminfo(sc *bufio.Scanner) (int64, error) {
 func parseDisplayAwake(out string) bool {
 	m := displayAssert.FindStringSubmatch(out)
 	return m != nil && m[1] != "0"
+}
+
+// parsePSI reads /proc/pressure/memory. The "some avg10" value is the share of
+// the last 10 seconds in which a task waited for memory. Above 10% is a
+// warning and above 30% is critical, as on macOS. It returns "" when the line
+// is missing.
+func parsePSI(out string) string {
+	m := psiSome.FindStringSubmatch(out)
+	if m == nil {
+		return ""
+	}
+	v, err := strconv.ParseFloat(m[1], 64)
+	switch {
+	case err != nil:
+		return ""
+	case v > 30:
+		return "critical"
+	case v > 10:
+		return "warning"
+	}
+	return "normal"
 }

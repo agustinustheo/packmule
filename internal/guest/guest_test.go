@@ -57,6 +57,12 @@ func TestConfigureInputHash(t *testing.T) {
 	if ha == hc {
 		t.Error("a change in settings must change the hash")
 	}
+	if strings.Contains(string(a), "keep_cache") {
+		t.Error("keep_cache is sent only when set, so other pools keep their hash")
+	}
+	if k, _ := ConfigureInput(Settings{Kind: "runner", Slots: 1, KeepCache: true}); !strings.Contains(string(k), "keep_cache MQ==\n") {
+		t.Errorf("keep_cache is missing: %q", k)
+	}
 	if !strings.Contains(string(a), "kind YnVpbGRib3g=\n") {
 		t.Errorf("input is not base64 lines: %q", a)
 	}
