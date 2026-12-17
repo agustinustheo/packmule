@@ -327,3 +327,49 @@ pools:
 		}
 	}
 }
+
+func TestHostMemoryAdmissionThresholds(t *testing.T) {
+	cfg, err := Parse([]byte(`
+host:
+  reserve_memory: 2GiB
+  min_available_memory: 3GiB
+  max_memory_psi: 5
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Host.JobMemoryFloor() != 3*GiB || cfg.Host.EffectiveMaxMemoryPSI() != 5 || cfg.Host.ReclaimThreshold() != 4*GiB {
+		t.Fatalf("unexpected thresholds: floor=%v psi=%v reclaim=%v", cfg.Host.JobMemoryFloor(), cfg.Host.EffectiveMaxMemoryPSI(), cfg.Host.ReclaimThreshold())
+	}
+	def, err := Parse([]byte("host: {reserve_memory: 2GiB}\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if def.Host.JobMemoryFloor() != 2*GiB || def.Host.EffectiveMaxMemoryPSI() != 10 || def.Host.ReclaimThreshold() != 3*GiB {
+		t.Fatalf("unexpected defaults: floor=%v psi=%v reclaim=%v", def.Host.JobMemoryFloor(), def.Host.EffectiveMaxMemoryPSI(), def.Host.ReclaimThreshold())
+	}
+	for _, bad := range []string{"host: {max_memory_psi: -1}\n", "host: {max_memory_psi: 101}\n", "host: {max_memory_psi: .nan}\n"} {
+		if _, err := Parse([]byte(bad)); err == nil || !strings.Contains(err.Error(), "host.max_memory_psi must be between 0 and 100") {
+			t.Errorf("Parse(%q) = %v", bad, err)
+		}
+	}
+	if _, err := Parse([]byte("host: {reserve_memory: 2GiB, min_available_memory: 1GiB}\n")); err == nil || !strings.Contains(err.Error(), "host.min_available_memory must be at least host.reserve_memory") {
+		t.Errorf("min_available_memory < reserve_memory should fail: %v", err)
+	}
+	iopsCfg, err := Parse([]byte(`
+host:
+  disk_io: {read_bandwidth: 60M, read_iops: 1500}
+pools:
+  - name: build
+    kind: buildbox
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !iopsCfg.HasIOPSCaps() {
+		t.Fatal("HasIOPSCaps should be true when read_iops is set")
+	}
+	if def.HasIOPSCaps() {
+		t.Fatal("HasIOPSCaps should be false when no IOPS caps are set")
+	}
+}

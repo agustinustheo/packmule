@@ -193,14 +193,29 @@ func TestScaleDownDeleteMode(t *testing.T) {
 }
 
 func TestHostBusyStartsNothing(t *testing.T) {
-	busy := hostload.Verdict{Reason: "memory"}
-	plan := Decide(Input{Pool: runnerPool(1, 3, 2), Queued: 5, Verdict: busy,
-		VMs: []VMView{runnerVM(1, "empty", "idle"), stoppedVM("packmule-ci-", 2)}})
+	lowMem := hostload.Verdict{Reason: "low memory", Cause: "low memory"}
+	vm := runnerVM(1, "empty", "idle")
+	vm.Guest.SlotStates[1].RunnerID = 42
+	plan := Decide(Input{Pool: runnerPool(1, 3, 2), Queued: 5, Verdict: lowMem,
+		VMs: []VMView{vm, stoppedVM("packmule-ci-", 2)}})
 	if len(plan.Create)+len(plan.Start)+len(plan.Fill) != 0 {
 		t.Fatalf("a busy host must start nothing: %+v", plan)
 	}
 	if len(plan.Stop) != 0 {
 		t.Fatalf("without stop_vms_when_busy nothing stops: %v", plan.Stop)
+	}
+	wantDrain := []SlotRef{{VM: "packmule-ci-1", Slot: 2}}
+	if !reflect.DeepEqual(plan.Drain, wantDrain) {
+		t.Fatalf("idle standalone listeners must drain on low memory: got %v, want %v", plan.Drain, wantDrain)
+	}
+	// Non-memory busy causes (owner active, CPU, load unknown) must NOT churn
+	// GitHub registrations by draining idle standalone listeners.
+	for _, cause := range []string{"the owner uses it", "high CPU use", "load unknown"} {
+		p := Decide(Input{Pool: runnerPool(1, 3, 2), Queued: 5, Verdict: hostload.Verdict{Reason: cause, Cause: cause},
+			VMs: []VMView{vm}})
+		if len(p.Drain) != 0 {
+			t.Fatalf("cause %q must not drain standalone listeners: got %v", cause, p.Drain)
+		}
 	}
 }
 

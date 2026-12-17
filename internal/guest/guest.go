@@ -129,6 +129,7 @@ type Status struct {
 	Slots         int
 	Paused        bool
 	Ready         bool
+	Balloon       bool
 	RunnerVersion string
 	Version       string
 	Settings      string
@@ -187,6 +188,7 @@ func ParseStatus(out []byte) (Status, error) {
 			st.Slots, _ = strconv.Atoi(kv["slots"])
 			st.Paused = kv["paused"] == "1"
 			st.Ready = kv["ready"] == "1"
+			st.Balloon = kv["balloon"] == "1"
 			st.RunnerVersion = kv["runner_version"]
 			st.Version = kv["version"]
 			st.Settings = kv["settings"]

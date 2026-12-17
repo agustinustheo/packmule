@@ -189,6 +189,11 @@ func (a *app) cmdDoctor(ctx context.Context, args []string) (int, error) {
 			add(false, "QEMU: qemu-system-%s is missing. Install the qemu-system package", qemuArch())
 		} else {
 			add(true, "QEMU: found")
+			if lima.QEMUBalloonSupported() {
+				add(true, "QEMU memory reclaim: virtio-balloon free-page-reporting supported")
+			} else {
+				warn("QEMU memory reclaim: qemu-system-%s does not report virtio-balloon free-page-reporting (needs QEMU 5.1+)", qemuArch())
+			}
 		}
 	}
 	if cfg == nil {
@@ -364,6 +369,9 @@ func diskChecks(cfg *config.Config, add func(bool, string, ...any), warn func(st
 	capped, priority := cfg.DiskLimits()
 	if !capped && priority == "normal" {
 		return
+	}
+	if cfg.HasIOPSCaps() {
+		warn("disk caps: read_iops or write_iops caps are set. Small-file workloads such as pnpm install and Docker builds slow down sharply under IOPS caps; prefer read_bandwidth and write_bandwidth instead")
 	}
 	if capped && runtime.GOOS == "darwin" && cfg.Lima.VMType != "qemu" {
 		warn("disk caps: VMs on vz have no QEMU monitor, so packmule cannot cap their disks. Set lima.vm_type: qemu; VMs made after that get the caps")

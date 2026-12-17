@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"strings"
 	"time"
 )
 
@@ -54,6 +55,17 @@ func DialQMP(sock string) (*QMP, error) {
 
 func (q *QMP) Close() error { return q.conn.Close() }
 
+// qmpError is a command-level error returned by QEMU over QMP.
+type qmpError struct {
+	Cmd   string
+	Class string
+	Desc  string
+}
+
+func (e *qmpError) Error() string {
+	return fmt.Sprintf("qmp %s: %s", e.Cmd, e.Desc)
+}
+
 // run sends one command and decodes its return value into out.
 func (q *QMP) run(cmd string, args any, out any) error {
 	req := map[string]any{"execute": cmd}
@@ -72,7 +84,8 @@ func (q *QMP) run(cmd string, args any, out any) error {
 		var resp struct {
 			Return json.RawMessage `json:"return"`
 			Error  *struct {
-				Desc string `json:"desc"`
+				Class string `json:"class"`
+				Desc  string `json:"desc"`
 			} `json:"error"`
 		}
 		if err := json.Unmarshal(line, &resp); err != nil {
@@ -80,7 +93,7 @@ func (q *QMP) run(cmd string, args any, out any) error {
 		}
 		switch {
 		case resp.Error != nil:
-			return fmt.Errorf("qmp %s: %s", cmd, resp.Error.Desc)
+			return &qmpError{Cmd: cmd, Class: resp.Error.Class, Desc: resp.Error.Desc}
 		case resp.Return == nil:
 			continue // an event
 		case out != nil:
@@ -89,6 +102,30 @@ func (q *QMP) run(cmd string, args any, out any) error {
 			return nil
 		}
 	}
+}
+
+// HasBalloon reports whether the VM has an active virtio-balloon device with
+// free-page-reporting enabled (checked via QOM when the packmule-balloon device
+// is present).
+func (q *QMP) HasBalloon() (bool, error) {
+	var info struct {
+		Actual int64 `json:"actual"`
+	}
+	err := q.run("query-balloon", nil, &info)
+	if err != nil {
+		if qe, ok := err.(*qmpError); ok && (qe.Class == "DeviceNotActive" || strings.Contains(qe.Desc, "No balloon")) {
+			return false, nil
+		}
+		return false, err
+	}
+	var fpr bool
+	if err := q.run("qom-get", map[string]any{
+		"path":     "/machine/peripheral/packmule-balloon",
+		"property": "free-page-reporting",
+	}, &fpr); err == nil {
+		return fpr, nil
+	}
+	return true, nil
 }
 
 // Drives lists the writable disks and their caps. Read-only media such as

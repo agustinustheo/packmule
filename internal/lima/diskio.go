@@ -100,6 +100,21 @@ func (l *Limactl) DiskIO(name string) (DiskState, error) {
 	return st, nil
 }
 
+// HasBalloon reports whether a running QEMU VM has an active virtio-balloon
+// device. VMs without a QEMU monitor socket (vz, krunkit) return false, nil.
+func (l *Limactl) HasBalloon(name string) (bool, error) {
+	sock := filepath.Join(l.Home, name, "qmp.sock")
+	q, err := diskio.DialQMP(sock)
+	if err != nil {
+		if _, statErr := os.Stat(sock); os.IsNotExist(statErr) {
+			return false, nil
+		}
+		return false, err
+	}
+	defer q.Close()
+	return q.HasBalloon()
+}
+
 func qemuPID(dir string) int {
 	b, err := os.ReadFile(filepath.Join(dir, "qemu.pid"))
 	if err != nil {

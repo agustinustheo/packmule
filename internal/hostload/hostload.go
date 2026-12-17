@@ -62,14 +62,76 @@ type Sampler interface {
 	Sample(ctx context.Context, vmPIDs []int) (Load, error)
 }
 
-// Decide applies the host limits of the config to a measurement.
-func Decide(l Load, h config.Host) Verdict {
-	if l.MemPressure == "warning" || l.MemPressure == "critical" {
+// MemorySampler is an optional fast path for checking host memory availability
+// and pressure without measuring CPU over a sleep window.
+type MemorySampler interface {
+	SampleMemory(ctx context.Context) (Load, error)
+}
+
+// DecideMemory checks only the memory pressure and available memory admission
+// thresholds against a measurement.
+func DecideMemory(l Load, h config.Host) Verdict {
+	return DecideMemoryWithHysteresis(l, h, false)
+}
+
+// DecideMemoryWithHysteresis checks memory pressure and available memory
+// thresholds. When wasBlocked is true, the gate reopens only after available
+// memory rises by a hysteresis margin above the floor (up to 512 MiB) and Linux
+// PSI drops to at most half of max_memory_psi, preventing boundary flapping.
+func DecideMemoryWithHysteresis(l Load, h config.Host, wasBlocked bool) Verdict {
+	if l.MemPSI > 0 {
+		limit := h.EffectiveMaxMemoryPSI()
+		if l.MemPSI > limit {
+			return Verdict{
+				Reason: fmt.Sprintf("memory pressure is %.1f%% (limit %g%%)", l.MemPSI, limit),
+				Cause:  "memory pressure",
+			}
+		}
+		if wasBlocked && l.MemPSI > limit*0.5 {
+			return Verdict{
+				Reason: fmt.Sprintf("memory pressure is %.1f%% (waiting for <= %g%% to resume)", l.MemPSI, limit*0.5),
+				Cause:  "memory pressure",
+			}
+		}
+	} else if l.MemPressure == "warning" || l.MemPressure == "critical" {
 		return Verdict{Reason: fmt.Sprintf("memory pressure is %s", l.MemPressure), Cause: "memory pressure"}
 	}
-	if l.MemAvailable < int64(h.ReserveMemory) {
-		return Verdict{Reason: fmt.Sprintf("only %s of memory is free, below the %s reserve",
-			config.Size(l.MemAvailable).String(), h.ReserveMemory.String()), Cause: "low memory"}
+	floor := h.JobMemoryFloor()
+	if l.MemAvailable < int64(floor) {
+		label := "reserve"
+		if h.MinAvailableMemory > 0 {
+			label = "min_available_memory limit"
+		}
+		return Verdict{
+			Reason: fmt.Sprintf("only %s of memory is free, below the %s %s",
+				config.Size(l.MemAvailable).String(), floor.String(), label),
+			Cause: "low memory",
+		}
+	}
+	if wasBlocked {
+		margin := min(512*config.MiB, floor/4)
+		resumeAt := floor + margin
+		if margin > 0 && l.MemAvailable < int64(resumeAt) {
+			return Verdict{
+				Reason: fmt.Sprintf("only %s of memory is free (waiting for %s to resume)",
+					config.Size(l.MemAvailable).String(), resumeAt.String()),
+				Cause: "low memory",
+			}
+		}
+	}
+	return Verdict{Allow: true}
+}
+
+// Decide applies the host limits of the config to a measurement.
+func Decide(l Load, h config.Host) Verdict {
+	return DecideWithHysteresis(l, h, false)
+}
+
+// DecideWithHysteresis applies the host limits with optional memory-gate
+// reopen hysteresis.
+func DecideWithHysteresis(l Load, h config.Host, memBlocked bool) Verdict {
+	if v := DecideMemoryWithHysteresis(l, h, memBlocked); !v.Allow {
+		return v
 	}
 	if other := l.OtherCPUPercent(); other >= h.MaxCPUPercent {
 		return Verdict{Reason: fmt.Sprintf("CPU use outside packmule VMs is %.0f%%, at or above the %.0f%% limit", other, h.MaxCPUPercent), Cause: "high CPU use"}

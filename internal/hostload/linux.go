@@ -139,3 +139,17 @@ func (s *System) Sample(ctx context.Context, vmPIDs []int) (Load, error) {
 	}
 	return l, nil
 }
+
+// SampleMemory reads only available memory and Linux memory PSI without sleeping.
+func (*System) SampleMemory(_ context.Context) (Load, error) {
+	avail, err := memAvailable()
+	if err != nil {
+		return Load{}, err
+	}
+	l := Load{MemAvailable: avail, MemPSI: -1}
+	if psi, err := os.ReadFile("/proc/pressure/memory"); err == nil {
+		l.MemPressure = parsePSI(string(psi))
+		l.MemPSI = psiValue(string(psi))
+	}
+	return l, nil
+}

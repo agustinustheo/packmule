@@ -77,3 +77,34 @@ func (*System) Sample(ctx context.Context, _ []int) (Load, error) {
 	}
 	return l, nil
 }
+
+// SampleMemory reads available memory and macOS memory pressure without sleeping.
+func (*System) SampleMemory(ctx context.Context) (Load, error) {
+	var (
+		vmOut, sysctlOut string
+		vmErr, sysctlErr error
+		wg               sync.WaitGroup
+	)
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		vmOut, vmErr = output(ctx, "vm_stat")
+	}()
+	go func() {
+		defer wg.Done()
+		sysctlOut, sysctlErr = output(ctx, "sysctl", "-n", "kern.memorystatus_vm_pressure_level")
+	}()
+	wg.Wait()
+	if vmErr != nil {
+		return Load{}, vmErr
+	}
+	avail, err := parseVMStat(vmOut)
+	if err != nil {
+		return Load{}, err
+	}
+	l := Load{MemAvailable: avail, MemPSI: -1}
+	if sysctlErr == nil {
+		l.MemPressure = pressureLevel(sysctlOut)
+	}
+	return l, nil
+}

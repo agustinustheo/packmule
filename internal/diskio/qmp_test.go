@@ -14,9 +14,11 @@ import (
 // fakeQEMU answers QMP like QEMU with a writable disk, a read-only cloud-init
 // disk, an empty drive and a drive without a name.
 type fakeQEMU struct {
-	mu     sync.Mutex
-	limits map[string]Limits
-	calls  []map[string]any
+	mu           sync.Mutex
+	limits       map[string]Limits
+	calls        []map[string]any
+	balloon      bool
+	qomReporting *bool // nil: packmule-balloon QOM path absent
 }
 
 func (f *fakeQEMU) serve(t *testing.T) string {
@@ -76,6 +78,18 @@ func (f *fakeQEMU) conn(c net.Conn) {
 			n := func(k string) int64 { v, _ := req.Arguments[k].(float64); return int64(v) }
 			f.limits[name] = Limits{n("bps_rd"), n("bps_wr"), n("iops_rd"), n("iops_wr")}
 			enc.Encode(map[string]any{"return": map[string]any{}})
+		case "query-balloon":
+			if f.balloon {
+				enc.Encode(map[string]any{"return": map[string]any{"actual": 4294967296}})
+			} else {
+				enc.Encode(map[string]any{"error": map[string]any{"class": "DeviceNotActive", "desc": "No balloon device has been activated"}})
+			}
+		case "qom-get":
+			if f.qomReporting != nil {
+				enc.Encode(map[string]any{"return": *f.qomReporting})
+			} else {
+				enc.Encode(map[string]any{"error": map[string]any{"class": "DeviceNotFound", "desc": "Device 'packmule-balloon' not found"}})
+			}
 		default:
 			enc.Encode(map[string]any{"error": map[string]any{"class": "CommandNotFound", "desc": "unknown"}})
 		}
@@ -121,5 +135,38 @@ func TestQMPSetsCapsOnWritableDisksOnly(t *testing.T) {
 	}
 	if err := q.run("nope", nil, nil); err == nil {
 		t.Error("a QMP error is returned")
+	}
+}
+
+func TestQMPHasBalloon(t *testing.T) {
+	f := &fakeQEMU{limits: map[string]Limits{}}
+	sock := f.serve(t)
+	q, err := DialQMP(sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer q.Close()
+	if has, err := q.HasBalloon(); err != nil || has {
+		t.Fatalf("without balloon: got %v, %v", has, err)
+	}
+	f.mu.Lock()
+	f.balloon = true
+	f.mu.Unlock()
+	if has, err := q.HasBalloon(); err != nil || !has {
+		t.Fatalf("with balloon (custom id): got %v, %v", has, err)
+	}
+	fprOff := false
+	f.mu.Lock()
+	f.qomReporting = &fprOff
+	f.mu.Unlock()
+	if has, err := q.HasBalloon(); err != nil || has {
+		t.Fatalf("packmule-balloon with free-page-reporting=false must return false: got %v, %v", has, err)
+	}
+	fprOn := true
+	f.mu.Lock()
+	f.qomReporting = &fprOn
+	f.mu.Unlock()
+	if has, err := q.HasBalloon(); err != nil || !has {
+		t.Fatalf("packmule-balloon with free-page-reporting=true must return true: got %v, %v", has, err)
 	}
 }

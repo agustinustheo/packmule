@@ -92,8 +92,23 @@ type Manager struct {
 	cleanRetry  map[string]time.Time
 	wg          sync.WaitGroup
 	lastVerdict *hostload.Verdict
+	lastLoad    hostload.Load
+	lastLoadOK  bool
+	// Memory admission hysteresis state: once closed for low memory or pressure,
+	// stays closed until memory stays above the reopen margin for memReopenDwell.
+	memBlocked         bool
+	memLastBadAt       time.Time
+	memLastCause       string
+	buildboxPauseDirty bool
 	// mem is the memory new VMs may still take in this pass.
-	mem            memBudget
+	mem memBudget
+	// Page-cache reclaim tracking for Linux QEMU VMs with virtio-balloon.
+	balloonState    map[string]balloonInfo
+	reclaiming      map[string]bool
+	lastReclaim     map[string]time.Time
+	reclaimDoneIdle map[string]bool
+	lastReclaimRSS  map[string]int64
+	busyReclaimRSS  map[string]int64
 	displayAwakeAt time.Time
 	// While the host refuses work only because the owner uses it,
 	// ownerFirstAt and ownerLastAt are the first and the last owner activity
@@ -151,6 +166,12 @@ func (m *Manager) init() {
 	m.portClosedAt = map[string]time.Time{}
 	m.reservations = map[string]*localReservation{}
 	m.lastReports = map[string]coordinator.PoolReport{}
+	m.balloonState = map[string]balloonInfo{}
+	m.reclaiming = map[string]bool{}
+	m.lastReclaim = map[string]time.Time{}
+	m.reclaimDoneIdle = map[string]bool{}
+	m.lastReclaimRSS = map[string]int64{}
+	m.busyReclaimRSS = map[string]int64{}
 	m.wakeCh = make(chan struct{}, 1)
 	if m.Now == nil {
 		m.Now = time.Now
@@ -170,7 +191,7 @@ func (m *Manager) WaitIdle() { m.wg.Wait() }
 func (m *Manager) Busy() bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return len(m.inflight) > 0 || len(m.updating) > 0 || len(m.cleaning) > 0
+	return len(m.inflight) > 0 || len(m.updating) > 0 || len(m.cleaning) > 0 || len(m.reclaiming) > 0
 }
 
 // EffectivePool applies a `packmule scale` override to a pool.
@@ -210,15 +231,22 @@ func (m *Manager) Pass(ctx context.Context) (*PassResult, error) {
 	if err != nil {
 		return nil, err
 	}
-	verdict := m.verdict(ctx, insts)
+	verdict, verdictChanged := m.verdict(ctx, insts)
 	m.forgetGone(insts)
 	res := &PassResult{Verdict: verdict, Plans: map[string]Plan{}}
 	// Coordinated provisioning wakes the agent more often than host.interval.
-	// Keep standalone GitHub queue polling on the configured cadence.
+	// Keep standalone GitHub queue polling on the configured cadence, except
+	// when the host admission verdict just flipped so build boxes pause or
+	// resume immediately.
 	standalone := m.Wait || m.Coordinator == nil || !m.Now().Before(m.nextStandalone)
 	if standalone {
 		m.nextStandalone = m.Now().Add(m.Cfg.Host.Interval.D())
 	}
+	m.mu.Lock()
+	retryBuildbox := m.buildboxPauseDirty
+	m.buildboxPauseDirty = false
+	m.mu.Unlock()
+	memClosed := !verdict.Allow && (verdict.Cause == "low memory" || verdict.Cause == "memory pressure")
 	var coordPools []coordPoolInput
 	for i := range m.Cfg.Pools {
 		pool, pinned := EffectivePool(m.Cfg.Pools[i], overrides[m.Cfg.Pools[i].Name])
@@ -227,11 +255,20 @@ func (m *Manager) Pass(ctx context.Context) (*PassResult, error) {
 			continue
 		}
 		if !standalone {
-			continue
+			runBuildbox := pool.Kind == config.KindBuildbox && (verdictChanged || retryBuildbox)
+			runStandaloneDrain := pool.Kind == config.KindRunner && verdictChanged && memClosed
+			if !runBuildbox && !runStandaloneDrain {
+				continue
+			}
 		}
 		plan, err := m.passPool(ctx, &pool, pinned, insts, verdict)
 		if err != nil {
 			m.Log.Printf("pool %s: %v", pool.Name, err)
+			if !standalone && pool.Kind == config.KindBuildbox {
+				m.mu.Lock()
+				m.buildboxPauseDirty = true
+				m.mu.Unlock()
+			}
 			continue
 		}
 		res.Plans[pool.Name] = plan
@@ -256,11 +293,13 @@ func (m *Manager) sampleLoad(ctx context.Context, insts []lima.Instance) (hostlo
 	return m.Sampler.Sample(ctx, pids)
 }
 
-func (m *Manager) verdict(ctx context.Context, insts []lima.Instance) hostload.Verdict {
+func (m *Manager) verdict(ctx context.Context, insts []lima.Instance) (hostload.Verdict, bool) {
 	load, err := m.sampleLoad(ctx, insts)
 	mem := m.newMemBudget(load, err == nil, insts)
 	m.mu.Lock()
 	m.mem = mem
+	m.lastLoad = load
+	m.lastLoadOK = err == nil
 	m.mu.Unlock()
 	var v hostload.Verdict
 	now := m.Now()
@@ -275,8 +314,46 @@ func (m *Manager) verdict(ctx context.Context, insts []lima.Instance) hostload.V
 		} else if !m.displayAwakeAt.IsZero() && load.IdleKnown {
 			load.UserIdle = min(load.UserIdle, now.Sub(m.displayAwakeAt))
 		}
+		memBlocked := m.memBlocked
+		memLastBadAt := m.memLastBadAt
+		memLastCause := m.memLastCause
 		m.mu.Unlock()
-		v = hostload.Decide(load, m.Cfg.Host)
+		if memBlocked {
+			mv := hostload.DecideMemoryWithHysteresis(load, m.Cfg.Host, true)
+			switch {
+			case !mv.Allow:
+				v = mv
+				m.mu.Lock()
+				m.memLastBadAt = now
+				m.memLastCause = mv.Cause
+				m.mu.Unlock()
+			case now.Sub(memLastBadAt) < memReopenDwell:
+				cause := memLastCause
+				if cause == "" {
+					cause = "low memory"
+				}
+				v = hostload.Verdict{
+					Reason: fmt.Sprintf("waiting for host memory to stay steady before resuming (%s)", cause),
+					Cause:  cause,
+				}
+			default:
+				m.mu.Lock()
+				m.memBlocked = false
+				m.memLastBadAt = time.Time{}
+				m.memLastCause = ""
+				m.mu.Unlock()
+				v = hostload.Decide(load, m.Cfg.Host)
+			}
+		} else {
+			v = hostload.Decide(load, m.Cfg.Host)
+			if !v.Allow && (v.Cause == "low memory" || v.Cause == "memory pressure") {
+				m.mu.Lock()
+				m.memBlocked = true
+				m.memLastBadAt = now
+				m.memLastCause = v.Cause
+				m.mu.Unlock()
+			}
+		}
 	}
 	m.mu.Lock()
 	if !v.Allow && v.UserActive {
@@ -293,18 +370,23 @@ func (m *Manager) verdict(ctx context.Context, insts []lima.Instance) hostload.V
 	} else {
 		m.ownerFirstAt, m.ownerLastAt = time.Time{}, time.Time{}
 	}
-	changed := m.lastVerdict == nil || m.lastVerdict.Allow != v.Allow
+	logChanged := m.lastVerdict == nil || m.lastVerdict.Allow != v.Allow || m.lastVerdict.Cause != v.Cause
+	changed := logChanged || m.lastVerdict.UserActive != v.UserActive
 	m.lastVerdict = &v
 	m.mu.Unlock()
-	if changed {
+	if logChanged {
 		if v.Allow {
 			m.Log.Printf("host accepts new work")
 		} else {
 			m.Log.Printf("host takes no new work: %s", v.Reason)
 		}
 	}
-	return v
+	return v, changed
 }
+
+// memReopenDwell is how long host memory and PSI must stay past the hysteresis
+// reopen margin before the memory admission gate reopens. Tests may adjust it.
+var memReopenDwell = 15 * time.Second
 
 // stopIdleAfter is how long the owner must use the host before
 // stop_vms_when_busy stops idle VMs, so a short visit does not stop them.
@@ -447,7 +529,28 @@ func (m *Manager) passPool(ctx context.Context, pool *config.Pool, pinned bool, 
 	if pool.Kind == config.KindRunner && block == "" {
 		queued = m.queued(ctx, pool)
 	}
-	return m.planAndApply(ctx, pool, pinned, views, queued, verdict, block), nil
+	plan := m.planAndApply(ctx, pool, pinned, views, queued, verdict, block)
+	if pool.Kind == config.KindBuildbox {
+		for _, v := range views {
+			if v.InFlight && v.Status == lima.StatusRunning {
+				m.mu.Lock()
+				m.buildboxPauseDirty = true
+				m.mu.Unlock()
+				break
+			}
+		}
+	}
+	acted := planActed(plan)
+	m.reclaimPoolMemory(ctx, views, insts, acted)
+	return plan, nil
+}
+
+func planActed(plan Plan) map[string]bool {
+	acted := map[string]bool{}
+	for _, n := range slices.Concat(plan.Delete, plan.Stop, plan.Recycle, plan.Restart, plan.Start) {
+		acted[n] = true
+	}
+	return acted
 }
 
 // poolLimits returns the pool's disk limits and whether its config sets any.
@@ -1099,8 +1202,16 @@ func (m *Manager) apply(ctx context.Context, pool *config.Pool, plan Plan, views
 	}
 	for _, ref := range plan.Drain {
 		s, _ := byName[ref.VM].Guest.Slot(ref.Slot)
-		if m.teardownIdleSlot(ctx, pool.Runner.Scope(), views, ref.VM, ref.Slot, s.RunnerID, "slots_when_active") {
-			m.Log.Printf("%s: slot %d: removed the idle runner while the owner uses the host", ref.VM, ref.Slot)
+		why := "slots_when_active"
+		if !verdict.Allow {
+			why = "host busy"
+		}
+		if m.teardownIdleSlot(ctx, pool.Runner.Scope(), views, ref.VM, ref.Slot, s.RunnerID, why) {
+			if !verdict.Allow {
+				m.Log.Printf("%s: slot %d: removed the idle runner because the host takes no new work (%s)", ref.VM, ref.Slot, verdict.Reason)
+			} else {
+				m.Log.Printf("%s: slot %d: removed the idle runner while the owner uses the host", ref.VM, ref.Slot)
+			}
 		}
 	}
 	for _, name := range plan.Stop {
@@ -1199,6 +1310,9 @@ func (m *Manager) apply(ctx context.Context, pool *config.Pool, plan Plan, views
 		input, hash := guest.ConfigureInput(s)
 		if _, err := m.Lima.Shell(ctx, vm, bytes.NewReader(input), "sudo", guest.GuestPath, "configure", hash); err != nil {
 			m.Log.Printf("%s: cannot change the paused flag: %v", vm, err)
+			m.mu.Lock()
+			m.buildboxPauseDirty = true
+			m.mu.Unlock()
 		}
 	}
 	for _, ref := range plan.Fill {
@@ -1624,6 +1738,29 @@ func (m *Manager) forgetGone(insts []lima.Instance) {
 		if !have[name] {
 			delete(m.diskSet, name)
 			delete(m.diskErr, name)
+		}
+	}
+	running := map[string]bool{}
+	for _, in := range insts {
+		if in.Status == lima.StatusRunning {
+			running[in.Name] = true
+		}
+	}
+	for name := range m.balloonState {
+		if !running[name] {
+			delete(m.balloonState, name)
+			delete(m.lastReclaim, name)
+			delete(m.reclaimDoneIdle, name)
+			delete(m.lastReclaimRSS, name)
+			delete(m.busyReclaimRSS, name)
+		}
+	}
+	for name := range m.lastReclaim {
+		if !running[name] {
+			delete(m.lastReclaim, name)
+			delete(m.reclaimDoneIdle, name)
+			delete(m.lastReclaimRSS, name)
+			delete(m.busyReclaimRSS, name)
 		}
 	}
 }
