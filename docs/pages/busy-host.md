@@ -43,7 +43,7 @@ go only to the first `slots_when_active` slots of each VM:
   reports only those slots to the coordinator. When jobs wait, the pool can
   start more VMs up to `vms.max`, each taking `slots_when_active` new jobs.
 
-Jobs that already ran in other slots when the owner came back finish first, so
+Jobs that were already running in other slots when the owner came back finish, so
 for a while a VM can run more than `slots_when_active` jobs. Low memory or high
 CPU use still hold the whole pool back, as above. Running jobs always finish.
 

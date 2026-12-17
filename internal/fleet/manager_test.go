@@ -106,10 +106,16 @@ func (f *fakeLima) Start(ctx context.Context, name string) error {
 	return nil
 }
 
-func (f *fakeLima) Stop(ctx context.Context, name string) error {
+func (f *fakeLima) Stop(ctx context.Context, name string) error { return f.stop("stop", name) }
+
+func (f *fakeLima) ForceStop(ctx context.Context, name string) error {
+	return f.stop("forcestop", name)
+}
+
+func (f *fakeLima) stop(verb, name string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.record("stop " + name)
+	f.record(verb + " " + name)
 	vm := f.vms[name]
 	vm.inst.Status = lima.StatusStopped
 	for _, s := range vm.slots {
@@ -124,10 +130,6 @@ func (f *fakeLima) Delete(ctx context.Context, name string) error {
 	f.record("delete " + name)
 	delete(f.vms, name)
 	return nil
-}
-
-func (f *fakeLima) ForceStop(ctx context.Context, name string) error {
-	return f.Stop(ctx, name)
 }
 
 func (f *fakeLima) SaveLogs(name string) (string, error) {
@@ -623,7 +625,7 @@ pools:
 	acts := func() string {
 		var out []string
 		for _, c := range fl.calls {
-			if f := strings.Fields(c); f[0] == "stop" || f[0] == "start" || f[0] == "savelogs" || f[0] == "delete" || f[0] == "clone" {
+			if f := strings.Fields(c); f[0] == "forcestop" || f[0] == "start" || f[0] == "savelogs" || f[0] == "delete" || f[0] == "clone" {
 				out = append(out, c)
 			}
 		}
@@ -641,7 +643,7 @@ pools:
 	now = now.Add(30 * time.Second)
 	pass(t, m)
 	pass(t, m)
-	if got := acts(); got != "stop "+name+",start "+name {
+	if got := acts(); got != "forcestop "+name+",start "+name {
 		t.Fatalf("Broken for a minute: stop and start it, got %v\n%s", got, logs)
 	}
 	// Broken again after it ran: it gets one more stop.
@@ -658,7 +660,7 @@ pools:
 	pass(t, m)
 	now = now.Add(time.Minute)
 	pass(t, m)
-	if got := acts(); !strings.HasPrefix(got, "stop "+name+",start "+name+",savelogs "+name+",delete "+name) {
+	if got := acts(); !strings.HasPrefix(got, "forcestop "+name+",start "+name+",savelogs "+name+",delete "+name) {
 		t.Fatalf("still Broken after a stop: save the logs and delete it, got %v\n%s", got, logs)
 	}
 }
@@ -710,7 +712,7 @@ pools:
 	fl.vms["packmule-build-1"].inst.Status = lima.StatusBroken
 	fl.calls = nil
 	pass(t, m)
-	if got := strings.Join(fl.calls, ","); !strings.HasPrefix(got, "stop packmule-build-1") {
+	if got := strings.Join(fl.calls, ","); !strings.HasPrefix(got, "forcestop packmule-build-1") {
 		t.Fatalf("foreground: stop the Broken VM at once, got %v\n%s", got, logs)
 	}
 }

@@ -2,6 +2,7 @@ package fleet
 
 import (
 	"reflect"
+	"slices"
 	"testing"
 	"time"
 
@@ -280,6 +281,20 @@ func TestBrokenVMIsCheckedStoppedThenDeleted(t *testing.T) {
 		{Name: "packmule-build-1", N: 1, Status: lima.StatusBroken, BrokenFor: brokenAfter}} {
 		if plan := Decide(Input{Pool: wide, Verdict: allow, VMs: []VMView{vm}}); len(plan.Create) != 0 {
 			t.Fatalf("a Broken VM that may come back: no new VM, got %+v", plan)
+		}
+		// It does no work, so the healthy idle VM next to it stays.
+		vm.Name = "packmule-ci-1"
+		healthy := runnerVM(2, "idle")
+		healthy.IdleFor = time.Hour
+		if plan := Decide(Input{Pool: runnerPool(1, 2, 1), Verdict: allow, VMs: []VMView{vm, healthy}}); slices.Contains(plan.Stop, healthy.Name) || len(plan.Delete) != 0 {
+			t.Fatalf("a Broken VM must not let the only healthy VM go, got %+v", plan)
+		}
+		// Work that waits needs a healthy VM: the coordinator already counts
+		// the Broken VM's slots as unavailable.
+		coord := runnerPool(0, 2, 1)
+		coord.Runner.Coordinated = true
+		if plan := Decide(Input{Pool: coord, Verdict: allow, Queued: 1, VMs: []VMView{vm}}); !reflect.DeepEqual(plan.Create, []int{2}) {
+			t.Fatalf("a queued reservation next to a Broken VM: start VM 2, got %+v", plan)
 		}
 	}
 	// A busy host with recycle: vm deletes idle VMs, but still gives a Broken

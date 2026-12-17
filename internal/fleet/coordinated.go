@@ -461,11 +461,8 @@ func (m *Manager) buildPoolReport(cs *coordPoolState, includeUpdates bool) (coor
 				s, _ := vm.Guest.Slot(slot)
 				bound := boundSlot[slotKey(vm.Name, slot)]
 				if slot > limit {
-					// Above slots_when_active, only a job that still runs
-					// counts.
-					if s.Worker || runningSlot[slotKey(vm.Name, slot)] {
-						busySlots++
-					}
+					// Above slots_when_active, a job that still runs
+					// finishes outside the reported slots.
 					continue
 				}
 				switch {

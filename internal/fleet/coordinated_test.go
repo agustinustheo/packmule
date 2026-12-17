@@ -548,11 +548,28 @@ func TestCoordinatedSlotsWhenActive(t *testing.T) {
 	active := poolVerdict(&pool, hostload.Verdict{Reason: "someone used this machine", UserActive: true})
 	cs := &coordPoolState{pool: pool, views: []VMView{runnerVM(1, "empty", "empty", "empty", "busy")}, verdict: active}
 	r, _ := m.buildPoolReport(cs, false)
-	if !r.AcceptingWork || r.SlotsPerVM != 2 || r.BusySlots != 1 || r.WarmIdleSlots != 2 || r.UnavailableSlots != 0 {
-		t.Fatalf("owner active: want 2 slots per VM, 1 busy, 2 warm; got %+v", r)
+	if !r.AcceptingWork || r.SlotsPerVM != 2 || r.BusySlots != 0 || r.WarmIdleSlots != 2 || r.UnavailableSlots != 0 {
+		t.Fatalf("owner active: want 2 slots per VM, 0 busy (slot 4 is above the limit), 2 warm; got %+v", r)
 	}
 	cs.verdict = allow
 	if r, _ = m.buildPoolReport(cs, false); r.SlotsPerVM != 4 || r.WarmIdleSlots != 3 {
 		t.Fatalf("owner away: want 4 slots per VM, 3 warm; got %+v", r)
+	}
+	// Jobs from before the owner came back run in slots 3 and 4 of the only
+	// VM. Slots 1 and 2 are free: the coordinator must see 2 available slots.
+	pool.VMs.Max = 1
+	cs = &coordPoolState{pool: pool, views: []VMView{runnerVM(1, "empty", "empty", "busy", "busy")}, verdict: active}
+	r, _ = m.buildPoolReport(cs, false)
+	if available := r.MaxVMs*r.SlotsPerVM - r.BusySlots - r.UnavailableSlots; available != 2 || r.WarmIdleSlots != 2 {
+		t.Fatalf("owner active, jobs above the limit: want 2 available and warm slots, got %d in %+v", available, r)
+	}
+	// The agent tells the planner which reservations run above the limit.
+	m.mu.Lock()
+	m.reservations["above"] = &localReservation{ID: "above", Pool: "ci", VM: "packmule-ci-1", Slot: 3, State: coordinator.StateRunning}
+	m.reservations["within"] = &localReservation{ID: "within", Pool: "ci", VM: "packmule-ci-1", Slot: 1, State: coordinator.StateReady}
+	m.mu.Unlock()
+	m.applyReservedViews(cs)
+	if v := cs.views[0]; v.Reserved != 2 || v.ReservedAbove != 1 {
+		t.Fatalf("want 2 reserved, 1 above the limit; got %d and %d", v.Reserved, v.ReservedAbove)
 	}
 }

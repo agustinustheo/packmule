@@ -100,7 +100,10 @@ func Decide(in Input) Plan {
 	recycleVM := pool.Kind == config.KindRunner && pool.Runner != nil && pool.Runner.Recycle == config.RecycleVM
 
 	var running, stopped []VMView
-	capacity := 0
+	// recovering counts Broken VMs that may come back. They hold a place for
+	// vms.min, but they do no work: queued and running jobs need healthy VMs,
+	// and they never let a healthy VM go.
+	capacity, recovering := 0, 0
 	for _, vm := range in.VMs {
 		exists[vm.N] = true
 		switch {
@@ -112,11 +115,13 @@ func Decide(in Input) Plan {
 			case vm.BrokenFor < brokenAfter:
 				// It may come back: no new VM takes its place yet.
 				capacity++
+				recovering++
 				plan.note("%s is broken in Lima; checking it again in a minute", vm.Name)
 			case !vm.BrokenStopped:
 				// A stopped VM starts again from its own disk, which is
 				// faster than a new clone.
 				capacity++
+				recovering++
 				plan.Stop = append(plan.Stop, vm.Name)
 				plan.note("%s is still broken in Lima; stopping it", vm.Name)
 			default:
@@ -144,7 +149,7 @@ func Decide(in Input) Plan {
 	sort.Slice(running, func(i, j int) bool { return running[i].N < running[j].N })
 	sort.Slice(stopped, func(i, j int) bool { return stopped[i].N < stopped[j].N })
 
-	desired := capacity
+	desired, work := capacity, 0
 	switch pool.Kind {
 	case config.KindRunner:
 		// While the owner uses the host, each VM takes at most limit jobs.
@@ -175,7 +180,8 @@ func Decide(in Input) Plan {
 				}
 			}
 		}
-		desired = ceilDiv(busy+in.Queued, limit)
+		work = ceilDiv(busy+in.Queued, limit)
+		desired = work
 	case config.KindBuildbox:
 		full := len(running) > 0
 		for _, vm := range running {
@@ -212,9 +218,14 @@ func Decide(in Input) Plan {
 		}
 	}
 
+	healthy := capacity - recovering
+	grow := desired - capacity
+	if pool.Kind == config.KindRunner {
+		grow = max(min(work, pool.VMs.Max), pool.VMs.Min-recovering) - healthy
+	}
 	switch {
-	case desired > capacity:
-		need := desired - capacity
+	case grow > 0:
+		need := grow
 		for _, vm := range stopped {
 			if need == 0 {
 				break
@@ -229,8 +240,8 @@ func Decide(in Input) Plan {
 				need--
 			}
 		}
-	case capacity > desired:
-		excess := capacity - desired
+	case healthy > desired:
+		excess := healthy - desired
 		for i := len(running) - 1; i >= 0 && excess > 0; i-- {
 			vm := running[i]
 			if vm.Guest == nil || vm.activeWork() {
@@ -272,7 +283,7 @@ func Decide(in Input) Plan {
 			}
 			if recycleVM && s.Used {
 				if vm.Reserved == 0 {
-					if coordinated && capacity > desired {
+					if coordinated && healthy > desired {
 						plan.Delete = append(plan.Delete, vm.Name)
 					} else {
 						plan.Recycle = append(plan.Recycle, vm.Name)
