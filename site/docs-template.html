@@ -15,6 +15,7 @@
     header { display: flex; align-items: center; gap: 1.5rem; padding: .8rem 1.5rem; border-bottom: 2px solid; position: sticky; top: 0; background: var(--paper); z-index: 2; }
     header .brand { font: bold 1.3rem monospace; text-decoration: none; margin-right: auto; }
     header a:not(.brand) { font-size: .9rem; }
+    header .version-select { font: .85rem monospace; color: var(--ink); background: var(--paper); border: 2px solid var(--ink); padding: .2rem .4rem; }
     .wrap { display: grid; grid-template-columns: 15rem minmax(0, 1fr); max-width: 72rem; margin: auto; }
     aside { padding: 1.5rem; border-right: 1px solid #ccc; position: sticky; top: 3.5rem; align-self: start; max-height: calc(100vh - 3.5rem); overflow: auto; }
     aside .group { font: bold .75rem monospace; text-transform: uppercase; letter-spacing: .08em; margin: 1.4rem 0 .4rem; }
@@ -35,6 +36,7 @@
     table { border-collapse: collapse; display: block; overflow: auto; }
     th, td { border: 1px solid #999; padding: .5rem .7rem; vertical-align: top; text-align: left; }
     blockquote { border-left: 4px solid; margin: 1em 0; padding: .2rem 1rem; background: var(--soft); }
+    .version-banner { border: 2px solid; background: var(--soft); padding: .6rem .9rem; font-size: .95rem; margin: 0 0 1.2rem; }
     .agents { border: 2px dashed; padding: .5rem .9rem; font-size: .88rem; margin-bottom: 2rem; }
     .pager { display: flex; justify-content: space-between; gap: 1rem; margin-top: 4rem; border-top: 2px solid; padding-top: 1.2rem; }
     .pager a { display: block; text-decoration: none; border: 2px solid; padding: .6rem 1rem; max-width: 48%; }
@@ -79,7 +81,8 @@
     })();
   </script>
   <header>
-    <a class="brand" href="/">packmule docs</a>
+    <a class="brand" href="{{homeHref}}">packmule docs</a>
+    {{versionSelect}}
     <a href="https://packmule.run">Home</a>
     <a href="https://github.com/agustinustheo/packmule">GitHub</a>
     <a href="/llms.txt">llms.txt</a>
@@ -87,6 +90,7 @@
   <div class="wrap">
     <aside><nav aria-label="Docs">{{nav}}</nav></aside>
     <main>
+      {{banner}}
       <p class="agents"><b>AI agents:</b> this page is also at <a href="{{md}}">{{md}}</a>. Start at <a href="/llms.txt">/llms.txt</a>, or read every page in one file at <a href="/llms-full.txt">/llms-full.txt</a>.</p>
       {{body}}
       {{pager}}

@@ -5,7 +5,7 @@ title: FAQ and limits
 # FAQ and limits
 
 **Will this slow down my laptop while I work or run coding agents?**
-No. Before starting new VMs or accepting new jobs, packmule checks free memory, CPU usage outside packmule VMs, and (on macOS) recent keyboard or mouse activity. With `stop_vms_when_busy: true`, idle VMs stop to hand memory back.
+No. Before starting new VMs or accepting new jobs, packmule checks free memory, CPU usage outside packmule VMs, and (on macOS) recent keyboard or mouse activity or an app keeping the display awake. With `stop_vms_when_busy: true`, idle VMs stop to hand memory back.
 
 **What happens to my CI if my machines are full, busy, or asleep?**
 Use a coordinated pool with `policy: packmule-preferred` (the default in [route/action.yml](https://github.com/agustinustheo/packmule/blob/main/route/action.yml)). Jobs use your local machines when slots are free and overflow immediately to Blacksmith or GitHub-hosted runners when your fleet is full or unreachable.

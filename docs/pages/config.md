@@ -40,10 +40,10 @@ pools:
   - name: runner             # lowercase letters and digits
     kind: runner
     vms: {min: 0, max: 3}
-    slots: 2                 # jobs per VM at once
-    cpus: 4
-    memory: 8GiB
-    disk: 60GiB
+    slots: 2                 # jobs per VM at once. Default 1
+    cpus: 4                  # default 2
+    memory: 8GiB             # default 4GiB
+    disk: 60GiB              # default 40GiB
     template: ubuntu-24.04   # overrides lima.template
     egress: internet         # internet (no LAN, no host) or open
     docker: true             # install Docker Engine and let job users use it
@@ -51,7 +51,7 @@ pools:
     provision: |             # root script, runs once when the base image is built
       curl -fsSL https://deb.nodesource.com/setup_22.x | bash -
       apt-get install -y nodejs
-    idle_timeout: 15m        # how long an extra VM may sit idle before it scales down
+    idle_timeout: 15m        # how long an extra VM may sit idle before it scales down. Default 10m
     scale_down: stop         # stop keeps the disk for a fast start; delete frees the disk
     runner:
       repo: you/app          # or org: your-org with repos: [app, lib]
@@ -91,6 +91,7 @@ remote:
     - name: host2-packmule-build-1
       host: host2              # optional short name; `packmule run --target host2` accepts it
       address: 192.0.2.20:2222
+      # user: builder            # SSH user. Default builder
       # key: ~/.ssh/custom_key   # defaults to this config's packmule key
       host_key: ssh-ed25519 AAAA... packmule build
 ```

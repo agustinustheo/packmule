@@ -31,11 +31,13 @@ updates them when they change.
 
 ## Docs and homepage
 
-The docs pages are Markdown files in `docs/pages`. `site/build.mjs` builds them
-into HTML for [docs.packmule.run](https://docs.packmule.run) and publishes each
-page as Markdown, along with `llms.txt` and `llms-full.txt` for AI agents. The
-homepage at [packmule.run](https://packmule.run) is `site/home/index.html`, and
-the `packmule.sh` redirect page is `site/redirect/index.html`. All three deploy
-as static Cloudflare Workers. To deploy, log in with
-`cf auth login`, then run `npm install` and `npm run deploy` in `site/`.
+The latest docs pages are Markdown files in `docs/pages`, and frozen docs for
+past minor versions live in `docs/versions/<version>`. `site/build.mjs` builds
+them into HTML for [docs.packmule.run](https://docs.packmule.run) and publishes
+each latest page as Markdown, along with `llms.txt` and `llms-full.txt` for AI
+agents. The homepage at [packmule.run](https://packmule.run) is
+`site/home/index.html`, and the `packmule.sh` redirect page is
+`site/redirect/index.html`. All three deploy as static Cloudflare Workers. To
+deploy, log in with `cf auth login`, then run `npm install` and `npm run deploy`
+in `site/`.
 
