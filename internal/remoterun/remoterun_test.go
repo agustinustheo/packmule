@@ -519,7 +519,7 @@ func TestRunUsesNvmrc(t *testing.T) {
 		t.Fatalf("nvm calls:\n%s", log)
 	}
 	if p, _ := os.ReadFile(filepath.Join(home, "corepack")); strings.TrimSpace(string(p)) != "prompt=0 side_effects=false,false" {
-		t.Fatalf("COREPACK_ENABLE_DOWNLOAD_PROMPT in the setup: %q", p)
+		t.Fatalf("COREPACK_ENABLE_DOWNLOAD_PROMPT and the side-effects variables in the setup: %q", p)
 	}
 }
 
