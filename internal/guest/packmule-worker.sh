@@ -39,6 +39,58 @@ safe_path() {
   [[ -n $1 && $1 != /* && $1 != .. && $1 != ../* && $1 != */../* && $1 != */.. ]]
 }
 
+if [[ ${1:-} == _scope ]]; then
+  # Internal entry point invoked inside `systemd-run --user --scope`.
+  # Keep stdout on fd 1 for the job, emit the start marker on stderr right
+  # before running the command, and read cgroup v2 stats in pure bash (no forks
+  # inside an OOM-stressed cgroup) before exiting with the job's exit code.
+  exec 1>&3 3>&-
+  token=${2:-}
+  stats=${3:-}
+  started=${4:-}
+  cmd=${5:-}
+  hex "$token" 32 || fail 2 "job token is not valid"
+  : > "$started"
+  printf '__PACKMULE_STARTED_%s__\n' "$token" >&2
+  set +e
+  (
+    printf '50\n' > /proc/self/oom_score_adj 2>/dev/null || true
+    exec setsid bash -lc "$cmd" < /dev/null
+  ) &
+  jpid=$!
+  trap 'kill -TERM -- "-$jpid" 2>/dev/null || kill -TERM "$jpid" 2>/dev/null || true' TERM INT
+  wait "$jpid"
+  rc=$?
+  if ((rc > 128)); then
+    wait "$jpid" 2>/dev/null || true
+  fi
+  cg=''
+  if [[ -r /proc/self/cgroup ]]; then
+    while IFS=: read -r hid _ cpath; do
+      if [[ $hid == 0 ]]; then
+        cg=$cpath
+        break
+      fi
+    done < /proc/self/cgroup
+  fi
+  peak='' cgroup_oom=0 oom_kill=0
+  if [[ -n $cg ]]; then
+    if [[ -r /sys/fs/cgroup$cg/memory.peak ]]; then
+      IFS= read -r peak < "/sys/fs/cgroup$cg/memory.peak" || true
+    fi
+    if [[ -r /sys/fs/cgroup$cg/memory.events ]]; then
+      while read -r ev val _; do
+        case $ev in
+          oom) [[ $val =~ ^[0-9]+$ ]] && cgroup_oom=$val ;;
+          oom_kill) [[ $val =~ ^[0-9]+$ ]] && oom_kill=$val ;;
+        esac
+      done < "/sys/fs/cgroup$cg/memory.events"
+    fi
+  fi
+  printf 'peak=%s\ncgroup_oom=%s\noom_kill=%s\n' "${peak:-}" "$cgroup_oom" "$oom_kill" > "$stats" 2>/dev/null || true
+  exit "$rc"
+fi
+
 if [[ ${1:-} == init ]]; then
   shift
   exec 6>"$state/locks/mirrors.lock"
@@ -131,9 +183,10 @@ prune() {
 
 lane=''
 stats_file=$state/stats/$token
+started_file=$state/stats/$token.started
 cleanup() {
   local i
-  rm -f "$jobs/$$" "$stats_file"
+  rm -f "$jobs/$$" "$stats_file" "$started_file"
   export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null
   git -C "$mirrors/$repo.git" update-ref -d "$ref" 2>/dev/null || true
   for i in "${!sub_refs[@]}"; do
@@ -321,13 +374,20 @@ fmt_bytes() {
   }'
 }
 
-mem_limit=0
+cfg_mem=0
+if [[ -r /etc/packmule/job_memory ]]; then
+  raw_mem=$(tr -dc '0-9' < /etc/packmule/job_memory 2>/dev/null || true)
+  if [[ $raw_mem =~ ^[0-9]{1,15}$ ]]; then
+    cfg_mem=$raw_mem
+  fi
+fi
+mem_limit=$cfg_mem
 if ((mem_set)); then
-  mem_limit=$mem_arg
-elif [[ -r /etc/packmule/job_memory ]]; then
-  cfg_mem=$(tr -dc '0-9' < /etc/packmule/job_memory 2>/dev/null || true)
-  if [[ $cfg_mem =~ ^[0-9]{1,15}$ ]]; then
+  if ((cfg_mem > 0)) && ((mem_arg == 0 || mem_arg > cfg_mem)); then
+    printf 'packmule: capping --memory to this build box'\''s %s job_memory limit.\n' "$(fmt_bytes "$cfg_mem")"
     mem_limit=$cfg_mem
+  else
+    mem_limit=$mem_arg
   fi
 fi
 
@@ -340,7 +400,8 @@ mem_delegated=0
 if command -v systemd-run >/dev/null 2>&1 && [[ -S $runtime_dir/bus ]] &&
   XDG_RUNTIME_DIR=$runtime_dir DBUS_SESSION_BUS_ADDRESS=$user_bus systemctl --user show-environment >/dev/null 2>&1; then
   use_scope=1
-  if grep -qw memory "/sys/fs/cgroup/user.slice/user-${uid}.slice/user@${uid}.service/cgroup.controllers" 2>/dev/null; then
+  user_cg=/sys/fs/cgroup/user.slice/user-${uid}.slice/user@${uid}.service
+  if [[ -w $user_cg/cgroup.subtree_control ]] && grep -qw memory "$user_cg/cgroup.controllers" 2>/dev/null; then
     mem_delegated=1
   fi
 fi
@@ -356,48 +417,60 @@ fi
 
 cd "$worktree${prefix:+/$prefix}" || fail 78 "directory '$prefix' does not exist in the snapshot. Nothing ran."
 printf 'packmule: running on %s, slot %s.\n' "$(hostname)" "$slot"
-printf '__PACKMULE_STARTED_%s__\n' "$token"
 exec 1>&3 3>&-
 unset GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0
 export PACKMULE_JOB=1
 start_ms=$(now_ms)
 
-read -r -d '' scope_runner <<'EOF' || true
-cmd=$1
-stats=$2
-set +e
-(
-  printf '50\n' > /proc/self/oom_score_adj 2>/dev/null || true
-  exec setsid bash -lc "$cmd" < /dev/null
-) &
-jpid=$!
-trap 'kill -TERM -- "-$jpid" 2>/dev/null || kill -TERM "$jpid" 2>/dev/null || true' TERM INT
-wait "$jpid"
-rc=$?
-if ((rc > 128)); then
-  wait "$jpid" 2>/dev/null || true
-fi
-cg=$(awk -F: '$1 == "0" {print $3; exit}' /proc/self/cgroup 2>/dev/null)
-peak=''
-oom=''
-if [[ -n $cg ]]; then
-  [[ -r /sys/fs/cgroup$cg/memory.peak ]] && peak=$(cat "/sys/fs/cgroup$cg/memory.peak" 2>/dev/null || true)
-  [[ -r /sys/fs/cgroup$cg/memory.events ]] && oom=$(awk '$1 == "oom_kill" {print $2; exit}' "/sys/fs/cgroup$cg/memory.events" 2>/dev/null || true)
-fi
-printf 'peak=%s\noom=%s\n' "${peak:-}" "${oom:-0}" > "$stats" 2>/dev/null || true
-exit "$rc"
-EOF
+# Start a disconnect watcher for child PID $1 (with optional systemd scope $2).
+# A background command without job control reads /dev/null, so the watcher gets
+# the real standard input through fd 4 without holding stdout, stderr, or locks.
+start_watcher() {
+  local target_pid=$1 scope_unit=${2:-}
+  {
+    exec {slot_fd}>&- {wfd}>&-
+    bg=''
+    trap '[[ -n $bg ]] && kill "$bg" 2>/dev/null; exit 0' TERM
+    cat <&4 > /dev/null 2>&1 &
+    bg=$!
+    wait "$bg"
+    # The client went away. Stop every process of the job, also after its
+    # first process ended, before the worker lets the locks go.
+    trap '' TERM
+    if [[ -n $scope_unit ]]; then
+      XDG_RUNTIME_DIR=$runtime_dir DBUS_SESSION_BUS_ADDRESS=$user_bus \
+        systemctl --user stop "$scope_unit" > /dev/null 2>&1 || true
+    fi
+    kill -TERM -- "-$target_pid" 2>/dev/null
+    kill -TERM "$target_pid" 2>/dev/null
+    for _ in {1..20}; do
+      if ! kill -0 -- "-$target_pid" 2>/dev/null && ! kill -0 "$target_pid" 2>/dev/null; then
+        exit 0
+      fi
+      if [[ -n $scope_unit ]]; then
+        XDG_RUNTIME_DIR=$runtime_dir DBUS_SESSION_BUS_ADDRESS=$user_bus \
+          systemctl --user stop "$scope_unit" > /dev/null 2>&1 || true
+      fi
+      sleep 0.5
+    done
+    kill -KILL -- "-$target_pid" 2>/dev/null
+    kill -KILL "$target_pid" 2>/dev/null
+  } 4<&0 < /dev/null > /dev/null 2>&1 &
+  watcher=$!
+}
 
 # The job runs in its own transient systemd scope (when available) and session.
-# When the client goes away, ssh closes our standard input, and the watcher
-# stops the whole job.
+# In scope mode, _scope writes $started_file and emits __PACKMULE_STARTED__
+# right before launching the command; if systemd-run fails before that, fall
+# back to unscoped setsid so scope creation errors never look like job exit 1.
 set +e
+ran_scoped=0
+status=0
 if ((use_scope)); then
   sr_args=(
-    --user --scope --quiet
+    --user --scope --quiet --collect
     "--unit=$unit"
     -p MemoryAccounting=yes
-    -p OOMPolicy=continue
     -p TimeoutStopSec=10s
   )
   if ((mem_enforced > 0)); then
@@ -406,63 +479,50 @@ if ((use_scope)); then
   (
     exec {slot_fd}>&- {wfd}>&-
     exec env XDG_RUNTIME_DIR="$runtime_dir" DBUS_SESSION_BUS_ADDRESS="$user_bus" \
-      systemd-run "${sr_args[@]}" -- bash -c "$scope_runner" _ "$node_use$command" "$stats_file"
+      systemd-run "${sr_args[@]}" -- "$0" _scope "$token" "$stats_file" "$started_file" "$node_use$command"
   ) &
-else
+  child=$!
+  start_watcher "$child" "$unit"
+  wait "$child"
+  status=$?
+  kill "$watcher" 2>/dev/null
+  wait "$watcher" 2>/dev/null
+  XDG_RUNTIME_DIR=$runtime_dir DBUS_SESSION_BUS_ADDRESS=$user_bus \
+    systemctl --user stop "$unit" > /dev/null 2>&1 || true
+  if [[ -f $started_file ]]; then
+    ran_scoped=1
+  else
+    printf 'packmule: warning: systemd scope could not start (exit %s); running without scope isolation.\n' "$status" >&2
+    if ((mem_enforced > 0)); then
+      printf 'packmule: warning: cannot enforce %s memory limit (systemd user scope failed).\n' "$(fmt_bytes "$mem_enforced")" >&2
+      mem_enforced=0
+    fi
+    rm -f "$stats_file"
+    start_ms=$(now_ms)
+  fi
+fi
+
+if ((!ran_scoped)); then
+  printf '__PACKMULE_STARTED_%s__\n' "$token" >&2
   (
     exec {slot_fd}>&- {wfd}>&-
     exec setsid bash -lc "$node_use$command" < /dev/null
   ) &
-fi
-child=$!
-# A background command without job control reads /dev/null, so the watcher gets
-# the real standard input through fd 4. It must not hold stdout or stderr, or
-# ssh would wait for it, and must not hold the slot or worktree lock FDs.
-{
-  exec {slot_fd}>&- {wfd}>&-
-  bg=''
-  trap '[[ -n $bg ]] && kill "$bg" 2>/dev/null; exit 0' TERM
-  cat <&4 > /dev/null 2>&1 &
-  bg=$!
-  wait "$bg"
-  # The client went away. Stop every process of the job, also after its
-  # first process ended, before the worker lets the locks go.
-  trap '' TERM
-  if ((use_scope)); then
-    XDG_RUNTIME_DIR=$runtime_dir DBUS_SESSION_BUS_ADDRESS=$user_bus \
-      systemctl --user stop "$unit" > /dev/null 2>&1 || true
-  fi
-  kill -TERM -- "-$child" 2>/dev/null
-  kill -TERM "$child" 2>/dev/null
-  for _ in {1..20}; do
-    if ! kill -0 -- "-$child" 2>/dev/null && ! kill -0 "$child" 2>/dev/null; then
-      exit 0
-    fi
-    if ((use_scope)); then
-      XDG_RUNTIME_DIR=$runtime_dir DBUS_SESSION_BUS_ADDRESS=$user_bus \
-        systemctl --user stop "$unit" > /dev/null 2>&1 || true
-    fi
-    sleep 0.5
-  done
-  kill -KILL -- "-$child" 2>/dev/null
-  kill -KILL "$child" 2>/dev/null
-} 4<&0 < /dev/null > /dev/null 2>&1 &
-watcher=$!
-wait "$child"
-status=$?
-kill "$watcher" 2>/dev/null
-wait "$watcher" 2>/dev/null
-if ((use_scope)); then
-  XDG_RUNTIME_DIR=$runtime_dir DBUS_SESSION_BUS_ADDRESS=$user_bus \
-    systemctl --user stop "$unit" > /dev/null 2>&1 || true
+  child=$!
+  start_watcher "$child" ""
+  wait "$child"
+  status=$?
+  kill "$watcher" 2>/dev/null
+  wait "$watcher" 2>/dev/null
 fi
 
-peak='' oom=0
+peak='' cgroup_oom=0 oom_kill=0
 if [[ -r $stats_file ]]; then
   while IFS='=' read -r k v; do
     case $k in
       peak) [[ $v =~ ^[0-9]+$ ]] && peak=$v ;;
-      oom) [[ $v =~ ^[0-9]+$ ]] && oom=$v ;;
+      cgroup_oom) [[ $v =~ ^[0-9]+$ ]] && cgroup_oom=$v ;;
+      oom_kill|oom) [[ $v =~ ^[0-9]+$ ]] && oom_kill=$v ;;
     esac
   done < "$stats_file"
 fi
@@ -471,15 +531,27 @@ summary="packmule: finished in $elapsed"
 if [[ -n $peak ]]; then
   summary+=", peak memory $(fmt_bytes "$peak")"
 fi
-if ((oom > 0)); then
-  if ((mem_enforced > 0)); then
+if ((oom_kill > 0)); then
+  kill_word='kill'
+  ((oom_kill == 1)) || kill_word='kills'
+  if ((cgroup_oom > 0 && mem_enforced > 0)); then
     if ((status != 0)); then
       summary+=" (OOM killed at $(fmt_bytes "$mem_enforced") limit)"
     else
-      summary+=" (hit $(fmt_bytes "$mem_enforced") memory limit; $oom OOM kill)"
+      summary+=" (hit $(fmt_bytes "$mem_enforced") memory limit; $oom_kill OOM $kill_word)"
+    fi
+  elif ((status != 0)); then
+    if ((mem_enforced > 0)); then
+      summary+=" (OOM killed by VM; limit $(fmt_bytes "$mem_enforced"))"
+    else
+      summary+=" (OOM killed)"
     fi
   else
-    summary+=" (OOM killed)"
+    if ((mem_enforced > 0)); then
+      summary+=" ($oom_kill OOM $kill_word by VM; limit $(fmt_bytes "$mem_enforced"))"
+    else
+      summary+=" ($oom_kill OOM $kill_word)"
+    fi
   fi
 elif ((mem_enforced > 0)); then
   if [[ -z $peak && $status -eq 137 ]]; then

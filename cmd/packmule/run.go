@@ -95,10 +95,11 @@ func shortHostName(name string) string {
 	return name
 }
 
-// osShortHostName returns the unqualified machine hostname (before the first dot).
+// osShortHostName returns the lowercased unqualified machine hostname (before
+// the first dot), matching config.DefaultHostName normalization.
 func osShortHostName(osHost string) string {
 	short, _, _ := strings.Cut(strings.TrimSpace(osHost), ".")
-	return short
+	return strings.ToLower(short)
 }
 
 // pickTargets keeps the targets with this name, or on the host with this name.
@@ -151,7 +152,7 @@ func targetMatches(t remoterun.Target, host string, extra []string, name string)
 func (a *app) cmdRun(ctx context.Context, args []string) (int, error) {
 	fs := newFlags("run", "run [--target NAME] [--memory SIZE] [--fallback local|fail] [--timeout 10m] [--staged] [--no-setup] [--] COMMAND...")
 	target := fs.String("target", "", "use only the build box with this name, or the build boxes of the host with this name (remote.targets[].host or local host name)")
-	memory := fs.String("memory", "", "per-job memory limit in the build box (e.g. 4GiB, or 0 for unlimited; overrides buildbox.job_memory)")
+	memory := fs.String("memory", "", "per-job memory limit in the build box (e.g. 4GiB; capped at buildbox.job_memory when set)")
 	fallback := fs.String("fallback", "", "local runs the command here when no build box takes it; fail does not")
 	timeout := fs.Duration("timeout", 0, "how long to wait for a free build box")
 	staged := fs.Bool("staged", false, "send the staged changes (the Git index) instead of the working tree, for a pre-commit hook")
@@ -217,17 +218,22 @@ func (a *app) cmdRun(ctx context.Context, args []string) (int, error) {
 		})
 		hosts = append(hosts, t.Host)
 		extraAliases = append(extraAliases, nil)
-		remoteClaimed[t.Name] = true
+		remoteClaimed[strings.ToLower(t.Name)] = true
 		if t.Host != "" {
-			remoteClaimed[t.Host] = true
-			remoteClaimed[shortHostName(t.Host)] = true
+			remoteClaimed[strings.ToLower(t.Host)] = true
+			remoteClaimed[strings.ToLower(shortHostName(t.Host))] = true
 		}
 	}
 	if localCount > 0 {
 		if osHost, err := os.Hostname(); err == nil {
-			if short := osShortHostName(osHost); short != "" && !remoteClaimed[short] {
+			rawShort, _, _ := strings.Cut(strings.TrimSpace(osHost), ".")
+			lowerShort := osShortHostName(osHost)
+			if lowerShort != "" && !remoteClaimed[lowerShort] {
 				for i := 0; i < localCount; i++ {
-					extraAliases[i] = append(extraAliases[i], short)
+					extraAliases[i] = append(extraAliases[i], lowerShort)
+					if rawShort != "" && rawShort != lowerShort {
+						extraAliases[i] = append(extraAliases[i], rawShort)
+					}
 				}
 			}
 		}
@@ -256,14 +262,14 @@ func (a *app) cmdRun(ctx context.Context, args []string) (int, error) {
 	}
 	dir, _ := os.Getwd()
 	return remoterun.Run(ctx, remoterun.Options{
-		Targets:   targets,
-		Fallback:  fb,
-		Timeout:   to,
-		ClientID:  clientID,
-		Command:   command,
-		Dir:       dir,
-		Stdout:    a.stdout,
-		Stderr:    a.stderr,
+		Targets:        targets,
+		Fallback:       fb,
+		Timeout:        to,
+		ClientID:       clientID,
+		Command:        command,
+		Dir:            dir,
+		Stdout:         a.stdout,
+		Stderr:         a.stderr,
 		Staged:         *staged,
 		KeepLocal:      cfg.Remote.KeepLocal,
 		NoSetup:        *noSetup,

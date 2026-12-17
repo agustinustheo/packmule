@@ -29,7 +29,7 @@ Pass `--config FILE` (`-c FILE`) before the command. Default lookup: `$PACKMULE_
 `packmule run` flags:
 
 - `--target NAME`: box name or host alias (`remote.targets[].host`, local `host.name`, or its short name without `packmule-`)
-- `--memory SIZE`: per-job memory limit (e.g. `4GiB`, or `0` for unlimited; overrides `buildbox.job_memory`)
+- `--memory SIZE`: per-job memory limit (e.g. `4GiB`; capped at `buildbox.job_memory` if the box sets one)
 - `--fallback local|fail`: override `remote.fallback`
 - `--timeout 10m`: override `remote.timeout`
 - `--staged`: snapshot only the Git index

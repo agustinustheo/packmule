@@ -24,9 +24,9 @@ From any subdirectory in a Git checkout, `packmule run -- CMD`:
 1. Snapshots your working tree (uncommitted, untracked non-ignored files, and initialized submodules) on `HEAD` without touching your index.
 2. Pushes only new objects to the VM's Git mirror, plus your upstream branch and `origin/HEAD` (or `origin/main` / `origin/master`).
 3. Checks it out into a per-repo, per-slot worktree with your changes staged (`git diff --cached`).
-4. Runs dependency setup if needed, then runs `bash -lc '<CMD>'` inside its own transient systemd cgroup scope in your subdirectory. Output streams back, `Ctrl-C` stops the whole scope, and stderr ends with elapsed time and peak memory.
+4. Runs dependency setup if needed, then runs `bash -lc '<CMD>'` inside its own transient systemd cgroup scope in your subdirectory. Output streams back, `Ctrl-C` stops the whole scope, leftover background processes stop when the job ends, and stderr prints elapsed time and peak memory (including page cache).
 
-Set `buildbox.job_memory` on the pool (for example `4GiB`) or pass `--memory SIZE` to `packmule run` so an OOM kills only that job and leaves sibling slots running. Pass `--memory 0` to remove a pool default for one run. Dependency setup runs outside the job's scope, so peak memory reflects only the job itself.
+Set `buildbox.job_memory` on the pool (for example `4GiB`) or pass `--memory SIZE` to `packmule run` so an OOM kills only that job and leaves sibling slots running. When a box sets `buildbox.job_memory`, client `--memory` requests cannot exceed it. Dependency setup runs outside the job's scope, so peak memory reflects only the job itself.
 
 Worktrees persist so ignored caches (`node_modules`, `target/`) stay warm; extra non-ignored files are cleaned before each run. Each VM keeps its most recent worktrees (at least 6, and `slots + 1`).
 

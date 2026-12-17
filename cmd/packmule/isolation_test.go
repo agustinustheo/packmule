@@ -191,7 +191,7 @@ func TestPickTargets(t *testing.T) {
 	if got := names(pickTargetsWithAliases(targets, hosts, [][]string{{"thinkpad"}}, "thinkpad")); got != "packmule-build-1" {
 		t.Errorf("extra local alias: got %q, want packmule-build-1", got)
 	}
-	if got := osShortHostName("mbp-max.local"); got != "mbp-max" {
+	if got := osShortHostName("MBP-Max.local"); got != "mbp-max" {
 		t.Errorf("osShortHostName = %q, want mbp-max", got)
 	}
 	if got := shortHostName("packmule-"); got != "packmule-" {

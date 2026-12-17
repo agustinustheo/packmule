@@ -109,7 +109,7 @@ func TestPauseReasonReachesTheWorker(t *testing.T) {
 	etc := filepath.Join(dir, "etc")
 	guestSh := filepath.Join(dir, "packmule-guest")
 	workerSh := filepath.Join(dir, "packmule-worker")
-	os.WriteFile(guestSh, []byte(strings.ReplaceAll(GuestScript(), "etc=/etc/packmule", "etc="+etc)), 0o700)
+	os.WriteFile(guestSh, []byte(strings.ReplaceAll(strings.ReplaceAll(GuestScript(), "etc=/etc/packmule", "etc="+etc), "systemd_dir=/run/systemd/system", "systemd_dir="+filepath.Join(dir, "no-systemd"))), 0o700)
 	os.WriteFile(workerSh, []byte(strings.ReplaceAll(WorkerScript(), "/etc/packmule", etc)), 0o700)
 	configure := func(s Settings) {
 		t.Helper()
