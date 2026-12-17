@@ -59,6 +59,9 @@ type Manager struct {
 	// RSS returns the memory a process uses. Tests replace it; nil is
 	// hostload.ProcessRSS.
 	RSS func(pid int) int64
+	// DialPort connects to the forwarded SSH port of a build box. Tests
+	// replace it.
+	DialPort func(ctx context.Context, addr string) error
 
 	mu       sync.Mutex
 	inflight map[string]string
@@ -98,8 +101,11 @@ type Manager struct {
 	// holds the VMs the agent stopped because they were Broken.
 	brokenAt      map[string]time.Time
 	brokenStopped map[string]bool
-	awdlDown      bool
-	awdlFailed    bool
+	// portClosedAt is when the forwarded port of a running build box was
+	// first seen closed in a row.
+	portClosedAt map[string]time.Time
+	awdlDown     bool
+	awdlFailed   bool
 	// AWDL turns the awdl0 interface off (up false) or on. Tests replace it.
 	AWDL         func(ctx context.Context, up bool) error
 	reservations map[string]*localReservation
@@ -133,11 +139,15 @@ func (m *Manager) init() {
 	m.pinnedKeys = map[string]bool{}
 	m.brokenAt = map[string]time.Time{}
 	m.brokenStopped = map[string]bool{}
+	m.portClosedAt = map[string]time.Time{}
 	m.reservations = map[string]*localReservation{}
 	m.lastReports = map[string]coordinator.PoolReport{}
 	m.wakeCh = make(chan struct{}, 1)
 	if m.Now == nil {
 		m.Now = time.Now
+	}
+	if m.DialPort == nil {
+		m.DialPort = dialPort
 	}
 	if m.Log == nil {
 		m.Log = log.New(os.Stderr, "", log.LstdFlags)
@@ -542,6 +552,8 @@ func (m *Manager) observe(ctx context.Context, pool *config.Pool, insts []lima.I
 		v.InFlight, v.Leaving = inFlight, action == "stop" || action == "delete"
 		if mutate && in.Status != lima.StatusRunning {
 			m.vmBusy[in.Name] = false
+			// A new start opens the port again: count from zero.
+			delete(m.portClosedAt, in.Name)
 		}
 		if in.Status == lima.StatusBroken && !v.InFlight {
 			at, ok := m.brokenAt[in.Name]
@@ -581,6 +593,9 @@ func (m *Manager) observe(ctx context.Context, pool *config.Pool, insts []lima.I
 			go func() {
 				defer wg.Done()
 				defer func() { <-sem }()
+				if pool.Kind == config.KindBuildbox {
+					m.checkPort(ctx, pool, &views[idx], now, mutate)
+				}
 				m.trustHostKey(pool, name, false)
 				st, err := m.guestStatus(ctx, name)
 				if err != nil {
@@ -1009,6 +1024,28 @@ func (m *Manager) apply(ctx context.Context, pool *config.Pool, plan Plan, views
 			return m.syncGuest(ctx, pool, name, verdict, "")
 		})
 	}
+	for _, name := range plan.Restart {
+		m.long(ctx, name, "restart", func(ctx context.Context) error {
+			m.Log.Printf("%s: its port %s has refused connections for %.0f minutes; restarting it", name, buildboxAddr(pool, name), portClosedAfter.Minutes())
+			if err := m.Lima.Stop(ctx, name); err != nil {
+				m.Log.Printf("%s: %v; stopping it with --force", name, err)
+				if err := m.Lima.ForceStop(ctx, name); err != nil {
+					return err
+				}
+			}
+			// The start opens the port again: count from zero.
+			m.mu.Lock()
+			delete(m.portClosedAt, name)
+			m.mu.Unlock()
+			m.clearPinnedKey(name)
+			m.trustHostKey(pool, name, true)
+			if err := m.startVM(ctx, pool, name); err != nil {
+				return err
+			}
+			m.clearPinnedKey(name)
+			return m.syncGuest(ctx, pool, name, verdict, "")
+		})
+	}
 	for _, n := range plan.Create {
 		name := vmspec.VMName(pool.Name, n)
 		n := n
@@ -1332,6 +1369,11 @@ func (m *Manager) forgetGone(insts []lima.Instance) {
 	for name := range m.brokenStopped {
 		if !have[name] {
 			delete(m.brokenStopped, name)
+		}
+	}
+	for name := range m.portClosedAt {
+		if !have[name] {
+			delete(m.portClosedAt, name)
 		}
 	}
 	for name := range m.diskSet {

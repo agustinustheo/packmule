@@ -16,7 +16,7 @@ title: Commands
 | `packmule down [POOL...]` | Scale pools to 0 VMs and hold them there. |
 | `packmule destroy [--yes] [POOL...]` | Remove runner registrations, then delete the VMs and base images. |
 | `packmule run [--target NAME] [--fallback local\|fail] [--timeout 10m] [--staged] [--no-setup] -- CMD...` | Run a command in a build box. `--target` takes a build box name or a host name (`remote.targets[].host`, or this host's name for its own boxes). `--staged` sends only the staged changes; `--no-setup` skips the dependency setup. |
-| `packmule status [--json]` | Show pools, VMs, jobs, memory, disk caps and disk pressure, and whether the host accepts work. |
+| `packmule status [--json]` | Show pools, VMs, jobs, memory, disk caps and disk pressure, and whether the host accepts work. A build box whose forwarded SSH port refuses connections shows as "running, port closed" (`"PortClosed": true` in `--json`). |
 | `packmule targets [--address HOST]` | Print this host's build boxes as `remote.targets` entries for another machine. |
 | `packmule key` | Print the public key this machine uses to reach build boxes. |
 | `packmule shell VM [CMD...]` | Open a shell in a VM. |

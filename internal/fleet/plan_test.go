@@ -413,3 +413,33 @@ func TestRunnerSlotsWhenActive(t *testing.T) {
 		}
 	}
 }
+
+// A build box with a closed port holds its place for vms.min but takes no
+// jobs, so a full pool still grows; it restarts only after portClosedAfter,
+// only when no job runs, and not while the host takes no new work.
+func TestClosedPortBuildbox(t *testing.T) {
+	closed := buildVM(1, 0, 2)
+	closed.PortClosed = true
+	in := Input{Pool: buildPool(1, 3, 2), VMs: []VMView{closed, buildVM(2, 2, 2)}, Verdict: allow}
+	if plan := Decide(in); !reflect.DeepEqual(plan.Create, []int{3}) || len(plan.Restart)+len(plan.Stop)+len(plan.Delete) != 0 {
+		t.Fatalf("just closed, other VM full: grow and wait, got %+v", plan)
+	}
+	in.VMs = []VMView{closed}
+	if plan := Decide(in); len(plan.Create)+len(plan.Start)+len(plan.Restart) != 0 {
+		t.Fatalf("just closed: it keeps vms.min, got %+v", plan)
+	}
+	closed.PortClosedFor = portClosedAfter
+	in.VMs = []VMView{closed}
+	if plan := Decide(in); !reflect.DeepEqual(plan.Restart, []string{"packmule-build-1"}) || len(plan.Create) != 0 {
+		t.Fatalf("closed for 3 minutes: restart it in place, got %+v", plan)
+	}
+	in.Verdict = hostload.Verdict{Reason: "busy"}
+	if plan := Decide(in); len(plan.Restart)+len(plan.Stop) != 0 {
+		t.Fatalf("host takes no new work: wait, got %+v", plan)
+	}
+	in.Verdict = allow
+	closed.Guest.Jobs = 1
+	if plan := Decide(in); len(plan.Restart) != 0 {
+		t.Fatalf("a job runs: leave it, got %+v", plan)
+	}
+}

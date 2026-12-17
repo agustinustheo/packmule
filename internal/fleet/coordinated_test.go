@@ -84,6 +84,7 @@ func newCoordinatedManager(t *testing.T, h *coordHarness, yml string) (*Manager,
 		Log:         log.New(&logs, "", 0),
 		Wait:        true,
 		Now:         h.Now,
+		DialPort:    fl.dialPort,
 	}
 	return m, fl, gh, &logs
 }
@@ -456,6 +457,7 @@ pools:
 		Log:         log.New(&bytes.Buffer{}, "", 0),
 		Wait:        true,
 		Now:         h.Now,
+		DialPort:    fl.dialPort,
 	}
 	// Job starts right after restart.
 	fl.mu.Lock()

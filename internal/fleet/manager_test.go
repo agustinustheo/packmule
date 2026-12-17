@@ -51,10 +51,21 @@ type fakeLima struct {
 	failSlot  bool
 	diskErr   error
 	diskCalls int
+	// closedPorts holds the forwarded ports that refuse connections.
+	closedPorts map[string]bool
 }
 
 func newFakeLima() *fakeLima {
-	return &fakeLima{vms: map[string]*fakeVM{}, failStart: map[string]bool{}}
+	return &fakeLima{vms: map[string]*fakeVM{}, failStart: map[string]bool{}, closedPorts: map[string]bool{}}
+}
+
+func (f *fakeLima) dialPort(ctx context.Context, addr string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.closedPorts[addr] {
+		return fmt.Errorf("dial tcp %s: connect: connection refused", addr)
+	}
+	return nil
 }
 
 func (f *fakeLima) record(s string) { f.calls = append(f.calls, s) }
@@ -345,7 +356,7 @@ func newManager(t *testing.T, yml string) (*Manager, *fakeLima, *fakeGitHub, *by
 	}
 	fl, gh := newFakeLima(), &fakeGitHub{}
 	var logs bytes.Buffer
-	m := &Manager{Cfg: cfg, Lima: fl, GH: gh, Store: st, Sampler: fixedLoad{plenty}, Log: log.New(&logs, "", 0), Wait: true}
+	m := &Manager{Cfg: cfg, Lima: fl, GH: gh, Store: st, Sampler: fixedLoad{plenty}, Log: log.New(&logs, "", 0), Wait: true, DialPort: fl.dialPort}
 	return m, fl, gh, &logs
 }
 
@@ -1032,5 +1043,74 @@ func TestManagerLeavesDisksAloneWithoutDiskIO(t *testing.T) {
 	pass(t, m)
 	if fl.diskCalls != 0 {
 		t.Fatalf("without disk_io the agent must not touch the VMs' disk limits, got %d calls", fl.diskCalls)
+	}
+}
+
+// Lima can show a build box as Running while its forwarded port refuses
+// connections. The agent waits portClosedAfter, then restarts the VM, and
+// holds its place meanwhile, so no other VM replaces it.
+func TestManagerRestartsBuildboxWithClosedPort(t *testing.T) {
+	m, fl, _, logs := newManager(t, `
+host: {name: host1}
+pools:
+  - name: build
+    kind: buildbox
+    vms: {min: 1, max: 2}
+    slots: 1
+`)
+	now := time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC)
+	m.Now = func() time.Time { return now }
+	pass(t, m)
+	name, addr := "packmule-build-1", "127.0.0.1:2222"
+	fl.closedPorts[addr] = true
+	fl.calls = nil
+	acts := func() string {
+		var out []string
+		for _, c := range fl.calls {
+			if f := strings.Fields(c); f[0] == "stop" || f[0] == "start" || f[0] == "clone" || f[0] == "delete" {
+				out = append(out, c)
+			}
+		}
+		return strings.Join(out, ",")
+	}
+	pass(t, m)
+	rep, err := m.Status(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v := rep.Pools[0].VMs[0]; !v.PortClosed {
+		t.Fatalf("status must show the closed port: %+v\n%s", v.VMView, logs)
+	}
+	now = now.Add(2 * time.Minute)
+	pass(t, m)
+	if got := acts(); got != "" {
+		t.Fatalf("closed for 2 minutes: nothing may happen yet, got %v\n%s", got, logs)
+	}
+	// A job runs in it: it stays.
+	fl.vms[name].jobs = 1
+	now = now.Add(2 * time.Minute)
+	pass(t, m)
+	if got := acts(); got != "" {
+		t.Fatalf("a job runs: leave it alone, got %v\n%s", got, logs)
+	}
+	fl.vms[name].jobs = 0
+	pass(t, m)
+	if got := acts(); got != "stop "+name+",start "+name {
+		t.Fatalf("closed for 4 minutes: restart it in place, got %v\n%s", got, logs)
+	}
+	// The count starts again after the restart.
+	fl.calls = nil
+	pass(t, m)
+	if got := acts(); got != "" {
+		t.Fatalf("right after the restart: wait again, got %v\n%s", got, logs)
+	}
+	delete(fl.closedPorts, addr)
+	pass(t, m)
+	rep, err = m.Status(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v := rep.Pools[0].VMs[0]; v.PortClosed {
+		t.Fatalf("the port is open again: %+v", v.VMView)
 	}
 }

@@ -14,6 +14,7 @@ User-visible changes in each packmule release, newest first.
 - **`host.max_vm_memory`.** The most memory all packmule VMs of a host may have together. Pools wait when their next VM does not fit, and coordinated pools report those slots as unavailable.
 - **Memory in `packmule status` and `packmule doctor`.** Status shows available and total memory, the reserve, the memory of the running VMs and `max_vm_memory`, the memory pressure, and on Linux the VMs that packmule does not run, such as Incus VMs. Doctor warns when the VMs and the reserve can need more than the host's memory.
 - **Disk in `packmule status`.** A `DISK` column shows the caps and priority each running VM has now, and on Linux a line shows the disk pressure when programs wait for the disk.
+- **Build boxes with a closed port restart.** The agent connects to the forwarded SSH port of each running build box on every pass. When the port refuses connections for 3 minutes and no job runs in the VM, it restarts the VM, so Lima opens the forward again. Before, an interrupted `limactl start` could leave a build box that Lima showed as Running but that refused every client. `packmule status` shows such a VM as "running, port closed", and `--json` sets `PortClosed`.
 
 ## v0.4.2
 

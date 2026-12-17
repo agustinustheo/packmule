@@ -38,12 +38,23 @@ type VMView struct {
 	// ReservedAbove counts the reservations in Reserved whose slot is above
 	// slots_when_active while the owner uses the host.
 	ReservedAbove int
+	// PortClosed is set when the forwarded SSH port of a running build box
+	// refused or failed the last connection, and PortClosedFor is how long
+	// it has done so in a row.
+	PortClosed    bool
+	PortClosedFor time.Duration
 }
 
 // brokenAfter is how long Lima must report a VM as Broken before the agent
 // acts. Under heavy memory pressure Lima can report a live VM as Broken for a
 // moment.
 const brokenAfter = time.Minute
+
+// portClosedAfter is how long the forwarded port of a running build box must
+// refuse connections before the agent restarts the VM. Lima opens the forward
+// a few seconds after a start, and now and then never: only a new start of
+// its host agent opens it.
+const portClosedAfter = 3 * time.Minute
 
 func (v VMView) activeWork() bool {
 	return (v.Guest != nil && v.Guest.Busy() > 0) || v.Reserved > 0
@@ -81,6 +92,9 @@ type Plan struct {
 	Stop    []string
 	Delete  []string
 	Recycle []string
+	// Restart holds build boxes whose forwarded port stays closed: a stop and
+	// a start make Lima open the forward again.
+	Restart []string
 	Fill    []SlotRef
 	// Drain holds idle runners above slots_when_active, to remove while the
 	// owner uses the host.
@@ -92,7 +106,7 @@ type Plan struct {
 
 // Empty reports whether the plan changes nothing.
 func (p Plan) Empty() bool {
-	return len(p.Create)+len(p.Start)+len(p.Stop)+len(p.Delete)+len(p.Recycle)+len(p.Fill)+len(p.Drain)+len(p.Pause) == 0
+	return len(p.Create)+len(p.Start)+len(p.Stop)+len(p.Delete)+len(p.Recycle)+len(p.Restart)+len(p.Fill)+len(p.Drain)+len(p.Pause) == 0
 }
 
 func (p *Plan) note(format string, args ...any) {
@@ -107,7 +121,7 @@ func Decide(in Input) Plan {
 	exists := map[int]bool{}
 	recycleVM := pool.Kind == config.KindRunner && pool.Runner != nil && pool.Runner.Recycle == config.RecycleVM
 
-	var running, stopped []VMView
+	var running, stopped, closed []VMView
 	// recovering counts Broken VMs that may come back. They hold a place for
 	// vms.min, but they do no work: queued and running jobs need healthy VMs,
 	// and they never let a healthy VM go.
@@ -150,6 +164,15 @@ func Decide(in Input) Plan {
 				plan.Delete = append(plan.Delete, vm.Name)
 				acted[vm.Name] = true
 				plan.note("%s was built from an older config; replacing it", vm.Name)
+				continue
+			}
+			if vm.PortClosed {
+				// No client reaches it. Like a Broken VM it holds a place for
+				// vms.min, but it does no work.
+				acted[vm.Name] = true
+				capacity++
+				recovering++
+				closed = append(closed, vm)
 				continue
 			}
 			running = append(running, vm)
@@ -212,6 +235,19 @@ func Decide(in Input) Plan {
 	}
 	desired = max(pool.VMs.Min, min(desired, pool.VMs.Max))
 
+	for _, vm := range closed {
+		switch {
+		case vm.PortClosedFor < portClosedAfter:
+			plan.note("%s runs, but its port refuses connections; checking it again on each pass", vm.Name)
+		case vm.activeWork():
+			plan.note("%s: its port has refused connections for %.0f minutes, but a job runs in it; restarting it after the job", vm.Name, portClosedAfter.Minutes())
+		case !in.Verdict.Allow && in.StopWhenBusy:
+			plan.Stop = append(plan.Stop, vm.Name)
+		case in.Verdict.Allow:
+			plan.Restart = append(plan.Restart, vm.Name)
+			plan.note("%s: its port has refused connections for %.0f minutes; restarting it so Lima opens the port again", vm.Name, portClosedAfter.Minutes())
+		}
+	}
 	if !in.Verdict.Allow {
 		plan.note("host takes no new work: %s", in.Verdict.Reason)
 		for _, vm := range running {
