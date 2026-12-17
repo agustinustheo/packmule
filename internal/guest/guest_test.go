@@ -136,3 +136,31 @@ func TestPauseReasonReachesTheWorker(t *testing.T) {
 		t.Fatal("a reason without paused must not pause the build box")
 	}
 }
+
+// With keep_cache, a runner slot reuses its pnpm store, so its .env names the
+// store and turns off the side-effects cache, under the names of pnpm 10 and
+// of pnpm 11 and later.
+func TestRunnerEnv(t *testing.T) {
+	dir := t.TempDir()
+	script := filepath.Join(dir, "packmule-guest")
+	os.WriteFile(script, []byte(strings.ReplaceAll(GuestScript(), "etc=/etc/packmule", "etc="+dir)), 0o700)
+	env := func() string {
+		t.Helper()
+		// Define the functions without running a command, then call one.
+		out, err := exec.Command("bash", "-c", `eval "$(sed '/^case \${1:-} in/,$d' "$1")" && runner_env /home/runner1`, "_", script).CombinedOutput()
+		if err != nil {
+			t.Fatalf("runner_env: %v\n%s", err, out)
+		}
+		return string(out)
+	}
+	if got := env(); got != "RUNNER_TOOL_CACHE=/home/runner1/toolcache\n" {
+		t.Fatalf("without keep_cache: %q", got)
+	}
+	os.WriteFile(filepath.Join(dir, "keep_cache"), nil, 0o600)
+	want := "RUNNER_TOOL_CACHE=/home/runner1/toolcache\n" +
+		"npm_config_store_dir=/home/runner1/pnpm-store\npnpm_config_store_dir=/home/runner1/pnpm-store\n" +
+		"npm_config_side_effects_cache=false\npnpm_config_side_effects_cache=false\n"
+	if got := env(); got != want {
+		t.Fatalf("with keep_cache: %q, want %q", got, want)
+	}
+}

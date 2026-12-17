@@ -150,6 +150,13 @@ Set `fallback: local` to run the command locally instead.
 
 Configure the build environment with `packages` and `provision`. `provision`
 runs once as root when the base image is built. Install your toolchains there
-(Node, Rust, Go, or browsers for UI tests).
+(Node, Rust, Go, or browsers for UI tests). packmule already sets the kernel
+settings CI jobs expect (see [how it works](index.md)), and turns off pnpm's
+side-effects cache in jobs, because all slots of a build box share one pnpm
+store: a native module that one job builds for Electron must not reach the
+others. Native modules are then built again on each fresh install. To keep the
+cache for one repository, set both variables to `true` in its `setup.command`
+in `.packmule.yaml`: `pnpm_config_side_effects_cache=true
+npm_config_side_effects_cache=true pnpm install --frozen-lockfile`.
 
 Next, [add GitHub runners](github-runners.md), or skip to [sharing build boxes](share-build-boxes.md) if you do not need CI.

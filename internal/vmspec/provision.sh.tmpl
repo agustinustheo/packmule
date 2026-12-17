@@ -103,6 +103,17 @@ table inet packmule_egress {
 }
 EOF
   systemctl disable --now unattended-upgrades.service >/dev/null 2>&1 || true
+  # CI jobs are written for GitHub-hosted runners, which have far more memory
+  # and swap. Without overcommit, the kernel refuses a large reservation in a
+  # VM of a few GiB, such as the parser buffers of oxc tools (knip, oxlint):
+  # "RangeError: Array buffer allocation failed". The inotify limits are the
+  # ones GitHub-hosted runners set, for file watchers in tests.
+  cat > /etc/sysctl.d/60-packmule.conf <<'EOF'
+vm.overcommit_memory = 1
+fs.inotify.max_user_watches = 655360
+fs.inotify.max_user_instances = 1280
+EOF
+  sysctl --quiet --load=/etc/sysctl.d/60-packmule.conf
 {{- if .UserScriptB64}}
   printf '%s' '{{.UserScriptB64}}' | base64 -d > /var/lib/packmule/user-provision.sh
   bash -euo pipefail /var/lib/packmule/user-provision.sh

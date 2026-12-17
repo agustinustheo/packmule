@@ -140,6 +140,20 @@ wipe_user() {
   fi
 }
 
+# runner_env prints the runner's .env for the slot whose home is $1.
+runner_env() {
+  local home=$1
+  printf '%s\n' "RUNNER_TOOL_CACHE=$home/toolcache"
+  if [[ -f $etc/keep_cache ]]; then
+    # The next job in this slot uses the same store: a native module that a
+    # job built for another target, such as Electron, must not come from the
+    # store's side-effects cache. pnpm 11 and later read only the pnpm_config_
+    # names, pnpm 10 and earlier the npm_config_ ones.
+    printf '%s\n' "npm_config_store_dir=$home/pnpm-store" "pnpm_config_store_dir=$home/pnpm-store" \
+      "npm_config_side_effects_cache=false" "pnpm_config_side_effects_cache=false"
+  fi
+}
+
 cmd_slot_start() {
   local slot=${1:-} runner_id=${2:-0} user home jit
   valid_slot "$slot"
@@ -155,10 +169,7 @@ cmd_slot_start() {
   # The runner puts its work folder _work next to run.sh; it lives in the home,
   # so keep_cache keeps it.
   runuser -u "$user" -- ln -sfn ../_work "$home/actions-runner/_work"
-  printf '%s\n' "RUNNER_TOOL_CACHE=$home/toolcache" > "$home/actions-runner/.env"
-  if [[ -f $etc/keep_cache ]]; then
-    printf '%s\n' "npm_config_store_dir=$home/pnpm-store" >> "$home/actions-runner/.env"
-  fi
+  runner_env "$home" > "$home/actions-runner/.env"
   chown "$user:$user" "$home/actions-runner/.env"
   chmod 600 "$home/actions-runner/.env"
   printf '%s\n' "$jit" > "$home/.jitconfig"
