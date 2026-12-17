@@ -83,8 +83,6 @@ func (s *Size) UnmarshalYAML(n *yaml.Node) error {
 	return nil
 }
 
-func (s Size) MarshalYAML() (any, error) { return s.String(), nil }
-
 // Duration is a time.Duration written like "10m" or "30s".
 type Duration time.Duration
 
@@ -100,8 +98,6 @@ func (d *Duration) UnmarshalYAML(n *yaml.Node) error {
 	*d = Duration(v)
 	return nil
 }
-
-func (d Duration) MarshalYAML() (any, error) { return time.Duration(d).String(), nil }
 
 // D returns the value as a time.Duration.
 func (d Duration) D() time.Duration { return time.Duration(d) }

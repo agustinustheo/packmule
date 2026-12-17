@@ -28,18 +28,13 @@ const (
 
 // Instance is one Lima VM as limactl lists it.
 type Instance struct {
-	Name         string            `json:"name"`
-	Status       string            `json:"status"`
-	Dir          string            `json:"dir"`
-	VMType       string            `json:"vmType"`
-	Arch         string            `json:"arch"`
-	CPUs         int               `json:"cpus"`
-	Memory       int64             `json:"memory"`
-	Disk         int64             `json:"disk"`
-	SSHLocalPort int               `json:"sshLocalPort"`
-	DriverPID    int               `json:"driverPID"`
-	Param        map[string]string `json:"param"`
-	Config       struct {
+	Name      string            `json:"name"`
+	Status    string            `json:"status"`
+	CPUs      int               `json:"cpus"`
+	Memory    int64             `json:"memory"`
+	DriverPID int               `json:"driverPID"`
+	Param     map[string]string `json:"param"`
+	Config    struct {
 		Param map[string]string `json:"param"`
 	} `json:"config"`
 }
@@ -201,18 +196,26 @@ func (l *Limactl) Create(ctx context.Context, name string, template []byte) erro
 	return l.run(ctx, "creating VM "+name, "create", "--tty=false", "--name", name, path)
 }
 
-// Clone copies a stopped instance. Sets are yq expressions applied to the copy.
-func (l *Limactl) Clone(ctx context.Context, from, to string, sets []string) error {
+func (l *Limactl) tryLock(lockName, busyMsg string) (*state.Lock, error) {
 	store, err := state.Open(l.StateDir)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	lock, ok, err := store.TryLock("clone-" + to)
+	lock, ok, err := store.TryLock(lockName)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if !ok {
-		return fmt.Errorf("already cloning %s", to)
+		return nil, errors.New(busyMsg)
+	}
+	return lock, nil
+}
+
+// Clone copies a stopped instance. Sets are yq expressions applied to the copy.
+func (l *Limactl) Clone(ctx context.Context, from, to string, sets []string) error {
+	lock, err := l.tryLock("clone-"+to, "already cloning "+to)
+	if err != nil {
+		return err
 	}
 	defer lock.Release()
 	args := []string{"clone", "--tty=false"}
@@ -226,18 +229,11 @@ func (l *Limactl) Clone(ctx context.Context, from, to string, sets []string) err
 // Start boots the instance and waits until its readiness probes pass.
 func (l *Limactl) Start(ctx context.Context, name string) error {
 	if l.StateDir != "" {
-		store, err := state.Open(l.StateDir)
-		if err != nil {
-			return err
-		}
 		// `packmule status` reads this lock to show the VM as starting:
 		// Lima reports a VM that is still booting as Broken.
-		lock, ok, err := store.TryLock(StartLock(name))
+		lock, err := l.tryLock(StartLock(name), "already starting "+name)
 		if err != nil {
 			return err
-		}
-		if !ok {
-			return fmt.Errorf("already starting %s", name)
 		}
 		defer lock.Release()
 	}

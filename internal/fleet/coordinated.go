@@ -69,15 +69,7 @@ func (m *Manager) signalWake() {
 // HasCoordinatedPools reports whether this manager has at least one coordinated
 // runner pool and a coordinator client configured.
 func (m *Manager) HasCoordinatedPools() bool {
-	if m.Coordinator == nil || m.Cfg == nil {
-		return false
-	}
-	for i := range m.Cfg.Pools {
-		if m.Cfg.Pools[i].IsCoordinatedRunner() {
-			return true
-		}
-	}
-	return false
+	return m.Coordinator != nil && m.Cfg != nil && m.Cfg.HasCoordinatedPools()
 }
 
 // HasActiveCoordination reports whether any coordinated reservation is in-flight

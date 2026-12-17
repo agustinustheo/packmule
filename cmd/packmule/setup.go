@@ -260,7 +260,7 @@ func (a *app) cmdDoctor(ctx context.Context, args []string) (int, error) {
 			}
 		}
 	}
-	if hasCoordinatedPools(cfg) {
+	if cfg.HasCoordinatedPools() {
 		cc := coordinatorFor(cfg)
 		if err := cc.Healthz(ctx); err != nil {
 			add(false, "coordinator %s: unreachable: %v", cfg.Coordinator.URL, err)
