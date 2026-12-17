@@ -83,6 +83,8 @@ cmd_status() {
     [[ -f $lib/slot-$slot.used ]] && used=1
     slot_clean "$slot" "$stamp" && clean=1
     # A slot-clean that runs now, maybe one that a restarted agent started.
+    # A status that runs at the same time can also show locked=1: the host
+    # then waits one pass for the slot.
     if [[ -e $lib/locks/slot-$slot ]] && ! flock -n "$lib/locks/slot-$slot" true 2>/dev/null; then
       locked=1
     fi
@@ -181,9 +183,12 @@ clean_stamp() {
 # by root only, in the runner folder it unpacks, and every wipe, also one of an
 # older guest, deletes that folder.
 slot_clean() {
-  local token
-  [[ ! -e $lib/slot-$1.used ]] || return 1
-  token=$(cat "$homes/runner$1/actions-runner/.packmule-clean" 2>/dev/null) || return 1
+  local token dir=$homes/runner$1/actions-runner
+  [[ ! -e $lib/slot-$1.used && -f $lib/slot-$1.clean ]] || return 1
+  # The folder belongs to the slot user: read only a small file of root's
+  # there, never a link or a FIFO a job left.
+  [[ ! -L $dir && ! -L $dir/.packmule-clean && -f $dir/.packmule-clean && -O $dir/.packmule-clean ]] || return 1
+  token=$(head -c 64 "$dir/.packmule-clean" 2>/dev/null) || return 1
   [[ -n $token && $(cat "$lib/slot-$1.clean" 2>/dev/null) == "$2 token=$token" ]]
 }
 
@@ -231,7 +236,8 @@ cmd_slot_clean() {
   # process of the user may swap it meanwhile.
   pkill -KILL -u "$user" 2>/dev/null || true
   if [[ -f $homes/$user/runner.log && ! -L $homes/$user/runner.log ]]; then
-    (umask 077 && cat "$homes/$user/runner.log" > "$lib/slot-$slot.last.log") || true
+    # At most the last MiB: a job controls how large the log is.
+    (umask 077 && tail -c 1048576 "$homes/$user/runner.log" > "$lib/slot-$slot.last.log") || true
   fi
   prepare_slot "$user"
   # A runner update or new settings during the wipe make it stale.
@@ -257,7 +263,9 @@ cmd_slot_start() {
   # do not wait long for a clean, which the host normally waits for itself.
   lock_slot "$slot" 30
   if slot_clean "$slot" "$(clean_stamp)" && [[ -x $home/actions-runner/run.sh ]]; then
-    # slot-clean already wiped the slot and unpacked the runner.
+    # slot-clean already wiped the slot and unpacked the runner. A process
+    # that survived its wipe does not live on into the next job.
+    pkill -KILL -u "$user" 2>/dev/null || true
     user_access "$user"
   else
     prepare_slot "$user"

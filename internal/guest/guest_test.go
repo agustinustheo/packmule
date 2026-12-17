@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestParseRunnerStatus(t *testing.T) {
@@ -220,6 +221,20 @@ prepare_slot() { rm -rf "${homes:?}/$1"; mkdir -p "$homes/$1/actions-runner"; pr
 	if got := clean(); got != "slot=1 clean=0, slot=2 clean=0, " {
 		t.Fatalf("after a wipe by an older guest: %s", got)
 	}
+	// A FIFO a job leaves where the token goes must not block the check.
+	run("cmd_slot_clean 1")
+	run(`rm -f "$homes/runner1/actions-runner/.packmule-clean"; mkfifo "$homes/runner1/actions-runner/.packmule-clean"`)
+	done := make(chan string, 1)
+	go func() { done <- clean() }()
+	select {
+	case got := <-done:
+		if got != "slot=1 clean=0, slot=2 clean=0, " {
+			t.Fatalf("with a FIFO for the token: %s", got)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the clean check blocks on a FIFO")
+	}
+	run(`rm -f "$homes/runner1/actions-runner/.packmule-clean"`)
 	run("cmd_slot_clean 1")
 	// A runner started since, also by an older guest, marks the slot used.
 	used := filepath.Join(dir, "lib", "slot-1.used")

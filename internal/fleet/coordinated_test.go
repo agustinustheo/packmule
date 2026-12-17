@@ -676,8 +676,10 @@ func TestCoordinatedSlotCleanAfterJob(t *testing.T) {
 	m.baseFail["ci"] = m.Now()
 	m.mu.Unlock()
 	bases := filepath.Join(m.Store.Dir, "bases")
-	os.Rename(bases, bases+".off") // the base is not ready
-	m.Cfg.Pools[0].VMs.Max = 1     // and no other VM can take the job
+	if err := os.Rename(bases, bases+".off"); err != nil { // the base is not ready
+		t.Fatal(err)
+	}
+	m.Cfg.Pools[0].VMs.Max = 1 // and no other VM can take the job
 	reserve("run-3-job-c")
 	fl.calls = nil
 	pass(t, m)
@@ -687,7 +689,9 @@ func TestCoordinatedSlotCleanAfterJob(t *testing.T) {
 	m.mu.Lock()
 	delete(m.baseFail, "ci")
 	m.mu.Unlock()
-	os.Rename(bases+".off", bases)
+	if err := os.Rename(bases+".off", bases); err != nil {
+		t.Fatal(err)
+	}
 	m.Cfg.Pools[0].VMs.Max = 2
 	m.mu.Lock()
 	delete(m.cleaning, "packmule-ci-1")
