@@ -1,11 +1,11 @@
 ---
 title: packmule documentation
-range: v0.6.0
+range: v0.6.0-v0.6.1
 ---
 
 # packmule documentation
 
-> Covers packmule **v0.6.0**.
+> Covers packmule **v0.6.0** through **v0.6.1** (this page describes v0.6.1).
 
 packmule is a Go CLI that turns a spare Mac or Linux machine into pools of
 Lima VMs for two jobs:
@@ -51,7 +51,7 @@ Steps 1 and 2 are enough for local build boxes. Steps 3 to 5 cover CI and multi-
 ```
 
 - **Pools.** A pool is a set of identical VMs: `packmule-<pool>-1`, `packmule-<pool>-2`, and so on. Each VM has *slots*, which set how many jobs it runs at once.
-- **Base image.** packmule provisions one VM per pool, `packmule-<pool>-base`, and stops it. While it builds, the base VM holds its memory, and `packmule status` shows the base image as `building`. New VMs are `limactl clone` copies of that base, so they boot ready to work. Every base sets the kernel settings that CI jobs written for GitHub-hosted runners expect: `vm.overcommit_memory = 1`, because the VMs have far less memory and no swap, and the inotify limits of GitHub-hosted runners (`fs.inotify.max_user_watches = 655360`, `max_user_instances = 1280`), in `/etc/sysctl.d/60-packmule.conf`. With overcommit, a job that uses more memory than its VM has is stopped by the guest's OOM killer instead of getting an allocation error. To change a value, write it in `provision` to a file that sorts after that one, such as `/etc/sysctl.d/70-local.conf`. When you change anything in the base (template, CPUs, memory, disk, packages, or provision script), packmule builds a new base and replaces idle VMs one by one. Slot and VM counts are not part of the base, so they change right away.
+- **Base image.** packmule provisions one VM per pool, `packmule-<pool>-base`, and stops it. While it builds, the base VM holds its memory, and `packmule status` shows the base image as `building`. New VMs are `limactl clone` copies of that base, so they boot ready to work. Every base sets the kernel settings that CI jobs written for GitHub-hosted runners expect: `vm.overcommit_memory = 1`, because the VMs have far less memory and no swap, and the inotify limits of GitHub-hosted runners (`fs.inotify.max_user_watches = 655360`, `max_user_instances = 1280`), in `/etc/sysctl.d/60-packmule.conf`. With overcommit, a job that uses more memory than its VM has is stopped by the guest's OOM killer instead of getting an allocation error. To change a value, write it in `provision` to a file that sorts after that one, such as `/etc/sysctl.d/70-local.conf`. When you change anything in the base (template, CPUs, memory, disk, packages, or provision script), or a packmule upgrade changes it, the agent builds the new base in the background while the running VMs of the old config keep taking jobs, and replaces idle VMs once the new base is ready. It starts the build only while the host takes new work. If the host has no memory to build the base next to them, it replaces idle VMs first; stopped old VMs are always replaced. If the build fails, the old VMs keep working and the agent tries again after 10 minutes. With `runner.recycle: vm`, an old VM takes one more job and its replacement then waits for the build. Slot and VM counts are not part of the base, so they change right away.
 - **Runner slots.** Each slot is a Linux user (`runner1`, `runner2`, ...) inside the VM. For each slot, packmule requests a just-in-time runner registration from GitHub and starts the runner. A JIT runner takes one job and exits. packmule then wipes the slot user and registers a fresh runner (`runner.keep_cache` keeps the CI caches). With `recycle: vm`, packmule deletes the whole VM after each job instead.
 - **Build box slots.** A build box has a `builder` user and an SSH port forwarded to the host. `packmule run` pushes a snapshot commit to a Git mirror in the VM, checks it out in a worktree for its slot, and runs your command there.
 - **The agent.** The agent runs one pass every 15 seconds: measure the host, inspect each VM, read the GitHub queue, decide, and act. Slow work like creating a VM runs in the background, so one slow VM does not block the others. When no agent is running, `packmule up` and `packmule scale` run those passes in the foreground until every pool matches the config.
