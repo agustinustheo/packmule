@@ -247,7 +247,7 @@ if [[ -n $setup_cmd ]]; then
   if [[ -n $need ]]; then
     rm -f "$marker"
     printf 'packmule: setting up dependencies: %s\n' "$setup_cmd"
-    if ! (cd "$worktree" && unset GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0 &&
+    if ! (exec {slot_fd}>&- {wfd}>&- && cd "$worktree" && unset GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0 &&
       PACKMULE_SETUP=1 bash -lc "$node_setup$setup_cmd" < /dev/null); then
       fail 79 "dependency setup failed: $setup_cmd. Nothing ran. Fix the setup or its inputs, or skip it with --no-setup."
     fi
@@ -264,20 +264,34 @@ export PACKMULE_JOB=1
 # The job runs in its own session. When the client goes away, ssh closes our
 # standard input, and the watcher stops the whole job.
 set +e
-setsid bash -lc "$node_use$command" < /dev/null &
+(
+  exec {slot_fd}>&- {wfd}>&-
+  exec setsid bash -lc "$node_use$command" < /dev/null
+) &
 child=$!
 # A background command without job control reads /dev/null, so the watcher gets
 # the real standard input through fd 4. It must not hold stdout or stderr, or
-# ssh would wait for it.
+# ssh would wait for it, and must not hold the slot or worktree lock FDs.
 {
-  cat <&4 > /dev/null 2>&1
+  exec {slot_fd}>&- {wfd}>&-
+  bg=''
+  trap '[[ -n $bg ]] && kill "$bg" 2>/dev/null; pkill -P "$BASHPID" 2>/dev/null; exit 0' TERM
+  cat <&4 > /dev/null 2>&1 &
+  bg=$!
+  wait "$bg"
+  bg=''
   kill -TERM -- "-$child" 2>/dev/null
-  sleep 10
-  kill -KILL -- "-$child" 2>/dev/null
+  if kill -0 "$child" 2>/dev/null; then
+    sleep 10 &
+    bg=$!
+    wait "$bg"
+    bg=''
+    kill -KILL -- "-$child" 2>/dev/null
+  fi
 } 4<&0 < /dev/null > /dev/null 2>&1 &
 watcher=$!
 wait "$child"
 status=$?
-pkill -P "$watcher" 2>/dev/null
 kill "$watcher" 2>/dev/null
+wait "$watcher" 2>/dev/null
 exit "$status"

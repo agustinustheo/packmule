@@ -217,6 +217,32 @@ func TestRunReusesWorktreeAndCleansIt(t *testing.T) {
 	}
 }
 
+func TestRunConsecutiveJobsReleaseLocksImmediately(t *testing.T) {
+	sshPath := setupFakeBox(t)
+	repo := newRepo(t)
+	start := time.Now()
+	code1, out1, errOut1, err := runOn(t, sshPath, repo, "pwd")
+	if err != nil || code1 != 0 {
+		t.Fatalf("first run: %d %v\n%s", code1, err, errOut1)
+	}
+	code2, out2, errOut2, err := runOn(t, sshPath, repo, "pwd")
+	if err != nil || code2 != 0 {
+		t.Fatalf("second run: %d %v\n%s", code2, err, errOut2)
+	}
+	elapsed := time.Since(start)
+	if elapsed >= 5*time.Second {
+		t.Errorf("two consecutive jobs took %s, expected immediate lock release", elapsed)
+	}
+	if strings.Contains(errOut2, "did not take the job") || strings.Contains(errOut2, "Trying again") {
+		t.Errorf("second run retried unexpectedly:\n%s", errOut2)
+	}
+	lane1 := strings.TrimSpace(out1)
+	lane2 := strings.TrimSpace(out2)
+	if lane1 == "" || lane1 != lane2 {
+		t.Errorf("consecutive jobs used different lanes: %q vs %q", lane1, lane2)
+	}
+}
+
 func TestRunWithSubmodule(t *testing.T) {
 	sshPath := setupFakeBox(t)
 	lib := newRepo(t)
