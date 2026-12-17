@@ -78,13 +78,15 @@ func PublicKey(private string) (string, error) {
 	return strings.TrimSpace(string(b)), nil
 }
 
+var clientIDRe = regexp.MustCompile(`^[0-9a-f]{32}$`)
+
 // ClientID is a random ID for this machine, so two machines with the same
 // checkout path do not share a build box worktree.
 func (s *Store) ClientID() (string, error) {
 	p := s.path("client-id")
 	if b, err := os.ReadFile(p); err == nil {
 		id := strings.TrimSpace(string(b))
-		if regexp.MustCompile(`^[0-9a-f]{32}$`).MatchString(id) {
+		if clientIDRe.MatchString(id) {
 			return id, nil
 		}
 	}
@@ -171,15 +173,8 @@ func (l *Lock) Release() {
 
 // AgentRunning reports whether an agent holds the agent lock.
 func (s *Store) AgentRunning() bool {
-	l, ok, err := s.TryLock("agent")
-	if err != nil {
-		return false
-	}
-	if ok {
-		l.Release()
-		return false
-	}
-	return true
+	locked, err := s.Locked("agent")
+	return err == nil && locked
 }
 
 // Locked probes an exclusive lock without creating its file or changing the PID.

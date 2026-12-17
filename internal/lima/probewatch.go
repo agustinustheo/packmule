@@ -29,6 +29,14 @@ const (
 )
 
 func (l *Limactl) watchProbes(ctx context.Context, name string) {
+	wait := time.NewTimer(stuckAfter)
+	select {
+	case <-ctx.Done():
+		wait.Stop()
+		return
+	case <-wait.C:
+	}
+	l.unstickProbes(ctx, name)
 	t := time.NewTicker(probeWatchEvery)
 	defer t.Stop()
 	for {

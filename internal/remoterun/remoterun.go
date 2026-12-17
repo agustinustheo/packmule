@@ -85,7 +85,7 @@ func Run(ctx context.Context, o Options) (int, error) {
 	if len(o.Command) == 0 {
 		return codeBadRequest, fmt.Errorf("no command given: %w", ErrNothingRan)
 	}
-	root, err := gitOut(ctx, o.Dir, nil, "rev-parse", "--show-toplevel")
+	rp, err := gitOut(ctx, o.Dir, nil, "rev-parse", "--show-toplevel", "--show-prefix", "--path-format=absolute", "--git-path", "index")
 	if err != nil {
 		if o.Fallback == "local" {
 			o.say("this directory is not in a Git checkout. Running here.")
@@ -93,8 +93,13 @@ func Run(ctx context.Context, o Options) (int, error) {
 		}
 		return codeBadRequest, fmt.Errorf("packmule run sends the current Git checkout, and %s is not in one: %w", o.Dir, ErrNothingRan)
 	}
-	prefix, _ := gitOut(ctx, o.Dir, nil, "rev-parse", "--show-prefix")
-	prefix = strings.TrimSuffix(prefix, "/")
+	lines := strings.Split(rp, "\n")
+	if len(lines) < 3 {
+		return codeBadRequest, fmt.Errorf("cannot inspect the Git checkout at %s: %w", o.Dir, ErrNothingRan)
+	}
+	root := strings.TrimRight(lines[0], "\r")
+	prefix := strings.TrimSuffix(strings.TrimRight(lines[1], "\r"), "/")
+	rootIndex := strings.TrimRight(lines[2], "\r")
 	if len(o.Targets) == 0 {
 		if o.Fallback == "local" {
 			o.say("no build box is set up. Running here.")
@@ -103,7 +108,7 @@ func Run(ctx context.Context, o Options) (int, error) {
 		return codeBadRequest, fmt.Errorf("no build box is set up. Add a buildbox pool or remote.targets to the config: %w", ErrNothingRan)
 	}
 
-	job, err := prepare(ctx, root, o)
+	job, err := prepare(ctx, root, rootIndex, o)
 	if err != nil {
 		return codeBadRequest, fmt.Errorf("cannot snapshot the checkout: %v: %w", err, ErrNothingRan)
 	}
@@ -188,7 +193,7 @@ type job struct {
 	setup    string // base64 setup spec, or ""
 }
 
-func prepare(ctx context.Context, root string, o Options) (*job, error) {
+func prepare(ctx context.Context, root, rootIndex string, o Options) (*job, error) {
 	clientID := o.ClientID
 	tok := make([]byte, 16)
 	if _, err := rand.Read(tok); err != nil {
@@ -198,15 +203,16 @@ func prepare(ctx context.Context, root string, o Options) (*job, error) {
 		root:     root,
 		checkout: sha(clientID + "\x00" + root),
 		token:    hex.EncodeToString(tok),
-		tracking: map[string]string{},
 	}
 	j.ref = "refs/heads/job-" + j.token
 	paths := []string{""}
-	subs, err := gitOut(ctx, root, nil, "submodule", "foreach", "--quiet", "--recursive", `printf '%s\n' "$displaypath"`)
-	if err == nil {
-		for _, p := range strings.Split(subs, "\n") {
-			if p = strings.TrimSpace(p); p != "" {
-				paths = append(paths, p)
+	if _, err := os.Stat(filepath.Join(root, ".gitmodules")); err == nil {
+		subs, err := gitOut(ctx, root, nil, "submodule", "foreach", "--quiet", "--recursive", `printf '%s\n' "$displaypath"`)
+		if err == nil {
+			for _, p := range strings.Split(subs, "\n") {
+				if p = strings.TrimSpace(p); p != "" {
+					paths = append(paths, p)
+				}
 			}
 		}
 	}
@@ -229,8 +235,12 @@ func prepare(ctx context.Context, root string, o Options) (*job, error) {
 				base = snap
 			}
 		} else {
+			var idx string
+			if p == "" {
+				idx = rootIndex
+			}
 			var k []string
-			snap, base, k, err = snapshot(ctx, dir, keep)
+			snap, base, k, err = snapshot(ctx, dir, keep, idx)
 			for _, f := range k {
 				kept = append(kept, filepath.ToSlash(filepath.Join(p, f)))
 			}
@@ -252,27 +262,31 @@ func prepare(ctx context.Context, root string, o Options) (*job, error) {
 	if len(kept) > 0 {
 		o.say("not sending these untracked files, which may hold secrets (see remote.keep_local): %s", strings.Join(kept, ", "))
 	}
-	for _, name := range trackingRefs(ctx, root) {
-		if s, err := gitOut(ctx, root, nil, "rev-parse", "--verify", "--quiet", name+"^{commit}"); err == nil {
-			j.tracking[strings.TrimPrefix(name, "refs/remotes/")] = s
-		}
-	}
+	j.tracking = trackingRefs(ctx, root)
 	return j, nil
 }
 
-func trackingRefs(ctx context.Context, root string) []string {
-	var refs []string
+func trackingRefs(ctx context.Context, root string) map[string]string {
+	refs := map[string]string{}
+	add := func(name string) bool {
+		if s, err := gitOut(ctx, root, nil, "rev-parse", "--verify", "--quiet", name+"^{commit}"); err == nil && s != "" {
+			refs[strings.TrimPrefix(name, "refs/remotes/")] = s
+			return true
+		}
+		return false
+	}
 	if up, err := gitOut(ctx, root, nil, "rev-parse", "--symbolic-full-name", "@{upstream}"); err == nil && strings.HasPrefix(up, "refs/remotes/") {
-		refs = append(refs, up)
+		add(up)
 	}
 	if head, err := gitOut(ctx, root, nil, "symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"); err == nil && head != "" {
-		return append(refs, head)
+		add(head)
+		return refs
 	}
 	// Many clones never set origin/HEAD. Send the usual default branch, so
 	// tools that compare against origin/main still work in the build box.
 	for _, name := range []string{"refs/remotes/origin/main", "refs/remotes/origin/master"} {
-		if _, err := gitOut(ctx, root, nil, "rev-parse", "--verify", "--quiet", name+"^{commit}"); err == nil {
-			return append(refs, name)
+		if add(name) {
+			return refs
 		}
 	}
 	return refs
@@ -331,7 +345,7 @@ func keepPathspecs(globs []string) []string {
 // does not change the checkout or its index. base is HEAD, or "-" without one.
 // Untracked files that match the built-in secret globs stay out.
 func Snapshot(ctx context.Context, dir string) (string, string, error) {
-	snap, base, _, err := snapshot(ctx, dir, defaultKeepLocal)
+	snap, base, _, err := snapshot(ctx, dir, defaultKeepLocal, "")
 	return snap, base, err
 }
 
@@ -401,11 +415,13 @@ func stagedGitlink(ctx context.Context, parents []repoSnap, path string) (sha st
 	return fields[2], true, nil
 }
 
-func snapshot(ctx context.Context, dir string, keep []string) (snap, base string, kept []string, err error) {
+func snapshot(ctx context.Context, dir string, keep []string, indexPath string) (snap, base string, kept []string, err error) {
 	base = headOf(ctx, dir)
-	indexPath, err := gitOut(ctx, dir, nil, "rev-parse", "--path-format=absolute", "--git-path", "index")
-	if err != nil {
-		return "", "", nil, err
+	if indexPath == "" {
+		indexPath, err = gitOut(ctx, dir, nil, "rev-parse", "--path-format=absolute", "--git-path", "index")
+		if err != nil {
+			return "", "", nil, err
+		}
 	}
 	tmp, err := os.CreateTemp("", "packmule-index-")
 	if err != nil {
@@ -533,6 +549,28 @@ func sshArgs(t Target, known string) []string {
 func tryTarget(ctx context.Context, o Options, t Target, j *job, known string, wait int) (code int, started bool, err error) {
 	base := sshArgs(t, known)
 	dest := t.User + "@" + t.Host
+	// Reuse one SSH connection for init, git push, and run. ssh binds the
+	// socket at ControlPath plus a random suffix, and macOS limits Unix socket
+	// paths to 104 bytes, so a long TMPDIR runs without reuse.
+	if ctlDir, cerr := os.MkdirTemp("", "pm-"); cerr == nil && len(ctlDir) > 80 {
+		os.RemoveAll(ctlDir)
+	} else if cerr == nil {
+		ctlPath := filepath.Join(ctlDir, "s")
+		base = append(base,
+			"-o", "ControlMaster=auto",
+			"-o", "ControlPath="+ctlPath,
+			"-o", "ControlPersist=60",
+		)
+		defer func() {
+			if _, serr := os.Stat(ctlPath); serr == nil {
+				closeCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+				defer cancel()
+				_ = exec.CommandContext(closeCtx, o.SSH, append(append([]string{}, base...), "-O", "exit", dest)...).Run()
+			}
+			os.RemoveAll(ctlDir)
+		}()
+	}
+	base = base[:len(base):len(base)]
 
 	ids := make([]string, 0, len(j.repos))
 	for _, r := range j.repos {
@@ -680,7 +718,16 @@ func push(ctx context.Context, dir, gitSSH, url string, refs []string) error {
 			return nil
 		}
 		last = err
-		time.Sleep(time.Duration(attempt) * time.Second)
+		if attempt == 3 {
+			break
+		}
+		timer := time.NewTimer(time.Duration(attempt) * time.Second)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
 	}
 	return last
 }

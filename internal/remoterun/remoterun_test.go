@@ -217,6 +217,31 @@ func TestRunReusesWorktreeAndCleansIt(t *testing.T) {
 	}
 }
 
+func TestRunConsecutiveJobsReleaseLocksImmediately(t *testing.T) {
+	sshPath := setupFakeBox(t)
+	repo := newRepo(t)
+	noRetry := func(o *Options) {
+		o.Timeout = time.Millisecond
+		o.RetryEvery = time.Second
+	}
+	code1, out1, errOut1, err := runWith(t, sshPath, repo, noRetry, "pwd")
+	if err != nil || code1 != 0 {
+		t.Fatalf("first run: %d %v\n%s", code1, err, errOut1)
+	}
+	code2, out2, errOut2, err := runWith(t, sshPath, repo, noRetry, "pwd")
+	if err != nil || code2 != 0 {
+		t.Fatalf("second run failed (lock still held?): %d %v\n%s", code2, err, errOut2)
+	}
+	if strings.Contains(errOut2, "did not take the job") || strings.Contains(errOut2, "Trying again") {
+		t.Errorf("second run retried unexpectedly:\n%s", errOut2)
+	}
+	lane1 := strings.TrimSpace(out1)
+	lane2 := strings.TrimSpace(out2)
+	if lane1 == "" || lane1 != lane2 {
+		t.Errorf("consecutive jobs used different lanes: %q vs %q", lane1, lane2)
+	}
+}
+
 func TestRunWithSubmodule(t *testing.T) {
 	sshPath := setupFakeBox(t)
 	lib := newRepo(t)
@@ -275,7 +300,7 @@ func TestSnapshotKeepsSecretsLocal(t *testing.T) {
 		write(t, filepath.Join(dir, f), "x\n")
 	}
 	write(t, filepath.Join(dir, "conf/.env"), "changed\n")
-	snap, _, kept, err := snapshot(context.Background(), dir, append(append([]string{}, defaultKeepLocal...), "secrets/*.json", "!secrets/public.json"))
+	snap, _, kept, err := snapshot(context.Background(), dir, append(append([]string{}, defaultKeepLocal...), "secrets/*.json", "!secrets/public.json"), "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -300,18 +325,19 @@ func TestSnapshotKeepsSecretsLocal(t *testing.T) {
 
 func TestTrackingRefsFallBackToOriginMain(t *testing.T) {
 	dir := newRepo(t)
+	head := git(t, dir, "rev-parse", "HEAD")
 	if refs := trackingRefs(context.Background(), dir); len(refs) != 0 {
 		t.Fatalf("refs = %v without any remote ref", refs)
 	}
 	git(t, dir, "update-ref", "refs/remotes/origin/main", "HEAD")
 	refs := trackingRefs(context.Background(), dir)
-	if len(refs) != 1 || refs[0] != "refs/remotes/origin/main" {
+	if len(refs) != 1 || refs["origin/main"] != head {
 		t.Fatalf("refs = %v, want origin/main when origin/HEAD is unset", refs)
 	}
 	git(t, dir, "update-ref", "refs/remotes/origin/dev", "HEAD")
 	git(t, dir, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/dev")
 	refs = trackingRefs(context.Background(), dir)
-	if len(refs) != 1 || refs[0] != "refs/remotes/origin/dev" {
+	if len(refs) != 1 || refs["origin/dev"] != head {
 		t.Fatalf("refs = %v, want origin/HEAD first", refs)
 	}
 }

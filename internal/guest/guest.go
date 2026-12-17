@@ -137,6 +137,19 @@ func (s Status) Busy() int {
 	return n
 }
 
+// Slot returns the state of runner slot n, if present.
+func (s *Status) Slot(n int) (Slot, bool) {
+	if s == nil {
+		return Slot{}, false
+	}
+	for _, sl := range s.SlotStates {
+		if sl.Number == n {
+			return sl, true
+		}
+	}
+	return Slot{}, false
+}
+
 // ParseStatus reads the output of `packmule-guest status`.
 func ParseStatus(out []byte) (Status, error) {
 	var st Status

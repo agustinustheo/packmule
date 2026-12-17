@@ -61,14 +61,8 @@ func (m *Manager) Status(ctx context.Context) (*Report, error) {
 	if err != nil {
 		return nil, err
 	}
-	var pids []int
-	for _, in := range insts {
-		if in.Status == lima.StatusRunning && in.DriverPID > 0 {
-			pids = append(pids, in.DriverPID)
-		}
-	}
 	rep := &Report{Host: m.Cfg.Host.Name}
-	if load, err := m.Sampler.Sample(ctx, pids); err != nil {
+	if load, err := m.sampleLoad(ctx, insts); err != nil {
 		rep.Verdict = hostload.Verdict{Reason: "cannot measure the host load: " + err.Error()}
 	} else {
 		rep.Verdict = hostload.Decide(load, m.Cfg.Host)

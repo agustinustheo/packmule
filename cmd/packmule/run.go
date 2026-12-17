@@ -112,11 +112,7 @@ func (a *app) cmdRun(ctx context.Context, args []string) (int, error) {
 		fs.Usage()
 		return 2, nil
 	}
-	cfg, err := a.load()
-	if err != nil {
-		return 1, err
-	}
-	st, err := state.Open(cfg.Host.StateDir)
+	cfg, st, err := a.loadWithState()
 	if err != nil {
 		return 1, err
 	}
@@ -171,7 +167,7 @@ func (a *app) cmdRun(ctx context.Context, args []string) (int, error) {
 		return 1, err
 	}
 	dir, _ := os.Getwd()
-	code, err := remoterun.Run(ctx, remoterun.Options{
+	return remoterun.Run(ctx, remoterun.Options{
 		Targets:   targets,
 		Fallback:  fb,
 		Timeout:   to,
@@ -184,10 +180,6 @@ func (a *app) cmdRun(ctx context.Context, args []string) (int, error) {
 		KeepLocal: cfg.Remote.KeepLocal,
 		NoSetup:   *noSetup,
 	})
-	if err != nil && errors.Is(err, remoterun.ErrNothingRan) {
-		return code, err
-	}
-	return code, err
 }
 
 func (a *app) cmdTargets(ctx context.Context, args []string) (int, error) {
@@ -196,11 +188,7 @@ func (a *app) cmdTargets(ctx context.Context, args []string) (int, error) {
 	if ok, code := parseFlags(fs, args); !ok {
 		return code, nil
 	}
-	cfg, err := a.load()
-	if err != nil {
-		return 1, err
-	}
-	st, err := state.Open(cfg.Host.StateDir)
+	cfg, st, err := a.loadWithState()
 	if err != nil {
 		return 1, err
 	}
@@ -240,11 +228,7 @@ func (a *app) cmdKey(args []string) (int, error) {
 	if len(args) > 0 {
 		return 2, fmt.Errorf("usage: packmule key")
 	}
-	cfg, err := a.load()
-	if err != nil {
-		return 1, err
-	}
-	st, err := state.Open(cfg.Host.StateDir)
+	_, st, err := a.loadWithState()
 	if err != nil {
 		return 1, err
 	}

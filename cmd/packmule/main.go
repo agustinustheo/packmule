@@ -162,6 +162,18 @@ func (a *app) load() (*config.Config, error) {
 	return config.Load(a.configPath)
 }
 
+func (a *app) loadWithState() (*config.Config, *state.Store, error) {
+	cfg, err := a.load()
+	if err != nil {
+		return nil, nil, err
+	}
+	st, err := state.Open(cfg.Host.StateDir)
+	if err != nil {
+		return nil, nil, err
+	}
+	return cfg, st, nil
+}
+
 func newFlags(name, synopsis string) *flag.FlagSet {
 	fs := flag.NewFlagSet(name, flag.ContinueOnError)
 	fs.Usage = func() {
@@ -201,29 +213,16 @@ func githubFor(cfg *config.Config) *github.Client {
 	}
 }
 
-func hasRunnerPools(cfg *config.Config) bool {
-	for _, p := range cfg.Pools {
-		if p.Kind == config.KindRunner {
-			return true
-		}
-	}
-	return false
-}
-
-func (a *app) manager(cfg *config.Config, logger *log.Logger, limaLog io.Writer) (*fleet.Manager, error) {
-	st, err := state.Open(cfg.Host.StateDir)
-	if err != nil {
-		return nil, err
-	}
+func (a *app) manager(cfg *config.Config, st *state.Store, logger *log.Logger, limaLog io.Writer) *fleet.Manager {
 	m := &fleet.Manager{
 		Cfg:     cfg,
 		Lima:    limactlFor(cfg, limaLog),
 		Store:   st,
-		Sampler: hostload.System{},
+		Sampler: &hostload.System{},
 		Log:     logger,
 	}
-	if hasRunnerPools(cfg) {
+	if cfg.HasRunnerPools() {
 		m.GH = githubFor(cfg)
 	}
-	return m, nil
+	return m
 }

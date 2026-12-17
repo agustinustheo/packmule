@@ -233,14 +233,15 @@ type Target struct {
 }
 
 var (
-	poolName   = regexp.MustCompile(`^[a-z][a-z0-9]{0,15}$`)
-	hostName   = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9-]{0,30}$`)
-	repoName   = regexp.MustCompile(`^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$`)
-	ownerName  = regexp.MustCompile(`^[A-Za-z0-9-]+$`)
-	labelName  = regexp.MustCompile(`^[A-Za-z0-9_.:-]{1,64}$`)
-	versionNum = regexp.MustCompile(`^[0-9]+\.[0-9]+\.[0-9]+$`)
-	templateRe = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]*$`)
-	packageRe  = regexp.MustCompile(`^[a-z0-9][a-z0-9+.:=~-]*$`)
+	poolName    = regexp.MustCompile(`^[a-z][a-z0-9]{0,15}$`)
+	hostName    = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9-]{0,30}$`)
+	nonHostChar = regexp.MustCompile(`[^a-z0-9-]`)
+	repoName    = regexp.MustCompile(`^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$`)
+	ownerName   = regexp.MustCompile(`^[A-Za-z0-9-]+$`)
+	labelName   = regexp.MustCompile(`^[A-Za-z0-9_.:-]{1,64}$`)
+	versionNum  = regexp.MustCompile(`^[0-9]+\.[0-9]+\.[0-9]+$`)
+	templateRe  = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]*$`)
+	packageRe   = regexp.MustCompile(`^[a-z0-9][a-z0-9+.:=~-]*$`)
 )
 
 // DefaultPath is where packmule looks for its config.
@@ -248,23 +249,15 @@ func DefaultPath() string {
 	if p := os.Getenv("PACKMULE_CONFIG"); p != "" {
 		return p
 	}
-	return filepath.Join(configHome(), "packmule", "packmule.yaml")
+	return filepath.Join(xdgHome("XDG_CONFIG_HOME", ".config"), "packmule", "packmule.yaml")
 }
 
-func configHome() string {
-	if d := os.Getenv("XDG_CONFIG_HOME"); d != "" {
+func xdgHome(env string, fallback ...string) string {
+	if d := os.Getenv(env); d != "" {
 		return d
 	}
 	home, _ := os.UserHomeDir()
-	return filepath.Join(home, ".config")
-}
-
-func stateHome() string {
-	if d := os.Getenv("XDG_STATE_HOME"); d != "" {
-		return d
-	}
-	home, _ := os.UserHomeDir()
-	return filepath.Join(home, ".local", "state")
+	return filepath.Join(append([]string{home}, fallback...)...)
 }
 
 // Load reads, fills in defaults and checks a config file.
@@ -336,7 +329,7 @@ func (c *Config) applyDefaults() {
 	if c.Host.Name == "" {
 		h, _ := os.Hostname()
 		h = strings.ToLower(strings.SplitN(h, ".", 2)[0])
-		h = regexp.MustCompile(`[^a-z0-9-]`).ReplaceAllString(h, "-")
+		h = nonHostChar.ReplaceAllString(h, "-")
 		h = strings.Trim(h, "-")
 		if len(h) > 31 {
 			h = h[:31]
@@ -356,7 +349,7 @@ func (c *Config) applyDefaults() {
 		c.Host.Interval = Duration(15 * time.Second)
 	}
 	if c.Host.StateDir == "" {
-		c.Host.StateDir = filepath.Join(stateHome(), "packmule")
+		c.Host.StateDir = filepath.Join(xdgHome("XDG_STATE_HOME", ".local", "state"), "packmule")
 	}
 	c.Host.StateDir = ExpandHome(c.Host.StateDir)
 	if c.Lima.Limactl == "" {
@@ -686,6 +679,26 @@ func (c *Config) Pool(name string) (*Pool, bool) {
 		}
 	}
 	return nil, false
+}
+
+// HasRunnerPools reports whether any pool runs GitHub Actions runners.
+func (c *Config) HasRunnerPools() bool {
+	for i := range c.Pools {
+		if c.Pools[i].Kind == KindRunner {
+			return true
+		}
+	}
+	return false
+}
+
+// HasCoordinatedPools reports whether any pool uses coordinator reservations.
+func (c *Config) HasCoordinatedPools() bool {
+	for i := range c.Pools {
+		if c.Pools[i].IsCoordinatedRunner() {
+			return true
+		}
+	}
+	return false
 }
 
 // ExpandHome replaces a leading ~/ with the home directory.

@@ -27,15 +27,12 @@ func (a *app) logger() *log.Logger {
 }
 
 // converge runs passes that wait for their work until nothing is left to do.
-func (a *app) converge(ctx context.Context, cfg *config.Config, verbose bool) error {
+func (a *app) converge(ctx context.Context, cfg *config.Config, st *state.Store, verbose bool) error {
 	limaLog := io.Discard
 	if verbose {
 		limaLog = a.stderr
 	}
-	m, err := a.manager(cfg, a.logger(), limaLog)
-	if err != nil {
-		return err
-	}
+	m := a.manager(cfg, st, a.logger(), limaLog)
 	m.Wait = true
 	for i := 0; i < 8; i++ {
 		res, err := m.Pass(ctx)
@@ -75,18 +72,14 @@ func (a *app) cmdUp(ctx context.Context, args []string) (int, error) {
 	if ok, code := parseFlags(fs, args); !ok {
 		return code, nil
 	}
-	cfg, err := a.load()
-	if err != nil {
-		return 1, err
-	}
-	st, err := state.Open(cfg.Host.StateDir)
+	cfg, st, err := a.loadWithState()
 	if err != nil {
 		return 1, err
 	}
 	if a.refuseIfAgent(st, "applies the config") {
 		return 0, nil
 	}
-	if err := a.converge(ctx, cfg, *verbose); err != nil {
+	if err := a.converge(ctx, cfg, st, *verbose); err != nil {
 		return 1, err
 	}
 	return a.cmdStatus(ctx, nil)
@@ -98,11 +91,7 @@ func (a *app) cmdAgent(ctx context.Context, args []string) (int, error) {
 	if ok, code := parseFlags(fs, args); !ok {
 		return code, nil
 	}
-	cfg, err := a.load()
-	if err != nil {
-		return 1, err
-	}
-	st, err := state.Open(cfg.Host.StateDir)
+	cfg, st, err := a.loadWithState()
 	if err != nil {
 		return 1, err
 	}
@@ -119,12 +108,9 @@ func (a *app) cmdAgent(ctx context.Context, args []string) (int, error) {
 	if *verbose {
 		limaLog = a.stderr
 	}
-	m, err := a.manager(cfg, logger, limaLog)
-	if err != nil {
-		return 1, err
-	}
+	m := a.manager(cfg, st, logger, limaLog)
 	// Only a persistent agent can accept reservations after this pass.
-	if hasCoordinatedPools(cfg) {
+	if cfg.HasCoordinatedPools() {
 		m.Coordinator = coordinatorFor(cfg)
 	}
 	logger.Printf("agent started for host %s with %d pools; config %s", cfg.Host.Name, len(cfg.Pools), cfg.Path)
@@ -155,10 +141,10 @@ func (a *app) cmdAgent(ctx context.Context, args []string) (int, error) {
 			cfg = fresh
 			m.Cfg = cfg
 			m.Lima = limactlFor(cfg, limaLog)
-			if hasRunnerPools(cfg) && m.GH == nil {
+			if cfg.HasRunnerPools() && m.GH == nil {
 				m.GH = githubFor(cfg)
 			}
-			if hasCoordinatedPools(cfg) {
+			if cfg.HasCoordinatedPools() {
 				m.Coordinator = coordinatorFor(cfg)
 			} else {
 				m.Coordinator = nil
@@ -216,14 +202,11 @@ func (a *app) cmdStatus(ctx context.Context, args []string) (int, error) {
 	if ok, code := parseFlags(fs, args); !ok {
 		return code, nil
 	}
-	cfg, err := a.load()
+	cfg, st, err := a.loadWithState()
 	if err != nil {
 		return 1, err
 	}
-	m, err := a.manager(cfg, log.New(io.Discard, "", 0), io.Discard)
-	if err != nil {
-		return 1, err
-	}
+	m := a.manager(cfg, st, log.New(io.Discard, "", 0), io.Discard)
 	rep, err := m.Status(ctx)
 	if err != nil {
 		return 1, err
@@ -383,11 +366,7 @@ Examples:
 `)
 		return 2, nil
 	}
-	cfg, err := a.load()
-	if err != nil {
-		return 1, err
-	}
-	st, err := state.Open(cfg.Host.StateDir)
+	cfg, st, err := a.loadWithState()
 	if err != nil {
 		return 1, err
 	}
@@ -432,7 +411,7 @@ Examples:
 	if a.refuseIfAgent(st, "applies the change") {
 		return 0, nil
 	}
-	if err := a.converge(ctx, cfg, false); err != nil {
+	if err := a.converge(ctx, cfg, st, false); err != nil {
 		return 1, err
 	}
 	return a.cmdStatus(ctx, nil)
@@ -506,11 +485,7 @@ func (a *app) cmdDestroy(ctx context.Context, args []string) (int, error) {
 	if ok, code := parseFlags(fs, args); !ok {
 		return code, nil
 	}
-	cfg, err := a.load()
-	if err != nil {
-		return 1, err
-	}
-	st, err := state.Open(cfg.Host.StateDir)
+	cfg, st, err := a.loadWithState()
 	if err != nil {
 		return 1, err
 	}
@@ -556,13 +531,10 @@ func (a *app) cmdDestroy(ctx context.Context, args []string) (int, error) {
 			return 1, nil
 		}
 	}
-	m, err := a.manager(cfg, a.logger(), io.Discard)
-	if err != nil {
-		return 1, err
-	}
+	m := a.manager(cfg, st, a.logger(), io.Discard)
 	failed := 0
 	for _, name := range doomed {
-		if err := m.RemoveVM(ctx, name); err != nil {
+		if err := m.RemoveVM(ctx, name, insts); err != nil {
 			fmt.Fprintf(a.stderr, "packmule: %s: %v\n", name, err)
 			failed++
 			continue

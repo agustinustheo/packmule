@@ -2,8 +2,6 @@ package fleet
 
 import (
 	"context"
-	"errors"
-	"os"
 	"sort"
 	"strconv"
 	"strings"
@@ -15,7 +13,6 @@ import (
 	"github.com/agustinustheo/packmule/internal/guest"
 	"github.com/agustinustheo/packmule/internal/hostload"
 	"github.com/agustinustheo/packmule/internal/lima"
-	"github.com/agustinustheo/packmule/internal/vmspec"
 )
 
 type coordPoolInput struct {
@@ -72,15 +69,7 @@ func (m *Manager) signalWake() {
 // HasCoordinatedPools reports whether this manager has at least one coordinated
 // runner pool and a coordinator client configured.
 func (m *Manager) HasCoordinatedPools() bool {
-	if m.Coordinator == nil || m.Cfg == nil {
-		return false
-	}
-	for i := range m.Cfg.Pools {
-		if m.Cfg.Pools[i].IsCoordinatedRunner() {
-			return true
-		}
-	}
-	return false
+	return m.Coordinator != nil && m.Cfg != nil && m.Cfg.HasCoordinatedPools()
 }
 
 // HasActiveCoordination reports whether any coordinated reservation is in-flight
@@ -88,14 +77,9 @@ func (m *Manager) HasCoordinatedPools() bool {
 // fast polling.
 func (m *Manager) HasActiveCoordination() bool {
 	m.init()
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	for _, lr := range m.reservations {
-		if lr.NeedsReport || lr.Cancel || lr.State == coordinator.StatePending || lr.State == coordinator.StateProvisioning {
-			return true
-		}
-	}
-	return false
+	return m.anyReservation(func(lr *localReservation) bool {
+		return lr.NeedsReport || lr.Cancel || lr.State == coordinator.StatePending || lr.State == coordinator.StateProvisioning
+	})
 }
 
 // HeartbeatOnly posts the last observed coordinated pool snapshot to keep the
@@ -151,24 +135,19 @@ func (m *Manager) passCoordinatedPools(ctx context.Context, inputs []coordPoolIn
 	// Phase A: observe VMs, run maintenance, and reconcile existing local reservations.
 	for _, in := range inputs {
 		pool := in.pool
-		_, spec, err := vmspec.Base(m.Cfg, &pool)
+		spec, views, block, err := m.observeAndMaintain(ctx, &pool, insts, verdict)
 		if err != nil {
 			m.Log.Printf("pool %s: %v", pool.Name, err)
 			continue
 		}
-		views := m.observe(ctx, &pool, insts, spec, verdict, true)
-		block := m.runnerBlock(ctx, &pool)
-		if block == "" {
-			m.pruneRunners(ctx, &pool)
-			m.updateRunners(ctx, &pool, views)
-		}
+		_, base := poolInstances(pool.Name, insts)
 		cs := &coordPoolState{
 			pool:        pool,
 			pinned:      in.pinned,
 			spec:        spec,
 			views:       views,
 			runnerBlock: block,
-			baseValid:   m.hasValidBase(pool.Name, spec, insts),
+			baseValid:   m.baseValid(pool.Name, spec, base),
 		}
 		states = append(states, cs)
 		byPool[pool.Name] = cs
@@ -199,19 +178,7 @@ func (m *Manager) passCoordinatedPools(ctx context.Context, inputs []coordPoolIn
 		m.validatePendingReservations(cs, verdict)
 		m.applyReservedViews(cs)
 
-		in := Input{
-			Pool:         cs.pool,
-			Pinned:       cs.pinned,
-			VMs:          cs.views,
-			Queued:       m.pendingCount(cs.pool.Name),
-			Verdict:      verdict,
-			StopWhenBusy: m.stopWhenBusy(verdict),
-			RunnerBlock:  cs.runnerBlock,
-			InBackoff:    m.inBackoff,
-		}
-		plan := Decide(in)
-		m.logNotes(cs.pool.Name, plan.Notes)
-		m.apply(ctx, &cs.pool, plan, cs.views, verdict)
+		plan := m.planAndApply(ctx, &cs.pool, cs.pinned, cs.views, m.pendingCount(cs.pool.Name), verdict, cs.runnerBlock)
 		res.Plans[cs.pool.Name] = plan
 
 		acted := map[string]bool{}
@@ -253,20 +220,54 @@ func (m *Manager) passCoordinatedPools(ctx context.Context, inputs []coordPoolIn
 	}
 }
 
-func (m *Manager) hasValidBase(pool, spec string, insts []lima.Instance) bool {
-	_, base := poolInstances(pool, insts)
-	if base == nil || base.Params()[vmspec.ParamSpec] != spec {
-		return false
-	}
-	_, err := os.Stat(m.baseMarker(pool, spec))
-	return err == nil
+func (m *Manager) baseInBackoff(pool string) bool {
+	_, ok := m.baseBackoffAge(pool)
+	return ok
 }
 
-func (m *Manager) baseInBackoff(pool string) bool {
+func (m *Manager) anyReservation(match func(*localReservation) bool) bool {
 	m.mu.Lock()
-	failedAt, ok := m.baseFail[pool]
+	defer m.mu.Unlock()
+	for _, lr := range m.reservations {
+		if match(lr) {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *Manager) poolReservations(pool string, match func(*localReservation) bool) []*localReservation {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var out []*localReservation
+	for _, lr := range m.reservations {
+		if lr.Pool == pool && (match == nil || match(lr)) {
+			out = append(out, lr)
+		}
+	}
+	return out
+}
+
+func (m *Manager) setReservationState(lr *localReservation, state, errMsg string) {
+	m.mu.Lock()
+	lr.State = state
+	if errMsg != "" {
+		lr.Error = errMsg
+	}
+	lr.NeedsReport = true
 	m.mu.Unlock()
-	return ok && m.Now().Sub(failedAt) < 10*time.Minute
+}
+
+func (m *Manager) failOrCompleteReservation(lr *localReservation, errMsg string) {
+	m.mu.Lock()
+	if lr.State == coordinator.StateRunning {
+		lr.State = coordinator.StateCompleted
+	} else {
+		lr.State = coordinator.StateFailed
+		lr.Error = errMsg
+	}
+	lr.NeedsReport = true
+	m.mu.Unlock()
 }
 
 func (m *Manager) reconcileLocalReservations(ctx context.Context, cs *coordPoolState) {
@@ -276,16 +277,7 @@ func (m *Manager) reconcileLocalReservations(ctx context.Context, cs *coordPoolS
 	}
 	now := m.Now()
 
-	m.mu.Lock()
-	var list []*localReservation
-	for _, lr := range m.reservations {
-		if lr.Pool == cs.pool.Name {
-			list = append(list, lr)
-		}
-	}
-	m.mu.Unlock()
-
-	for _, lr := range list {
+	for _, lr := range m.poolReservations(cs.pool.Name, nil) {
 		m.mu.Lock()
 		if lr.State == coordinator.StatePending && !lr.ExpiresAt.IsZero() && now.After(lr.ExpiresAt.Add(30*time.Second)) {
 			lr.Cancel = true
@@ -299,60 +291,31 @@ func (m *Manager) reconcileLocalReservations(ctx context.Context, cs *coordPoolS
 
 		v, ok := byVM[vmName]
 		if !ok || v.Status != lima.StatusRunning {
-			m.mu.Lock()
-			if lr.State == coordinator.StateRunning {
-				lr.State = coordinator.StateCompleted
-			} else {
-				lr.State = coordinator.StateFailed
-				lr.Error = "assigned VM is no longer running"
-			}
-			lr.NeedsReport = true
-			m.mu.Unlock()
+			m.failOrCompleteReservation(lr, "assigned VM is no longer running")
 			continue
 		}
-		if v.Guest == nil {
-			continue
-		}
-		sl, found := findSlot(v.Guest, slotNum)
+		sl, found := v.Guest.Slot(slotNum)
 		if !found {
 			continue
 		}
 		if runnerID > 0 && sl.RunnerID > 0 && sl.RunnerID != runnerID {
-			m.mu.Lock()
-			if lr.State == coordinator.StateRunning {
-				lr.State = coordinator.StateCompleted
-			} else {
-				lr.State = coordinator.StateFailed
-				lr.Error = "slot runner replaced"
-			}
-			lr.NeedsReport = true
-			m.mu.Unlock()
+			m.failOrCompleteReservation(lr, "slot runner replaced")
 			continue
 		}
 		if sl.Worker {
-			m.mu.Lock()
-			if lr.State != coordinator.StateRunning {
-				lr.State = coordinator.StateRunning
-				lr.NeedsReport = true
+			if curState != coordinator.StateRunning {
+				m.setReservationState(lr, coordinator.StateRunning, "")
 			}
-			m.mu.Unlock()
 			continue
 		}
 		if !sl.Listener {
 			if sl.Ran || curState == coordinator.StateRunning {
-				m.mu.Lock()
-				lr.State = coordinator.StateCompleted
-				lr.NeedsReport = true
-				m.mu.Unlock()
+				m.setReservationState(lr, coordinator.StateCompleted, "")
 			} else {
 				// Runner exited before taking a job.
 				m.deleteRunnerBestEffort(ctx, cs.pool.Runner.Scope(), runnerID)
 				m.putSlotBackoff(vmName, slotNum, 5*time.Minute)
-				m.mu.Lock()
-				lr.State = coordinator.StateFailed
-				lr.Error = "runner exited before taking a job"
-				lr.NeedsReport = true
-				m.mu.Unlock()
+				m.setReservationState(lr, coordinator.StateFailed, "runner exited before taking a job")
 			}
 			continue
 		}
@@ -372,14 +335,9 @@ func (m *Manager) checkProvisioningOnline(ctx context.Context, cs *coordPoolStat
 	if m.GH == nil || cs.runnerBlock != "" {
 		return
 	}
-	m.mu.Lock()
-	var prov []*localReservation
-	for _, lr := range m.reservations {
-		if lr.Pool == cs.pool.Name && !lr.Cancel && lr.State == coordinator.StateProvisioning && lr.RunnerID > 0 {
-			prov = append(prov, lr)
-		}
-	}
-	m.mu.Unlock()
+	prov := m.poolReservations(cs.pool.Name, func(lr *localReservation) bool {
+		return !lr.Cancel && lr.State == coordinator.StateProvisioning && lr.RunnerID > 0
+	})
 	if len(prov) == 0 {
 		return
 	}
@@ -493,12 +451,8 @@ func (m *Manager) buildPoolReport(cs *coordPoolState, verdict hostload.Verdict, 
 				inFlightVMs++
 				continue
 			}
-			slotStates := map[int]guest.Slot{}
-			for _, s := range vm.Guest.SlotStates {
-				slotStates[s.Number] = s
-			}
 			for slot := 1; slot <= pool.Slots; slot++ {
-				s := slotStates[slot]
+				s, _ := vm.Guest.Slot(slot)
 				bound := boundSlot[slotKey(vm.Name, slot)]
 				switch {
 				case s.Worker || runningSlot[slotKey(vm.Name, slot)]:
@@ -649,6 +603,22 @@ func (m *Manager) mergeCoordinatorReservations(remote []coordinator.AgentReserva
 	}
 }
 
+// teardownIdleSlot removes an idle runner from GitHub first (protecting any
+// job that just started if GitHub rejects deletion), then stops the guest slot
+// and clears it from views.
+func (m *Manager) teardownIdleSlot(ctx context.Context, scope string, views []VMView, vmName string, slotNum int, runnerID int64, what string) bool {
+	if err := m.deleteRunner(ctx, scope, runnerID); err != nil {
+		m.Log.Printf("%s: slot %d: cannot delete runner %d for %s (may have taken a job): %v", vmName, slotNum, runnerID, what, err)
+		return false
+	}
+	if _, err := m.Lima.Shell(ctx, vmName, nil, "sudo", guest.GuestPath, "slot-stop", strconv.Itoa(slotNum)); err != nil {
+		m.Log.Printf("%s: slot %d: cannot stop %s runner: %v", vmName, slotNum, what, err)
+		return false
+	}
+	clearViewSlot(views, vmName, slotNum)
+	return true
+}
+
 func (m *Manager) cleanupOrphanedCoordinatedListeners(ctx context.Context, states []*coordPoolState, remote []coordinator.AgentReservation) {
 	if m.GH == nil {
 		return
@@ -677,23 +647,9 @@ func (m *Manager) cleanupOrphanedCoordinatedListeners(ctx context.Context, state
 				if !s.Listener || s.Worker || s.RunnerID == 0 || ownedRunners[s.RunnerID] {
 					continue
 				}
-				// Unowned idle listener on a coordinated pool: remove from GitHub first;
-				// if GitHub refuses (e.g. 422 busy), leave it alone to protect the job.
-				err := m.GH.DeleteRunner(ctx, scope, s.RunnerID)
-				var apiErr *github.APIError
-				if errors.As(err, &apiErr) && apiErr.Status == 404 {
-					err = nil
+				if m.teardownIdleSlot(ctx, scope, cs.views, v.Name, s.Number, s.RunnerID, "unowned") {
+					m.Log.Printf("%s: slot %d: removed orphaned runner %d", v.Name, s.Number, s.RunnerID)
 				}
-				if err != nil {
-					m.Log.Printf("%s: slot %d: leaving unowned runner %d alone: %v", v.Name, s.Number, s.RunnerID, err)
-					continue
-				}
-				if _, serr := m.Lima.Shell(ctx, v.Name, nil, "sudo", guest.GuestPath, "slot-stop", strconv.Itoa(s.Number)); serr != nil {
-					m.Log.Printf("%s: slot %d: cannot stop orphaned runner: %v", v.Name, s.Number, serr)
-					continue
-				}
-				clearViewSlot(cs.views, v.Name, s.Number)
-				m.Log.Printf("%s: slot %d: removed orphaned runner %d", v.Name, s.Number, s.RunnerID)
 			}
 		}
 	}
@@ -704,14 +660,9 @@ func (m *Manager) processPoolCancellations(ctx context.Context, cs *coordPoolSta
 	for _, v := range cs.views {
 		byVM[v.Name] = v
 	}
-	m.mu.Lock()
-	var list []*localReservation
-	for _, lr := range m.reservations {
-		if lr.Pool == cs.pool.Name && lr.Cancel && lr.State != coordinator.UpdateCleaned {
-			list = append(list, lr)
-		}
-	}
-	m.mu.Unlock()
+	list := m.poolReservations(cs.pool.Name, func(lr *localReservation) bool {
+		return lr.Cancel && lr.State != coordinator.UpdateCleaned
+	})
 
 	scope := cs.pool.Runner.Scope()
 	for _, lr := range list {
@@ -719,15 +670,8 @@ func (m *Manager) processPoolCancellations(ctx context.Context, cs *coordPoolSta
 		vmName, slotNum, runnerID, resID := lr.VM, lr.Slot, lr.RunnerID, lr.ID
 		m.mu.Unlock()
 
-		markCleaned := func() {
-			m.mu.Lock()
-			lr.State = coordinator.UpdateCleaned
-			lr.NeedsReport = true
-			m.mu.Unlock()
-		}
-
 		if vmName == "" || slotNum == 0 {
-			markCleaned()
+			m.setReservationState(lr, coordinator.UpdateCleaned, "")
 			continue
 		}
 		v, ok := byVM[vmName]
@@ -736,13 +680,13 @@ func (m *Manager) processPoolCancellations(ctx context.Context, cs *coordPoolSta
 		}
 		if !ok || v.Status != lima.StatusRunning {
 			m.deleteRunnerBestEffort(ctx, scope, runnerID)
-			markCleaned()
+			m.setReservationState(lr, coordinator.UpdateCleaned, "")
 			continue
 		}
-		sl, found := findSlot(v.Guest, slotNum)
+		sl, found := v.Guest.Slot(slotNum)
 		if !found || (runnerID > 0 && sl.RunnerID > 0 && sl.RunnerID != runnerID) {
 			m.deleteRunnerBestEffort(ctx, scope, runnerID)
-			markCleaned()
+			m.setReservationState(lr, coordinator.UpdateCleaned, "")
 			continue
 		}
 		if sl.Worker {
@@ -756,28 +700,14 @@ func (m *Manager) processPoolCancellations(ctx context.Context, cs *coordPoolSta
 			continue
 		}
 		if sl.Listener {
-			if runnerID > 0 && m.GH != nil {
-				err := m.GH.DeleteRunner(ctx, scope, runnerID)
-				var apiErr *github.APIError
-				if errors.As(err, &apiErr) && apiErr.Status == 404 {
-					err = nil
-				}
-				if err != nil {
-					// GitHub rejected deletion (e.g. 422 Runner is busy): protect the job.
-					m.Log.Printf("%s: slot %d: cannot delete runner %d for reservation %s (may have taken a job): %v", vmName, slotNum, runnerID, resID, err)
-					continue
-				}
-			}
-			if _, err := m.Lima.Shell(ctx, vmName, nil, "sudo", guest.GuestPath, "slot-stop", strconv.Itoa(slotNum)); err != nil {
-				m.Log.Printf("%s: slot %d: cannot stop cancelled runner: %v", vmName, slotNum, err)
+			if !m.teardownIdleSlot(ctx, scope, cs.views, vmName, slotNum, runnerID, "reservation "+resID) {
 				continue
 			}
-			clearViewSlot(cs.views, vmName, slotNum)
 			m.Log.Printf("%s: slot %d: cleaned up cancelled/expired reservation %s", vmName, slotNum, resID)
 		} else {
 			m.deleteRunnerBestEffort(ctx, scope, runnerID)
 		}
-		markCleaned()
+		m.setReservationState(lr, coordinator.UpdateCleaned, "")
 	}
 }
 
@@ -876,12 +806,8 @@ func (m *Manager) provisionPendingReservations(ctx context.Context, cs *coordPoo
 		if vm.InFlight || vm.Status != lima.StatusRunning || vm.Outdated || acted[vm.Name] || vm.Guest == nil || !vm.Guest.Ready {
 			continue
 		}
-		states := map[int]guest.Slot{}
-		for _, s := range vm.Guest.SlotStates {
-			states[s.Number] = s
-		}
 		for slot := 1; slot <= cs.pool.Slots; slot++ {
-			s := states[slot]
+			s, _ := vm.Guest.Slot(slot)
 			if s.Listener || s.Worker {
 				continue
 			}
@@ -906,11 +832,7 @@ func (m *Manager) provisionPendingReservations(ctx context.Context, cs *coordPoo
 	for _, lr := range pending {
 		if len(free) == 0 {
 			if !scalingInFlight && !cs.baseValid && m.baseInBackoff(cs.pool.Name) {
-				m.mu.Lock()
-				lr.State = coordinator.StateFailed
-				lr.Error = "base image build failed recently"
-				lr.NeedsReport = true
-				m.mu.Unlock()
+				m.setReservationState(lr, coordinator.StateFailed, "base image build failed recently")
 			}
 			continue
 		}
@@ -926,11 +848,7 @@ func (m *Manager) provisionPendingReservations(ctx context.Context, cs *coordPoo
 		if err != nil {
 			m.Log.Printf("%s: slot %d: reservation %s failed: %v", ref.VM, ref.Slot, resID, err)
 			m.putSlotBackoff(ref.VM, ref.Slot, 2*time.Minute)
-			m.mu.Lock()
-			lr.State = coordinator.StateFailed
-			lr.Error = err.Error()
-			lr.NeedsReport = true
-			m.mu.Unlock()
+			m.setReservationState(lr, coordinator.StateFailed, err.Error())
 			continue
 		}
 		m.mu.Lock()
@@ -947,14 +865,7 @@ func (m *Manager) provisionPendingReservations(ctx context.Context, cs *coordPoo
 }
 
 func (m *Manager) hasPendingReports() bool {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	for _, lr := range m.reservations {
-		if lr.NeedsReport {
-			return true
-		}
-	}
-	return false
+	return m.anyReservation(func(lr *localReservation) bool { return lr.NeedsReport })
 }
 
 func (m *Manager) countPendingOrCancel() int {
@@ -976,30 +887,13 @@ func (m *Manager) putSlotBackoff(vm string, slot int, d time.Duration) {
 }
 
 func (m *Manager) deleteRunnerBestEffort(ctx context.Context, scope string, runnerID int64) {
-	if runnerID == 0 || m.GH == nil {
-		return
-	}
-	err := m.GH.DeleteRunner(ctx, scope, runnerID)
-	var apiErr *github.APIError
-	if errors.As(err, &apiErr) && apiErr.Status == 404 {
-		return
-	}
-	if err != nil {
+	if err := m.deleteRunner(ctx, scope, runnerID); err != nil {
 		m.Log.Printf("cannot remove runner %d from %s: %v", runnerID, scope, err)
 	}
 }
 
 func slotKey(vm string, slot int) string {
 	return vm + "/" + strconv.Itoa(slot)
-}
-
-func findSlot(st *guest.Status, slot int) (guest.Slot, bool) {
-	for _, s := range st.SlotStates {
-		if s.Number == slot {
-			return s, true
-		}
-	}
-	return guest.Slot{}, false
 }
 
 func clearViewSlot(views []VMView, vmName string, slot int) {
@@ -1047,11 +941,14 @@ func poolServesRepo(pool *config.Pool, repo string) bool {
 // DrainCoordinator withdraws capacity before a graceful agent shutdown.
 // Keep the pools present so a restart can recover existing assignments.
 func (m *Manager) DrainCoordinator() {
-	if m.Coordinator == nil || len(m.lastReports) == 0 {
+	if m.Coordinator == nil {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
+	m.mu.Lock()
+	if len(m.lastReports) == 0 {
+		m.mu.Unlock()
+		return
+	}
 	req := coordinator.HeartbeatRequest{Host: m.Cfg.Host.Name}
 	for _, p := range m.lastReports {
 		p.AcceptingWork = false
@@ -1059,6 +956,9 @@ func (m *Manager) DrainCoordinator() {
 		p.Reservations = nil
 		req.Pools = append(req.Pools, p)
 	}
+	m.mu.Unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
 	if _, err := m.Coordinator.Heartbeat(ctx, req); err != nil {
 		m.Log.Printf("coordinator drain: %v", err)
 	}

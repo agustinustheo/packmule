@@ -159,12 +159,3 @@ func coordinatorFor(cfg *config.Config) *coordinator.Client {
 		Token:   coordinator.TokenSource(cfg.Coordinator.TokenEnv, cfg.Coordinator.TokenCommand),
 	}
 }
-
-func hasCoordinatedPools(cfg *config.Config) bool {
-	for i := range cfg.Pools {
-		if cfg.Pools[i].IsCoordinatedRunner() {
-			return true
-		}
-	}
-	return false
-}

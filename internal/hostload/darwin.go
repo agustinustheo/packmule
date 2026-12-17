@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os/exec"
 	"runtime"
+	"sync"
 )
 
 // System samples the real host.
@@ -21,33 +22,52 @@ func output(ctx context.Context, name string, args ...string) (string, error) {
 }
 
 // Sample measures CPU over one second, memory and user idle time.
-func (System) Sample(ctx context.Context, _ []int) (Load, error) {
+func (*System) Sample(ctx context.Context, _ []int) (Load, error) {
+	var (
+		topOut, psOut, vmOut, sysctlOut, ioregOut, pmsetOut string
+		topErr, psErr, vmErr, sysctlErr, ioregErr, pmsetErr error
+		wg                                                  sync.WaitGroup
+	)
+	run := func(out *string, err *error, name string, args ...string) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			*out, *err = output(ctx, name, args...)
+		}()
+	}
+	run(&topOut, &topErr, "top", "-l", "2", "-n", "0", "-s", "1")
+	run(&psOut, &psErr, "ps", "-A", "-o", "%cpu=,comm=")
+	run(&vmOut, &vmErr, "vm_stat")
+	run(&sysctlOut, &sysctlErr, "sysctl", "-n", "kern.memorystatus_vm_pressure_level")
+	run(&ioregOut, &ioregErr, "ioreg", "-c", "IOHIDSystem", "-d", "4")
+	run(&pmsetOut, &pmsetErr, "pmset", "-g", "assertions")
+	wg.Wait()
+
 	var l Load
-	out, err := output(ctx, "top", "-l", "2", "-n", "0", "-s", "1")
-	if err != nil {
+	if topErr != nil {
+		return l, topErr
+	}
+	var err error
+	if l.CPUPercent, err = parseTop(topOut); err != nil {
 		return l, err
 	}
-	if l.CPUPercent, err = parseTop(out); err != nil {
+	if psErr == nil {
+		l.VMCPUPercent = min(parseVMCPU(psOut, runtime.NumCPU()), l.CPUPercent)
+	}
+	if vmErr != nil {
+		return l, vmErr
+	}
+	if l.MemAvailable, err = parseVMStat(vmOut); err != nil {
 		return l, err
 	}
-	if ps, err := output(ctx, "ps", "-A", "-o", "%cpu=,comm="); err == nil {
-		l.VMCPUPercent = min(parseVMCPU(ps, runtime.NumCPU()), l.CPUPercent)
+	if sysctlErr == nil {
+		l.MemPressure = pressureLevel(sysctlOut)
 	}
-	vs, err := output(ctx, "vm_stat")
-	if err != nil {
-		return l, err
+	if ioregErr == nil {
+		l.UserIdle, l.IdleKnown = parseIdle(ioregOut)
 	}
-	if l.MemAvailable, err = parseVMStat(vs); err != nil {
-		return l, err
-	}
-	if lvl, err := output(ctx, "sysctl", "-n", "kern.memorystatus_vm_pressure_level"); err == nil {
-		l.MemPressure = pressureLevel(lvl)
-	}
-	if io, err := output(ctx, "ioreg", "-c", "IOHIDSystem", "-d", "4"); err == nil {
-		l.UserIdle, l.IdleKnown = parseIdle(io)
-	}
-	if as, err := output(ctx, "pmset", "-g", "assertions"); err == nil {
-		l.DisplayAwake = parseDisplayAwake(as)
+	if pmsetErr == nil {
+		l.DisplayAwake = parseDisplayAwake(pmsetOut)
 	}
 	return l, nil
 }
