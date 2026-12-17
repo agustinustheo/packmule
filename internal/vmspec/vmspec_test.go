@@ -134,7 +134,7 @@ func TestProvisionScript(t *testing.T) {
 	if strings.Count(noDocker, "hidepid=invisible") != 2 {
 		t.Error("a runner pool without Docker must hide the processes of other slots, in fstab and on each boot")
 	}
-	for name, script := range map[string]string{"build": build, "runner": runner} {
+	for name, script := range map[string]string{"build": build, "runner": runner, "runner-nodocker": noDocker} {
 		f := filepath.Join(t.TempDir(), name+".sh")
 		os.WriteFile(f, []byte(script), 0o600)
 		if out, err := exec.Command("bash", "-n", f).CombinedOutput(); err != nil {
