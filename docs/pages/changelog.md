@@ -9,9 +9,9 @@ User-visible changes in each packmule release, newest first.
 ## Unreleased (main)
 
 - **Coordinated pools say why memory holds slots back.** When VMs do not fit in memory, the pool's `reason` in the coordinator's `/v1/status` names the limit with the numbers, such as `not enough memory for another 10GiB VM: host.reserve_memory 6GiB, 12GiB available`, while the pool still takes work. The coordinator's 409 `full` reply to a reservation now adds the reasons of the pools that serve the repository and labels but have no room, as in `no available runner capacity for requested repository and labels: host1/ci: not enough memory for ...`. The status code and the `full` code do not change.
-
 - **`disk_io.priority` is not a limit against other services.** The v0.5.0 notes overstated it. With BFQ the disk is shared between cgroups by weight first, and the priority only orders the processes inside one cgroup: the VMs and the agent, in the agent's systemd user unit under `user@UID.service`. System services compete with the whole `user@UID.service` by its weight, so the `disk_io` caps are what protect them. [When the host is busy](busy-host.md), "A slow disk", now says so.
 - **`packmule doctor` checks the disk weight on Linux.** With `priority: low` or `idle` on a BFQ disk, doctor warns when the weight of `user@UID.service` (or of the agent's system service) is 100 or more, and prints `sudo systemctl set-property user@UID.service IOWeight=10`. That lowers every program of that user, so use it where that user only runs packmule.
+- **`packmule doctor` over SSH on a Mac says why it fails.** When the Lima or GitHub check fails in an SSH session on macOS, doctor adds a hint: the SSH shell's PATH and locked login keychain differ from the agent's, which uses the PATH from its launchd job and runs `gh auth token` in the login session. Run doctor in a login session, or run `security unlock-keychain` and set PATH as in the agent's plist first. The checks still fail.
 
 ## v0.5.0
 

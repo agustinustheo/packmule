@@ -149,6 +149,15 @@ func (a *app) cmdDoctor(ctx context.Context, args []string) (int, error) {
 
 	cfg, cfgErr := a.load()
 	add(cfgErr == nil, "config %s: %s", a.configPath, errText(cfgErr, "valid"))
+	// A check that fails because doctor runs over SSH on a Mac gets the
+	// hint once, after the first such failure.
+	hint := sshHint(runtime.GOOS, os.Getenv, cfg)
+	sshFailed := func() {
+		if hint != "" {
+			warn("%s", hint)
+			hint = ""
+		}
+	}
 	lc := &lima.Limactl{Path: "limactl"}
 	if cfg != nil {
 		lc = limactlFor(cfg, io.Discard)
@@ -157,6 +166,7 @@ func (a *app) cmdDoctor(ctx context.Context, args []string) (int, error) {
 	switch {
 	case err != nil:
 		add(false, "Lima: %v", err)
+		sshFailed()
 	case lima.MajorVersion(ver) < 2:
 		add(false, "Lima: version %s is too old. packmule needs Lima 2.0 or newer", ver)
 	default:
@@ -255,6 +265,7 @@ func (a *app) cmdDoctor(ctx context.Context, args []string) (int, error) {
 				r, err := gh.Repo(ctx, repo)
 				if err != nil {
 					add(false, "pool %s: cannot read %s from GitHub: %v", p.Name, repo, err)
+					sshFailed()
 					continue
 				}
 				if !r.Private && !p.Runner.AllowPublicRepos {
@@ -265,6 +276,7 @@ func (a *app) cmdDoctor(ctx context.Context, args []string) (int, error) {
 			}
 			if _, err := gh.ListRunners(ctx, p.Runner.Scope()); err != nil {
 				add(false, "pool %s: cannot list runners of %s. The token needs admin rights on the repository or organization: %v", p.Name, p.Runner.Scope(), err)
+				sshFailed()
 			} else {
 				add(true, "pool %s: the token may manage runners of %s", p.Name, p.Runner.Scope())
 			}
@@ -282,6 +294,24 @@ func (a *app) cmdDoctor(ctx context.Context, args []string) (int, error) {
 		}
 	}
 	return a.printChecks(checks)
+}
+
+// sshHint says why the Lima and GitHub checks can fail over SSH on a Mac,
+// though the agent works: a non-login SSH shell has a short PATH, without
+// Homebrew, and the login keychain that gh keeps its token in is locked. The
+// agent's launchd job sets PATH and runs in the login session.
+func sshHint(goos string, getenv func(string) string, cfg *config.Config) string {
+	if goos != "darwin" || (getenv("SSH_CONNECTION") == "" && getenv("SSH_TTY") == "") {
+		return ""
+	}
+	tokenCmd := "gh auth token"
+	if cfg != nil && len(cfg.GitHub.TokenCommand) > 0 {
+		tokenCmd = strings.Join(cfg.GitHub.TokenCommand, " ")
+	}
+	return "this is an SSH session: its PATH and locked login keychain differ from the agent's. " +
+		"The agent uses the PATH from its launchd job (~/Library/LaunchAgents/run.packmule.agent.plist) " +
+		"and runs `" + tokenCmd + "` in the login session, where the keychain is unlocked. " +
+		"Run doctor in a login session on the Mac, or run `security unlock-keychain` and set PATH as in that plist first"
 }
 
 // memoryChecks warns when packmule's VMs, the other VMs of the host and the
