@@ -545,7 +545,9 @@ func (m *Manager) buildPoolReport(cs *coordPoolState, includeUpdates bool) (coor
 		}
 		fit := min(cold, room)
 		unavailableSlots += (cold - fit) * limit
-		if cs.memLeft != nil {
+		// A pool that takes no work offers nothing: it leaves the memory to
+		// the next pools.
+		if cs.memLeft != nil && verdict.Allow && cs.runnerBlock == "" {
 			*cs.memLeft -= int64(fit) * int64(pool.Memory)
 		}
 	}
@@ -789,6 +791,15 @@ func (m *Manager) validatePendingReservations(cs *coordPoolState, verdict hostlo
 				noMem = ""
 			}
 		}
+		// A create is in flight before Lima lists its VM, while the base
+		// image builds.
+		m.mu.Lock()
+		for name, a := range m.inflight {
+			if p, _, ok := vmspec.ParseVMName(name); ok && p == cs.pool.Name && a != "stop" && a != "delete" {
+				noMem = ""
+			}
+		}
+		m.mu.Unlock()
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()

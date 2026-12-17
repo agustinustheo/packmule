@@ -204,3 +204,54 @@ func TestPendingReservationFailsWhenNoVMFitsInMemory(t *testing.T) {
 		t.Fatalf("no VM runs and none fits: want the reservation failed, got %s %q", lr.State, lr.Error)
 	}
 }
+
+func TestBaseBuildCoversOneCreateOnly(t *testing.T) {
+	m, _, _, _ := newManager(t, memYAML)
+	m.init()
+	m.inflight = map[string]string{"packmule-build-1": "create", "packmule-build-2": "create"}
+	base := lima.Instance{Name: vmspec.BaseName("build"), Status: lima.StatusRunning, Memory: int64(4 * config.GiB)}
+	running, starting, _ := m.vmMemory([]lima.Instance{base})
+	if running != int64(4*config.GiB) || starting != int64(4*config.GiB) {
+		t.Fatalf("the base VM stands for one create, the other still counts: running %d, starting %d", running, starting)
+	}
+}
+
+func TestPendingReservationWaitsForItsOwnCreate(t *testing.T) {
+	h := newCoordHarness(t)
+	m, _, _, _ := newCoordinatedManager(t, h, coordinatedYAML(h.agent.BaseURL))
+	pass(t, m)
+	pool := runnerPool(0, 1, 1)
+	pool.Memory = 4 * config.GiB
+	cs := &coordPoolState{pool: pool, verdict: allow, baseValid: true}
+	m.mu.Lock()
+	m.mem = memBudget{limited: true, left: 0, why: "test"}
+	m.inflight["packmule-ci-1"] = "create" // the base image builds; Lima lists no packmule-ci-1 yet
+	lr := &localReservation{ID: "r1", Pool: "ci", Repo: "acme/app", Labels: pool.Runner.Labels, State: coordinator.StatePending}
+	m.reservations["r1"] = lr
+	m.mu.Unlock()
+	m.validatePendingReservations(cs, allow)
+	if lr.State != coordinator.StatePending {
+		t.Fatalf("its VM is being made: the reservation waits, got %s %q", lr.State, lr.Error)
+	}
+}
+
+func TestBlockedPoolLeavesTheMemoryToOthers(t *testing.T) {
+	h := newCoordHarness(t)
+	m, _, _, _ := newCoordinatedManager(t, h, coordinatedYAML(h.agent.BaseURL))
+	pass(t, m)
+	pool := func(name string) config.Pool {
+		p := runnerPool(0, 1, 1)
+		p.Name, p.Memory = name, 4*config.GiB
+		return p
+	}
+	a := &coordPoolState{pool: pool("a"), verdict: allow, baseValid: true, runnerBlock: "token cannot register runners"}
+	b := &coordPoolState{pool: pool("b"), verdict: allow, baseValid: true}
+	m.mu.Lock()
+	m.mem = memBudget{limited: true, left: int64(4 * config.GiB)}
+	m.mu.Unlock()
+	m.shareMem([]*coordPoolState{a, b})
+	m.buildPoolReport(a, false)
+	if rb, _ := m.buildPoolReport(b, false); rb.UnavailableSlots != 0 {
+		t.Fatalf("pool a takes no work, so pool b gets the memory: got %+v", rb)
+	}
+}

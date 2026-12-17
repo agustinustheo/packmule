@@ -64,9 +64,10 @@ func (m *Manager) vmMemory(insts []lima.Instance) (running, starting, unused int
 		if listed[name] || (a != "create" && a != "recycle") {
 			continue
 		}
-		// A create first builds the pool's base image: while that runs, it
-		// is the base VM's memory, counted above.
+		// A create first builds the pool's base image: while that runs, one
+		// create's memory is the base VM's, counted above.
 		if pool, _, ok := vmspec.ParseVMName(name); ok && baseRuns[pool] {
+			baseRuns[pool] = false
 			continue
 		}
 		starting += m.poolMemory(name)
