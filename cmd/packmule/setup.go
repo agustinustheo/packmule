@@ -220,11 +220,13 @@ func (a *app) cmdDoctor(ctx context.Context, args []string) (int, error) {
 	// take their memory out of what is available.
 	var need config.Size
 	for _, p := range cfg.Pools {
-		for n := 1; n <= max(p.VMs.Min, 1); n++ {
-			if !running[vmspec.VMName(p.Name, n)] {
-				need += p.Memory
+		runs := 0
+		for n := 1; n <= p.VMs.Max; n++ {
+			if running[vmspec.VMName(p.Name, n)] {
+				runs++
 			}
 		}
+		need += p.Memory * config.Size(max(0, p.VMs.Min-runs))
 	}
 	if need > 0 && load.MemAvailable > 0 && int64(need+cfg.Host.ReserveMemory) > load.MemAvailable {
 		warn("memory: the minimum VMs that do not run yet ask for %s and the reserve is %s, but %s is available now: some of them will wait", need, cfg.Host.ReserveMemory, config.Size(load.MemAvailable))

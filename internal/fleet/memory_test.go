@@ -245,3 +245,27 @@ func TestBootingVZVMCountsAsStarting(t *testing.T) {
 		t.Fatalf("a vz VM that boots has a process but unknown memory use: want it starting, got %d", starting)
 	}
 }
+
+func TestPendingReservationFailsWhenTheRunningVMsAreFull(t *testing.T) {
+	h := newCoordHarness(t)
+	m, _, _, _ := newCoordinatedManager(t, h, coordinatedYAML(h.agent.BaseURL))
+	pass(t, m)
+	pool := runnerPool(0, 2, 1)
+	pool.Memory = 4 * config.GiB
+	cs := &coordPoolState{pool: pool, views: []VMView{runnerVM(1, "busy")}, verdict: allow, baseValid: true}
+	m.mu.Lock()
+	m.mem = memBudget{limited: true, left: 0, why: "not enough memory for another VM"}
+	lr := &localReservation{ID: "r1", Pool: "ci", Repo: "acme/app", Labels: pool.Runner.Labels, State: coordinator.StatePending}
+	m.reservations["r1"] = lr
+	m.mu.Unlock()
+	m.validatePendingReservations(cs, allow)
+	if lr.State != coordinator.StateFailed {
+		t.Fatalf("the only VM is busy and no VM fits: want the reservation failed, got %s", lr.State)
+	}
+	lr.State = coordinator.StatePending
+	cs.views = []VMView{runnerVM(1, "empty")}
+	m.validatePendingReservations(cs, allow)
+	if lr.State != coordinator.StatePending {
+		t.Fatalf("a running VM has a free slot: want the reservation pending, got %s", lr.State)
+	}
+}

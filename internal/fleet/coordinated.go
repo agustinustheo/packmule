@@ -765,17 +765,24 @@ func (m *Manager) validatePendingReservations(cs *coordPoolState, verdict hostlo
 	noMem := ""
 	if room, limited, why := m.memRoom(&cs.pool); limited && room == 0 {
 		noMem = why
+		// A VM that starts, or a running one with a slot left, can still
+		// take the job.
 		for _, v := range cs.views {
-			if (v.Status == lima.StatusRunning || v.InFlight) && !v.Leaving {
+			if v.Leaving {
+				continue
+			}
+			if v.InFlight || (v.Status == lima.StatusRunning && (v.Guest == nil || !v.Guest.Ready || v.Guest.Busy() < activeSlots(&cs.pool, verdict))) {
 				noMem = ""
 			}
 		}
 		// A create is in flight before Lima lists its VM, while the base
-		// image builds.
+		// image builds; one that ended after the list still counts.
 		m.mu.Lock()
-		for name, a := range m.inflight {
-			if p, _, ok := vmspec.ParseVMName(name); ok && p == cs.pool.Name && a != "stop" && a != "delete" {
-				noMem = ""
+		for _, inflight := range []map[string]string{m.inflight, m.listedInflight} {
+			for name, a := range inflight {
+				if p, _, ok := vmspec.ParseVMName(name); ok && p == cs.pool.Name && a != "stop" && a != "delete" {
+					noMem = ""
+				}
 			}
 		}
 		m.mu.Unlock()
