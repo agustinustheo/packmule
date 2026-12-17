@@ -28,8 +28,8 @@ import (
 )
 
 type fakeSlot struct {
-	listener, worker, used, ran, clean bool
-	runnerID                           int64
+	listener, worker, used, ran, clean, locked bool
+	runnerID                                   int64
 }
 
 type fakeVM struct {
@@ -260,7 +260,7 @@ func (f *fakeLima) Shell(ctx context.Context, name string, stdin io.Reader, args
 				if s == nil {
 					s = &fakeSlot{}
 				}
-				fmt.Fprintf(&b, "slot=%d listener=%s worker=%s used=%s ran=%s clean=%s runner_id=%d started=0\n", i, b01(s.listener), b01(s.worker), b01(s.used), b01(s.ran), b01(s.clean), s.runnerID)
+				fmt.Fprintf(&b, "slot=%d listener=%s worker=%s used=%s ran=%s clean=%s locked=%s runner_id=%d started=0\n", i, b01(s.listener), b01(s.worker), b01(s.used), b01(s.ran), b01(s.clean), b01(s.locked), s.runnerID)
 			}
 		}
 		return []byte(b.String()), nil

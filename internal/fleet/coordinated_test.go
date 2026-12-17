@@ -692,6 +692,19 @@ func TestCoordinatedSlotCleanAfterJob(t *testing.T) {
 	m.mu.Lock()
 	delete(m.cleaning, "packmule-ci-1")
 	m.mu.Unlock()
+	// A clean that this agent did not start, as after a restart, shows in
+	// the guest status: the slot is neither started nor cleaned again.
+	fl.mu.Lock()
+	fl.vms["packmule-ci-1"].slots[1].locked = true
+	fl.mu.Unlock()
+	fl.calls = nil
+	pass(t, m)
+	if len(fl.calls) != 0 {
+		t.Fatalf("a locked slot: want no slot-start or slot-clean, calls=%v", fl.calls)
+	}
+	fl.mu.Lock()
+	fl.vms["packmule-ci-1"].slots[1].locked = false
+	fl.mu.Unlock()
 	fl.mu.Lock()
 	fl.vms["packmule-ci-1"].slots[2] = &fakeSlot{clean: true}
 	fl.mu.Unlock()

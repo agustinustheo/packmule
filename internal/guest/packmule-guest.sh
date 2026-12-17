@@ -64,7 +64,7 @@ cmd_status() {
     printf 'jobs=%s\n' "$(builder_jobs)"
     return 0
   fi
-  local slot user listener worker used ran clean runner_id started puser pargs stamp
+  local slot user listener worker used ran clean locked runner_id started puser pargs stamp
   local -A listeners=() workers=()
   while read -r puser pargs; do
     case $puser in
@@ -79,14 +79,18 @@ cmd_status() {
     user=runner$slot
     listener=${listeners[$user]:-0}
     worker=${workers[$user]:-0}
-    used=0 ran=0 clean=0
+    used=0 ran=0 clean=0 locked=0
     [[ -f $lib/slot-$slot.used ]] && used=1
     slot_clean "$slot" "$stamp" && clean=1
+    # A slot-clean that runs now, maybe one that a restarted agent started.
+    if [[ -e $lib/locks/slot-$slot ]] && ! flock -n "$lib/locks/slot-$slot" true 2>/dev/null; then
+      locked=1
+    fi
     grep -q 'Running job:' "/home/$user/runner.log" 2>/dev/null && ran=1
     runner_id=$(tr -dc '0-9' < "$lib/slot-$slot.runner-id" 2>/dev/null || true)
     started=$(tr -dc '0-9' < "$lib/slot-$slot.started" 2>/dev/null || true)
-    printf 'slot=%s listener=%s worker=%s used=%s ran=%s clean=%s runner_id=%s started=%s\n' \
-      "$slot" "$listener" "$worker" "$used" "$ran" "$clean" "${runner_id:-0}" "${started:-0}"
+    printf 'slot=%s listener=%s worker=%s used=%s ran=%s clean=%s locked=%s runner_id=%s started=%s\n' \
+      "$slot" "$listener" "$worker" "$used" "$ran" "$clean" "$locked" "${runner_id:-0}" "${started:-0}"
   done
 }
 

@@ -908,7 +908,7 @@ func (m *Manager) provisionPendingReservations(ctx context.Context, cs *coordPoo
 				continue
 			}
 			m.mu.Lock()
-			cleaning := m.cleaning[vm.Name] == slot
+			cleaning := m.cleaning[vm.Name] == slot || s.Locked
 			m.mu.Unlock()
 			if cleaning {
 				// slot-start would wait for the clean inside this pass, and
@@ -998,7 +998,7 @@ func (m *Manager) cleanSlots(ctx context.Context, cs *coordPoolState, acted map[
 		}
 		var dirty []int
 		for _, s := range vm.Guest.SlotStates {
-			if s.Number <= activeSlots(&cs.pool, cs.verdict) && !s.Listener && !s.Worker && !s.Clean && !bound[slotKey(vm.Name, s.Number)] && !m.inBackoff(vm.Name, s.Number) {
+			if s.Number <= activeSlots(&cs.pool, cs.verdict) && !s.Listener && !s.Worker && !s.Clean && !s.Locked && !bound[slotKey(vm.Name, s.Number)] && !m.inBackoff(vm.Name, s.Number) {
 				dirty = append(dirty, s.Number)
 			}
 		}
@@ -1026,7 +1026,11 @@ func (m *Manager) cleanSlots(ctx context.Context, cs *coordPoolState, acted map[
 				// A reservation that waited for this slot takes it now.
 				m.signalWake()
 			}()
-			if _, err := m.Lima.Shell(ctx, name, nil, "sudo", guest.GuestPath, "slot-clean", strconv.Itoa(slot)); err != nil {
+			start := time.Now()
+			_, err := m.Lima.Shell(ctx, name, nil, "sudo", guest.GuestPath, "slot-clean", strconv.Itoa(slot))
+			if err == nil {
+				m.Log.Printf("%s: slot %d: cleaned for the next job in %s", name, slot, time.Since(start).Round(time.Second))
+			} else {
 				// slot-start still wipes the slot itself: the slot stays
 				// available, only the next clean waits.
 				m.Log.Printf("%s: slot %d: cannot clean the slot for the next job: %v", name, slot, err)

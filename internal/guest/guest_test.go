@@ -13,7 +13,7 @@ import (
 func TestParseRunnerStatus(t *testing.T) {
 	out := []byte(`kind=runner slots=2 paused=0 ready=1 runner_version=2.330.0 version=abc settings=def
 slot=1 listener=1 worker=1 used=1 ran=1 runner_id=42 started=1700000000
-slot=2 listener=0 worker=0 used=0 ran=0 clean=1 runner_id=0 started=0
+slot=2 listener=0 worker=0 used=0 ran=0 clean=1 locked=1 runner_id=0 started=0
 `)
 	st, err := ParseStatus(out)
 	if err != nil {
@@ -22,7 +22,7 @@ slot=2 listener=0 worker=0 used=0 ran=0 clean=1 runner_id=0 started=0
 	if st.Kind != "runner" || st.Slots != 2 || !st.Ready || st.Paused || st.RunnerVersion != "2.330.0" || st.Version != "abc" || st.Settings != "def" {
 		t.Fatalf("header: %+v", st)
 	}
-	if len(st.SlotStates) != 2 || st.SlotStates[0].RunnerID != 42 || !st.SlotStates[0].Worker || !st.SlotStates[0].Ran || st.SlotStates[0].Clean || st.SlotStates[1].Listener || !st.SlotStates[1].Clean {
+	if len(st.SlotStates) != 2 || st.SlotStates[0].RunnerID != 42 || !st.SlotStates[0].Worker || !st.SlotStates[0].Ran || st.SlotStates[0].Clean || st.SlotStates[1].Listener || !st.SlotStates[1].Clean || !st.SlotStates[1].Locked {
 		t.Fatalf("slots: %+v", st.SlotStates)
 	}
 	if st.Busy() != 1 {
@@ -187,6 +187,8 @@ func TestSlotCleanStamp(t *testing.T) {
 		out, err := exec.Command("bash", "-c", `eval "$(sed '/^case \${1:-} in/,$d' "$1")"
 lock_slot() { :; }
 has_proc() { return 1; }
+pkill() { :; }
+id() { return 1; }
 prepare_slot() { rm -rf "${homes:?}/$1"; mkdir -p "$homes/$1/actions-runner"; printf 'prepared %s\n' "$1"; }
 `+cmd, "_", script).CombinedOutput()
 		if err != nil {
@@ -305,7 +307,17 @@ func TestLockSlot(t *testing.T) {
 	}
 	dir := t.TempDir()
 	script := filepath.Join(dir, "packmule-guest")
-	os.WriteFile(script, []byte(strings.ReplaceAll(GuestScript(), "lib=/var/lib/packmule", "lib="+dir)), 0o700)
+	os.WriteFile(filepath.Join(dir, "kind"), []byte("runner\n"), 0o600)
+	s := strings.ReplaceAll(GuestScript(), "lib=/var/lib/packmule", "lib="+dir)
+	os.WriteFile(script, []byte(strings.ReplaceAll(s, "etc=/etc/packmule", "etc="+dir)), 0o700)
+	status := func() string {
+		t.Helper()
+		out, err := exec.Command("bash", script, "status").CombinedOutput()
+		if err != nil {
+			t.Fatalf("status: %v\n%s", err, out)
+		}
+		return string(out)
+	}
 	lock := func(hold string) *exec.Cmd {
 		return exec.Command("bash", "-c", `eval "$(sed '/^case \${1:-} in/,$d' "$1")"; lock_slot 1 1 && `+hold, "_", script)
 	}
@@ -321,6 +333,15 @@ func TestLockSlot(t *testing.T) {
 	}
 	if got, err := lock("echo second").CombinedOutput(); err == nil || !strings.Contains(string(got), "still locked") {
 		t.Fatalf("a second lock of the slot must give up: %v\n%s", err, got)
+	}
+	// status tells the host, also one that restarted, that the slot is held.
+	if got := status(); !strings.Contains(got, "slot=1 ") || !strings.Contains(got, " locked=1 ") {
+		t.Fatalf("status while the slot is locked: %s", got)
+	}
+	holder.Process.Kill()
+	holder.Wait()
+	if got := status(); !strings.Contains(got, " locked=0 ") {
+		t.Fatalf("status once the lock is free: %s", got)
 	}
 	fi, err := os.Stat(filepath.Join(dir, "locks"))
 	if err != nil || fi.Mode().Perm() != 0o700 {
