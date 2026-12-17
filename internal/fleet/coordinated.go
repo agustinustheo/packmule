@@ -462,7 +462,9 @@ func (m *Manager) buildPoolReport(cs *coordPoolState, includeUpdates bool) (coor
 				bound := boundSlot[slotKey(vm.Name, slot)]
 				if slot > limit {
 					// Above slots_when_active, a job that still runs
-					// finishes outside the reported slots.
+					// finishes outside the reported slots. A reservation
+					// bound here that has not started yet still counts in
+					// the coordinator's held count until it starts.
 					continue
 				}
 				switch {
