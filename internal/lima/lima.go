@@ -225,15 +225,29 @@ func (l *Limactl) tryLock(lockName, busyMsg string) (*state.Lock, error) {
 	if err != nil {
 		return nil, err
 	}
-	lock, ok, err := store.TryLock(lockName)
-	if err != nil {
-		return nil, err
+	// Store.Locked, as in packmule status or the agent's memory reason,
+	// holds a shared lock for a moment: try again before saying another
+	// command holds it.
+	for try := 0; ; try++ {
+		lock, ok, err := store.TryLock(lockName)
+		if err != nil {
+			return nil, err
+		}
+		if ok {
+			return lock, nil
+		}
+		if try == lockTries-1 {
+			return nil, errors.New(busyMsg)
+		}
+		time.Sleep(lockRetry)
 	}
-	if !ok {
-		return nil, errors.New(busyMsg)
-	}
-	return lock, nil
 }
+
+// lockTries and lockRetry bound how long tryLock waits for a probe to end.
+const (
+	lockTries = 5
+	lockRetry = 20 * time.Millisecond
+)
 
 // Clone copies a stopped instance. Sets are yq expressions applied to the copy.
 func (l *Limactl) Clone(ctx context.Context, from, to string, sets []string) error {
