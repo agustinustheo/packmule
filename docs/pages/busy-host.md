@@ -140,7 +140,7 @@ host:
   where they differ.
 
   - A system service (under `system.slice`) competes with `user.slice`, so
-    `priority` does not help against it. `sudo systemctl set-property
+    where the io controller is on, `priority` does not help against it. `sudo systemctl set-property
     user.slice IOWeight=10` does, but it lowers every logged-in user's
     programs, a desktop session too.
   - Another user unit of the same user, such as an app that runs as a

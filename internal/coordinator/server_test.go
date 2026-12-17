@@ -571,4 +571,17 @@ func TestFullReplyNamesWhyMatchingPoolsHaveNoRoom(t *testing.T) {
 	if !errors.As(err, &ae) || strings.Count(ae.Message, "acme") != 0 || strings.Count(ae.Message, "/ci: ") != maxFullReasons || !strings.HasSuffix(ae.Message, "; and 3 more") {
 		t.Fatalf("message = %q; want %d reasons and \"and 3 more\"", ae.Message, maxFullReasons)
 	}
+
+	// A warm-only request skips a pool with cold room but no warm slot: that
+	// pool has room, so its reason is not why the reply is full.
+	if _, err := agent.Heartbeat(ctx, HeartbeatRequest{Host: "aaa-warm", Pools: []PoolReport{{
+		Pool: "ci", Scope: "repos/acme/app", Repos: []string{"acme/app"}, Labels: []string{"self-hosted", "packmule"},
+		AcceptingWork: true, Reason: "memory for 1 of 2 more 10GiB VMs", MaxVMs: 2, SlotsPerVM: 1, UnavailableSlots: 1,
+	}}}); err != nil {
+		t.Fatal(err)
+	}
+	_, _, err = router.Reserve(ctx, ReserveRequest{IdempotencyKey: "k3", Repo: "acme/app", Labels: []string{"packmule"}, WarmOnly: true})
+	if !errors.As(err, &ae) || strings.Contains(ae.Message, "aaa-warm") {
+		t.Fatalf("warm-only reply = %v; want 409 without the pool that has cold room", err)
+	}
 }
