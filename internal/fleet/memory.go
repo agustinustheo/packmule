@@ -23,6 +23,9 @@ type memBudget struct {
 	// available; taken is what packmule VMs have (maxVM) or will still take
 	// (reserve), new starts and creates of this pass included.
 	maxVM, avail, taken int64
+	// building names the pools whose base image VM runs: a base VM runs
+	// only while it is built, and holds a VM's memory until then.
+	building []string
 }
 
 // vmMemory returns the memory of the packmule VMs whose QEMU or VM process
@@ -134,6 +137,13 @@ func (m *Manager) newMemBudget(load hostload.Load, loadOK bool, insts []lima.Ins
 				maxVM: max, taken: running + starting}
 		}
 	}
+	if b.limited {
+		for _, in := range insts {
+			if pool, ok := strings.CutSuffix(strings.TrimPrefix(in.Name, vmspec.Prefix), "-base"); ok && in.Status == lima.StatusRunning {
+				b.building = append(b.building, pool)
+			}
+		}
+	}
 	return b
 }
 
@@ -151,17 +161,26 @@ func (m *Manager) memRoom(pool *config.Pool) (room int, limited bool, why string
 }
 
 // memReason is memRoom's why with the numbers of this pass, for the
-// coordinator, which shows it once per heartbeat instead of logging it.
-func (m *Manager) memReason(pool *config.Pool) string {
+// coordinator, which shows it once per heartbeat instead of logging it. room
+// of the want more VMs of the pool fit.
+func (m *Manager) memReason(pool *config.Pool, room, want int) string {
 	m.mu.Lock()
 	b := m.mem
 	m.mu.Unlock()
+	var live string
 	if b.maxVM > 0 {
-		return fmt.Sprintf("not enough memory for another %s VM: host.max_vm_memory %s, packmule VMs have %s", pool.Memory, config.Size(b.maxVM), config.Size(b.taken))
+		live = fmt.Sprintf("host.max_vm_memory %s, packmule VMs have %s", config.Size(b.maxVM), config.Size(b.taken))
+	} else {
+		live = fmt.Sprintf("host.reserve_memory %s, %s available", m.Cfg.Host.ReserveMemory, config.Size(b.avail))
+		if b.taken > 0 {
+			live += fmt.Sprintf(", of which packmule VMs will still take %s", config.Size(b.taken))
+		}
 	}
-	live := fmt.Sprintf("host.reserve_memory %s, %s available", m.Cfg.Host.ReserveMemory, config.Size(b.avail))
-	if b.taken > 0 {
-		live += fmt.Sprintf(", of which packmule VMs will still take %s", config.Size(b.taken))
+	for _, p := range b.building {
+		live += fmt.Sprintf("; the base image of pool %s is being built", p)
+	}
+	if room > 0 {
+		return fmt.Sprintf("memory for %d of %d more %s VMs: %s", room, want, pool.Memory, live)
 	}
 	return fmt.Sprintf("not enough memory for another %s VM: %s", pool.Memory, live)
 }

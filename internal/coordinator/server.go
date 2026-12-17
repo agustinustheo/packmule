@@ -451,7 +451,7 @@ func (s *Server) applyAgentUpdateLocked(res *reservation, u ReservationUpdate, n
 	}
 }
 
-// maxFullReasons bounds the reasons in a "full" reply, which routers log.
+// maxFullReasons bounds the reasons in a "full" reply, which routers may log.
 const maxFullReasons = 5
 
 func (s *Server) handleReserve(w http.ResponseWriter, r *http.Request) {
@@ -531,7 +531,10 @@ func (s *Server) handleReserve(w http.ResponseWriter, r *http.Request) {
 		inFlight      int
 	}
 	var cands []candidate
-	// reasons say why pools that serve the repo and labels have no room.
+	// reasons say why pools that serve the repo and labels and take work
+	// have no room, such as memory. Routers see them, so the reasons of
+	// pools that do not take work, which can quote a failed token command,
+	// stay in /v1/status, behind the agent token.
 	var reasons []string
 	counts := s.slotCountsLocked()
 	for _, h := range s.hosts {
@@ -549,7 +552,7 @@ func (s *Server) handleReserve(w http.ResponseWriter, r *http.Request) {
 			if !pe.report.AcceptingWork || avail <= 0 || (req.WarmOnly && warmAvail == 0) {
 				// A pool with cold room that a warm-only request skips has
 				// no reason to give.
-				if pe.report.Reason != "" && (!pe.report.AcceptingWork || avail <= 0) {
+				if pe.report.Reason != "" && pe.report.AcceptingWork && avail <= 0 {
 					reasons = append(reasons, h.host+"/"+pe.report.Pool+": "+pe.report.Reason)
 				}
 				continue

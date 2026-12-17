@@ -527,6 +527,12 @@ func TestFullReplyNamesWhyMatchingPoolsHaveNoRoom(t *testing.T) {
 			Pool: "other", Scope: "repos/acme/other", Repos: []string{"acme/other"}, Labels: []string{"self-hosted", "packmule"},
 			AcceptingWork: false, Reason: "pool scaled to 0", SlotsPerVM: 1,
 		}}},
+		// A pool that does not take work keeps its reason, which can quote
+		// a failed token command, out of the reply to routers.
+		{Host: "host3", Pools: []PoolReport{{
+			Pool: "ci", Scope: "repos/acme/app", Repos: []string{"acme/app"}, Labels: []string{"self-hosted", "packmule"},
+			AcceptingWork: false, Reason: "no GitHub token: op read SECRET failed", SlotsPerVM: 1,
+		}}},
 	} {
 		if _, err := agent.Heartbeat(ctx, hb); err != nil {
 			t.Fatal(err)
@@ -555,7 +561,7 @@ func TestFullReplyNamesWhyMatchingPoolsHaveNoRoom(t *testing.T) {
 	for i := 0; i < maxFullReasons+2; i++ {
 		hb := HeartbeatRequest{Host: fmt.Sprintf("more%d", i), Pools: []PoolReport{{
 			Pool: "ci", Scope: "repos/acme/app", Repos: []string{"acme/app"}, Labels: []string{"self-hosted", "packmule"},
-			AcceptingWork: false, Reason: "the owner uses it", SlotsPerVM: 1,
+			AcceptingWork: true, Reason: why, MaxVMs: 1, SlotsPerVM: 1, UnavailableSlots: 1,
 		}}}
 		if _, err := agent.Heartbeat(ctx, hb); err != nil {
 			t.Fatal(err)

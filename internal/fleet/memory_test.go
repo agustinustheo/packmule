@@ -120,6 +120,16 @@ func TestCoordinatedReportSaysWhyMemoryMakesSlotsUnavailable(t *testing.T) {
 	if r.UnavailableSlots != 2 || !r.AcceptingWork || r.Reason != want {
 		t.Fatalf("want 2 unavailable slots, accepting work and reason %q, got %+v", want, r)
 	}
+	// Room for one of the two.
+	mem = m.newMemBudget(hostload.Load{MemAvailable: int64(20 * config.GiB)}, true, nil)
+	m.mu.Lock()
+	m.mem = mem
+	m.mu.Unlock()
+	r, _ = m.buildPoolReport(cs, false)
+	want = "memory for 1 of 2 more 10GiB VMs: host.reserve_memory 6GiB, 20GiB available"
+	if r.UnavailableSlots != 1 || r.Reason != want {
+		t.Fatalf("want 1 unavailable slot and reason %q, got %+v", want, r)
+	}
 
 	m.Cfg.Host.MaxVMMemory = 15 * config.GiB
 	mem = m.newMemBudget(hostload.Load{MemAvailable: int64(64 * config.GiB)}, true,
@@ -153,6 +163,21 @@ func TestCoordinatedReportSaysWhyMemoryMakesSlotsUnavailable(t *testing.T) {
 	want = "not enough memory for another 10GiB VM: host.max_vm_memory 15GiB, packmule VMs have 10GiB"
 	if r.Reason != want {
 		t.Fatalf("after a start in this pass: want reason %q, got %q", want, r.Reason)
+	}
+
+	// The T480: a 6GiB ci VM and host.max_vm_memory 10GiB, while the base
+	// image VM is built.
+	cs.pool.Memory = 6 * config.GiB
+	m.Cfg.Host.MaxVMMemory = 10 * config.GiB
+	mem = m.newMemBudget(hostload.Load{MemAvailable: int64(64 * config.GiB)}, true,
+		[]lima.Instance{{Name: "packmule-ci-base", Status: lima.StatusRunning, Memory: int64(6 * config.GiB)}})
+	m.mu.Lock()
+	m.mem = mem
+	m.mu.Unlock()
+	r, _ = m.buildPoolReport(cs, false)
+	want = "not enough memory for another 6GiB VM: host.max_vm_memory 10GiB, packmule VMs have 6GiB; the base image of pool ci is being built"
+	if r.Reason != want {
+		t.Fatalf("while the base image is built: want reason %q, got %q", want, r.Reason)
 	}
 }
 

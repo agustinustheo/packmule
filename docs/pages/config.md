@@ -23,7 +23,7 @@ host:
     write_bandwidth: 30M
     read_iops: 1500
     write_iops: 600
-    priority: low            # Linux only: normal (default), low or idle; orders the VMs inside the agent's cgroup, see busy-host
+    priority: low            # Linux only: normal (default), low or idle; orders the VMs within their io cgroup, see busy-host
 
 lima:
   limactl: limactl
