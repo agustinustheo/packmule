@@ -155,7 +155,7 @@ settings CI jobs expect (see [how it works](index.md)), and turns off pnpm's
 side-effects cache in jobs, because all slots of a build box share one pnpm
 store: a native module that one job builds for Electron must not reach the
 others. Native modules are then built again in each new worktree. With pnpm 10,
-a repository that sets `sideEffectsCache: true` in its pnpm settings keeps the
-cache.
+a repository that sets `sideEffectsCache: true` in `pnpm-workspace.yaml` keeps
+the cache.
 
 Next, [add GitHub runners](github-runners.md), or skip to [sharing build boxes](share-build-boxes.md) if you do not need CI.
