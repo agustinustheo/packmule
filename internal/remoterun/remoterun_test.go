@@ -743,8 +743,7 @@ func TestRunNamesTheCauseOfEachTarget(t *testing.T) {
 	causes := "host2-packmule-build-1: cannot connect (connection refused); host1-packmule-build-1: all 2 slots busy; " +
 		"host3-packmule-build-1: host takes no new work: memory pressure; host4-packmule-build-1: host takes no new work"
 	for _, want := range []string{
-		"packmule: no build box is free: " + causes + ". Trying again in 1s.\n",
-		"packmule: no build box is free: " + causes + ".\n",
+		"packmule: build boxes: " + causes + ".\npackmule: no build box is free. Trying again in 1s.\n",
 	} {
 		if !strings.Contains(errOut, want) {
 			t.Errorf("stderr lacks %q:\n%s", want, errOut)

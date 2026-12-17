@@ -164,11 +164,13 @@ func Run(ctx context.Context, o Options) (int, error) {
 			o.say("no build box took the job (%s). Running here.", strings.Join(causes, "; "))
 			return runLocal(ctx, o)
 		}
+		// The causes go on their own line: scripts and agents match the
+		// "no build box is free. Trying again in" line as it is.
+		o.say("build boxes: %s.", strings.Join(causes, "; "))
 		if time.Now().Add(o.RetryEvery).After(deadline) {
-			o.say("no build box is free: %s.", strings.Join(causes, "; "))
 			return codeWorktreeBusy, fmt.Errorf("no build box took the job within %s: %w", o.Timeout, ErrNothingRan)
 		}
-		o.say("no build box is free: %s. Trying again in %s.", strings.Join(causes, "; "), o.RetryEvery)
+		o.say("no build box is free. Trying again in %s.", o.RetryEvery)
 		select {
 		case <-ctx.Done():
 			return 130, ctx.Err()

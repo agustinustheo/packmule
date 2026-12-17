@@ -141,9 +141,11 @@ If you press Ctrl-C, `packmule run` stops the job in the build box too.
 
 `packmule run` tries this host's build boxes first, then `remote.targets` in
 order. A full or paused build box replies right away so the next one can take
-the job. When no build box is free, `packmule run` says why for each one, such
-as `packmule-build-1: all 2 slots busy` or `host2-packmule-build-1: cannot connect
-(connection refused)`, and retries every 10 seconds until `remote.timeout`.
+the job. When no build box is free, `packmule run` prints a `build boxes:` line
+that says why for each one, such as `packmule-build-1: all 2 slots busy` or
+`host2-packmule-build-1: cannot connect (connection refused)`, then
+`no build box is free. Trying again in 10s.`, and retries until
+`remote.timeout`.
 Set `fallback: local` to run the command locally instead.
 
 Configure the build environment with `packages` and `provision`. `provision`
