@@ -8,6 +8,8 @@ User-visible changes in each packmule release, newest first.
 
 ## Unreleased (main)
 
+## v0.5.0
+
 - **Disk caps and disk priority (`disk_io`).** `host.disk_io` caps the read and write bandwidth and IOPS of each VM's disks, and on Linux sets the VMs' disk priority to `low` or `idle`, so a slow disk stays usable for the owner. Pools can override each value. The agent applies them to running VMs on every pass, without a restart and without root. Caps need QEMU VMs (on macOS, `lima.vm_type: qemu`).
 - **Disk checks in `packmule doctor`.** With `disk_io` set, doctor checks on Linux that the disk scheduler honors the priority, and warns about swap on the VM disk, large dirty page limits and other QEMU VMs without caps, each with the commands that fix it.
 - **A new VM counts against `reserve_memory`.** A VM starts only if `host.reserve_memory` stays available after its configured memory. Before, packmule checked only the memory available at that moment, so with 5GiB available and a 2GiB reserve it still started a 4GiB VM. It also counts the memory that running QEMU VMs do not use yet. After the upgrade, a pool needs its VM's memory plus the reserve available to start a VM: on a host with little memory, lower the pool's `memory` or the reserve if VMs now wait. `packmule doctor` warns when the minimum VMs do not fit.
