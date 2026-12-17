@@ -298,6 +298,9 @@ cmd_slot_clean 1 && cmd_slot_log 1`, "_", script).CombinedOutput()
 
 func TestLockSlot(t *testing.T) {
 	if _, err := exec.LookPath("flock"); err != nil {
+		if os.Getenv("CI") != "" {
+			t.Fatal("CI runs on Linux, which has flock: this test must run there")
+		}
 		t.Skip("no flock here (it is in every guest)")
 	}
 	dir := t.TempDir()

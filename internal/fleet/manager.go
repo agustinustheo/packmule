@@ -373,7 +373,10 @@ func (m *Manager) serveUntilNewBase(ctx context.Context, pool *config.Pool, inst
 		if room, limited, _ := m.memRoom(pool); limited && room < 1 {
 			return
 		}
-		m.takeMem(1, pool)
+		if !m.Wait {
+			// packmule up builds and stops the base before it plans.
+			m.takeMem(1, pool)
+		}
 		m.Log.Printf("pool %s: building the base image of the new config; the VMs of the old config take jobs until it is ready", pool.Name)
 		p := *pool
 		var err error
