@@ -482,8 +482,8 @@ func TestClosedPortBuildbox(t *testing.T) {
 	if plan := Decide(mixed); !reflect.DeepEqual(plan.Stop, []string{"packmule-build-1"}) || len(plan.Restart) != 0 {
 		t.Fatalf("scaled to 1 with box 2 busy: stop box 1, got %+v", plan)
 	}
-	// A box whose status cannot be read never restarts: the idle one with a
-	// lower number is kept and restarts.
+	// A box whose status cannot be read does not fill the pool: the idle
+	// one is kept and restarts, here with the lower number.
 	quiet := buildVM(2, 0, 2)
 	quiet.Guest = nil
 	quiet.PortClosed, quiet.PortClosedFor = true, portClosedAfter
