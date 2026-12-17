@@ -117,7 +117,7 @@ host:
   protects other services from the VMs.
 - **`priority`** (Linux only) lowers the disk priority (ioprio) of the VMs:
   `low` is the lowest best-effort level, `idle` gets the disk only when
-  nothing else in the same cgroup uses it. It acts on the VMs' reads and on
+  nothing else uses it. It acts on the VMs' reads and on
   the writes a guest flushes. Most writes go through the host's page cache
   first, and the kernel writes those back at its own priority, so use the
   write caps for them. `low` needs the BFQ I/O scheduler on the disk that
@@ -125,10 +125,13 @@ host:
   `packmule doctor` checks this and prints the commands that switch the disk
   to BFQ.
 
-  The priority only orders the processes inside one cgroup. BFQ shares the
-  disk between sibling cgroups by their weight (`io.bfq.weight`,
-  `io.weight`; default 100) at each level of the cgroup tree, and only below
-  that by priority. QEMU runs in the agent's cgroup, the systemd user unit
+  With mq-deadline, the priority orders the VMs against every program on
+  the disk. With BFQ, it orders only the processes inside one cgroup: BFQ
+  shares the disk between sibling cgroups by their weight (`io.bfq.weight`,
+  `io.weight`; default 100) at each level of the cgroup tree where systemd
+  has turned the io controller on, and only below that by priority. When
+  `/sys/fs/cgroup/cgroup.subtree_control` does not list `io`, no unit uses
+  it yet, and the priority orders the VMs against every program. QEMU runs in the agent's cgroup, the systemd user unit
   `packmule-agent.service` under `user@UID.service`. Which weight counts
   depends on where the program you want to protect runs: compare `cat
   /proc/PID/cgroup` of that program and of QEMU, and find the first level

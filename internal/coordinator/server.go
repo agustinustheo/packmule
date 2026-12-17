@@ -451,6 +451,9 @@ func (s *Server) applyAgentUpdateLocked(res *reservation, u ReservationUpdate, n
 	}
 }
 
+// maxFullReasons bounds the reasons in a "full" reply, which routers log.
+const maxFullReasons = 5
+
 func (s *Server) handleReserve(w http.ResponseWriter, r *http.Request) {
 	var req ReserveRequest
 	if err := decodeJSON(w, r, &req); err != nil {
@@ -544,7 +547,9 @@ func (s *Server) handleReserve(w http.ResponseWriter, r *http.Request) {
 			}
 			avail, warmAvail, inFlight := counts[pe].capacity(pe.report)
 			if !pe.report.AcceptingWork || avail <= 0 || (req.WarmOnly && warmAvail == 0) {
-				if pe.report.Reason != "" {
+				// A pool with cold room that a warm-only request skips has
+				// no reason to give.
+				if pe.report.Reason != "" && (!pe.report.AcceptingWork || avail <= 0) {
 					reasons = append(reasons, h.host+"/"+pe.report.Pool+": "+pe.report.Reason)
 				}
 				continue
@@ -563,7 +568,12 @@ func (s *Server) handleReserve(w http.ResponseWriter, r *http.Request) {
 		msg := "no available runner capacity for requested repository and labels"
 		if len(reasons) > 0 {
 			sort.Strings(reasons)
-			msg += ": " + strings.Join(reasons, "; ")
+			more := ""
+			if len(reasons) > maxFullReasons {
+				more = fmt.Sprintf("; and %d more", len(reasons)-maxFullReasons)
+				reasons = reasons[:maxFullReasons]
+			}
+			msg += ": " + strings.Join(reasons, "; ") + more
 		}
 		writeError(w, http.StatusConflict, "full", msg)
 		return

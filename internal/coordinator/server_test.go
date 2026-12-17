@@ -550,4 +550,19 @@ func TestFullReplyNamesWhyMatchingPoolsHaveNoRoom(t *testing.T) {
 	if ae.Message != want {
 		t.Fatalf("message = %q, want %q", ae.Message, want)
 	}
+
+	// The reply names at most maxFullReasons pools.
+	for i := 0; i < maxFullReasons+2; i++ {
+		hb := HeartbeatRequest{Host: fmt.Sprintf("more%d", i), Pools: []PoolReport{{
+			Pool: "ci", Scope: "repos/acme/app", Repos: []string{"acme/app"}, Labels: []string{"self-hosted", "packmule"},
+			AcceptingWork: false, Reason: "the owner uses it", SlotsPerVM: 1,
+		}}}
+		if _, err := agent.Heartbeat(ctx, hb); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_, _, err = router.Reserve(ctx, ReserveRequest{IdempotencyKey: "k2", Repo: "acme/app", Labels: []string{"packmule"}})
+	if !errors.As(err, &ae) || strings.Count(ae.Message, "acme") != 0 || strings.Count(ae.Message, "/ci: ") != maxFullReasons || !strings.HasSuffix(ae.Message, "; and 3 more") {
+		t.Fatalf("message = %q; want %d reasons and \"and 3 more\"", ae.Message, maxFullReasons)
+	}
 }
