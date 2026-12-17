@@ -323,6 +323,7 @@ func TestLockSlot(t *testing.T) {
 	dir := t.TempDir()
 	script := filepath.Join(dir, "packmule-guest")
 	os.WriteFile(filepath.Join(dir, "kind"), []byte("runner\n"), 0o600)
+	os.WriteFile(filepath.Join(dir, "slots"), []byte("1\n"), 0o600)
 	s := strings.ReplaceAll(GuestScript(), "lib=/var/lib/packmule", "lib="+dir)
 	os.WriteFile(script, []byte(strings.ReplaceAll(s, "etc=/etc/packmule", "etc="+dir)), 0o700)
 	status := func() string {
@@ -336,7 +337,8 @@ func TestLockSlot(t *testing.T) {
 	lock := func(hold string) *exec.Cmd {
 		return exec.Command("bash", "-c", `eval "$(sed '/^case \${1:-} in/,$d' "$1")"; lock_slot 1 1 && `+hold, "_", script)
 	}
-	holder := lock("echo held && sleep 5")
+	// exec: the kill below must reach the process that holds the lock.
+	holder := lock("echo held && exec sleep 5")
 	out, _ := holder.StdoutPipe()
 	if err := holder.Start(); err != nil {
 		t.Fatal(err)
