@@ -839,7 +839,7 @@ pools:
 }
 
 func TestStatusShowsBaseImageBuild(t *testing.T) {
-	m, fl, _, _ := newManager(t, `
+	m, _, _, _ := newManager(t, `
 host: {name: host1}
 pools:
   - name: build
@@ -857,9 +857,18 @@ pools:
 	if got := base(); got != "ready" {
 		t.Fatalf("a built base image: %s", got)
 	}
-	fl.vms["packmule-build-base"].inst.Status = lima.StatusRunning
+	// The start of a base VM downloads the OS image while Lima still shows
+	// it Stopped, then boots and provisions it.
+	lock, ok, err := m.Store.TryLock(lima.StartLock("packmule-build-base"))
+	if err != nil || !ok {
+		t.Fatal(err)
+	}
 	if got := base(); got != "building" {
-		t.Fatalf("a base image VM that runs: %s", got)
+		t.Fatalf("a base image VM whose start runs: %s", got)
+	}
+	lock.Release()
+	if got := base(); got != "ready" {
+		t.Fatalf("after the start: %s", got)
 	}
 }
 

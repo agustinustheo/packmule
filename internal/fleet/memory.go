@@ -23,9 +23,9 @@ type memBudget struct {
 	// available; taken is what packmule VMs have (maxVM) or will still take
 	// (reserve), new starts and creates of this pass included.
 	maxVM, avail, taken int64
-	// building names the pools whose base image VM runs: a base VM runs
-	// only while it is built, and holds a VM's memory until then.
-	building []string
+	// bases says which base image VMs hold memory: one per pool whose
+	// base VM is built or still runs.
+	bases []string
 }
 
 // vmMemory returns the memory of the packmule VMs whose QEMU or VM process
@@ -139,12 +139,25 @@ func (m *Manager) newMemBudget(load hostload.Load, loadOK bool, insts []lima.Ins
 	}
 	if b.limited {
 		for _, in := range insts {
-			if pool, ok := strings.CutSuffix(strings.TrimPrefix(in.Name, vmspec.Prefix), "-base"); ok && in.Status == lima.StatusRunning {
-				b.building = append(b.building, pool)
+			pool, ok := strings.CutSuffix(strings.TrimPrefix(in.Name, vmspec.Prefix), "-base")
+			switch {
+			case !ok:
+			case m.baseBuilding(&in):
+				b.bases = append(b.bases, fmt.Sprintf("the base image of pool %s is being built", pool))
+			case in.Status == lima.StatusRunning || in.DriverPID > 0:
+				b.bases = append(b.bases, fmt.Sprintf("the base image VM of pool %s runs", pool))
 			}
 		}
 	}
 	return b
+}
+
+// baseBuilding says whether a base image VM is being built: its start, which
+// first downloads the OS image and then provisions the VM, holds the start
+// lock, and the agent stops the VM once it ends.
+func (m *Manager) baseBuilding(base *lima.Instance) bool {
+	locked, _ := m.Store.Locked(lima.StartLock(base.Name))
+	return locked
 }
 
 // memRoom returns how many more VMs of the pool fit in memory now, whether
@@ -176,8 +189,8 @@ func (m *Manager) memReason(pool *config.Pool, room, want int) string {
 			live += fmt.Sprintf(", of which packmule VMs will still take %s", config.Size(b.taken))
 		}
 	}
-	for _, p := range b.building {
-		live += fmt.Sprintf("; the base image of pool %s is being built", p)
+	for _, s := range b.bases {
+		live += "; " + s
 	}
 	if room > 0 {
 		return fmt.Sprintf("memory for %d of %d more %s VMs: %s", room, want, pool.Memory, live)

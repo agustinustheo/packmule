@@ -115,8 +115,7 @@ func (m *Manager) Status(ctx context.Context) (*Report, error) {
 			if base.Params()[vmspec.ParamSpec] != spec {
 				pr.Base = "old (rebuilt on next scale-up)"
 			}
-			if base.Status == lima.StatusRunning {
-				// The agent stops a base VM as soon as its build ends.
+			if m.baseBuilding(base) {
 				pr.Base = "building"
 			}
 		}

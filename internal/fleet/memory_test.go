@@ -175,6 +175,24 @@ func TestCoordinatedReportSaysWhyMemoryMakesSlotsUnavailable(t *testing.T) {
 	m.mem = mem
 	m.mu.Unlock()
 	r, _ = m.buildPoolReport(cs, false)
+	want = "not enough memory for another 6GiB VM: host.max_vm_memory 10GiB, packmule VMs have 6GiB; the base image VM of pool ci runs"
+	if r.Reason != want {
+		t.Fatalf("a base VM that runs: want reason %q, got %q", want, r.Reason)
+	}
+	// While its start downloads the OS image, the base VM is still Stopped.
+	lock, ok, err := m.Store.TryLock(lima.StartLock("packmule-ci-base"))
+	if err != nil || !ok {
+		t.Fatal(err)
+	}
+	defer lock.Release()
+	mem = m.newMemBudget(hostload.Load{MemAvailable: int64(64 * config.GiB)}, true,
+		[]lima.Instance{{Name: "packmule-ci-base", Status: lima.StatusStopped, Memory: int64(6 * config.GiB)}})
+	mem.taken += int64(6 * config.GiB) // the create in flight
+	mem.left -= int64(6 * config.GiB)
+	m.mu.Lock()
+	m.mem = mem
+	m.mu.Unlock()
+	r, _ = m.buildPoolReport(cs, false)
 	want = "not enough memory for another 6GiB VM: host.max_vm_memory 10GiB, packmule VMs have 6GiB; the base image of pool ci is being built"
 	if r.Reason != want {
 		t.Fatalf("while the base image is built: want reason %q, got %q", want, r.Reason)

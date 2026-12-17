@@ -146,9 +146,10 @@ host:
   - Another user unit of the same user, such as an app that runs as a
     `systemctl --user` service, competes with `packmule-agent.service` as a
     sibling only if systemd gives the io controller to the user manager
-    (`Delegate=io` for `user@.service`; it does not by default). Then
-    `systemctl --user set-property packmule-agent.service IOWeight=10`
-    lowers the VMs against it. Without the io controller there, all units
+    (`Delegate=io` for `user@.service`; it does not by default) and both
+    units are in the same slice, usually `app.slice`. Then `systemctl
+    --user set-property packmule-agent.service IOWeight=10` lowers the VMs
+    against it. Without the io controller there, all units
     of the user share one weight, and `priority` puts the VMs behind them.
 
   The `disk_io` caps work whatever the cgroups are, so they are what
