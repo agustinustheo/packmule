@@ -113,16 +113,35 @@ host:
   two VMs with a 60M read cap can read 120M together. QEMU applies them, so
   they work for VMs that run on QEMU: on Linux always, on macOS only with
   `lima.vm_type: qemu`. VMs on vz or krunkit get no caps, and `packmule
-  doctor` says so. The caps are what limits the writes of a build.
-- **`priority`** (Linux only) lowers the disk priority of the VMs against
-  the owner's programs: `low` is the lowest best-effort level, `idle` gets the
-  disk only when nothing else uses it. It acts on the VMs' reads and on the
-  writes a guest flushes. Most writes go through the host's page cache first,
-  and the kernel writes those back at its own priority, so use the write
-  caps for them. `low` needs the BFQ I/O scheduler on the disk that holds the
-  VMs; `idle` also works with mq-deadline from Linux 5.14.
+  doctor` says so. The caps are what limits the writes of a build, and what
+  protects other services from the VMs.
+- **`priority`** (Linux only) lowers the disk priority (ioprio) of the VMs:
+  `low` is the lowest best-effort level, `idle` gets the disk only when
+  nothing else in the same cgroup uses it. It acts on the VMs' reads and on
+  the writes a guest flushes. Most writes go through the host's page cache
+  first, and the kernel writes those back at its own priority, so use the
+  write caps for them. `low` needs the BFQ I/O scheduler on the disk that
+  holds the VMs; `idle` also works with mq-deadline from Linux 5.14.
   `packmule doctor` checks this and prints the commands that switch the disk
   to BFQ.
+
+  The priority only orders the processes inside one cgroup. BFQ first shares
+  the disk between cgroups by their weight (`io.bfq.weight`, `io.weight`;
+  default 100), and only then by priority inside each. QEMU runs in the
+  agent's cgroup: the systemd user unit `packmule-agent.service`, under
+  `user@UID.service`. systemd does not give the io controller to user
+  managers by default, so for the disk the whole `user@UID.service` is one
+  cgroup. `priority: low` puts the VMs behind the agent and the other
+  programs of that user's systemd units, not behind system services such as
+  another app's system unit: those compete with `user@UID.service` by its
+  weight. The user unit cannot change this itself: a weight inside
+  `user@UID.service` would compete only with the rest of that user's units.
+  When the priority is `low` or `idle`, the disk uses BFQ and the weight of
+  `user@UID.service` (or of the agent's system service) is 100 or more,
+  `packmule doctor` says so and prints the fix, `sudo systemctl set-property
+  user@UID.service IOWeight=10`. That lowers the disk weight of every program
+  of that user, so use it on a host where that user only runs packmule. On
+  other hosts, rely on the caps.
 
 A pool's `disk_io` replaces each value it sets, also with `0`: `read_iops: 0`
 in a pool removes the host's read IOPS cap for that pool.

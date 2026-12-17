@@ -119,6 +119,7 @@ func (h Host) Check() []Finding {
 		})
 	} else {
 		out = append(out, h.checkScheduler(disk)...)
+		out = append(out, h.checkWeight(disk)...)
 		out = append(out, h.checkSwap(disk)...)
 	}
 	out = append(out, h.checkDirty()...)
@@ -148,6 +149,102 @@ func (h Host) checkScheduler(disk string) []Finding {
 		Message: fmt.Sprintf("disk %s uses the %s scheduler, which ignores the %s disk priority of the VMs", disk, active, h.Priority),
 		Fix:     fix,
 	}}
+}
+
+// checkWeight warns when the priority cannot keep the VMs behind other
+// services. BFQ shares the disk between cgroups by their weight first, and
+// the I/O priority only orders the processes inside one cgroup. QEMU runs in
+// the agent's cgroup: for the systemd user unit that is under
+// user@UID.service, so its weight is what other services compete with.
+func (h Host) checkWeight(disk string) []Finding {
+	if h.Priority != "low" && h.Priority != "idle" {
+		return nil
+	}
+	if active, _ := h.Scheduler(disk); active != "bfq" {
+		return nil
+	}
+	cg, unit, uid := h.agentCgroup()
+	if cg == "" {
+		return nil
+	}
+	// A cgroup without the io controller shares the disk by the weight of
+	// its nearest ancestor that has it.
+	for dir := cg; dir != "/" && dir != "."; dir = filepath.Dir(dir) {
+		w, ok := h.ioWeight(dir)
+		if !ok {
+			continue
+		}
+		if w < 100 {
+			return nil
+		}
+		msg := fmt.Sprintf("the VMs share the disk with other services by the weight of %s (%d); disk_io.priority only orders the VMs inside it", strings.TrimPrefix(dir, "/"), w)
+		if uid != "" {
+			msg += fmt.Sprintf(". The fix lowers the disk weight of every program of user %s: use it on a host where that user only runs packmule", uid)
+		}
+		return []Finding{{Message: msg, Fix: fmt.Sprintf("sudo systemctl set-property %s IOWeight=10", unit)}}
+	}
+	return nil
+}
+
+// agentCgroup returns the cgroup of the agent's systemd unit and the unit
+// that holds it, from the cgroup of this process: user@UID.service for the
+// user unit (uid set), or this process's own system service. Run from a login
+// shell, this process is in a session scope of user-UID.slice, and the
+// agent's user unit is in that user's user@UID.service.
+func (h Host) agentCgroup() (cg, unit, uid string) {
+	b, err := os.ReadFile(filepath.Join(h.proc(), "self", "cgroup"))
+	if err != nil {
+		return "", "", ""
+	}
+	var path string
+	for _, line := range strings.Split(string(b), "\n") {
+		if p, ok := strings.CutPrefix(line, "0::"); ok {
+			path = p
+		}
+	}
+	if path == "" {
+		return "", "", ""
+	}
+	parts := strings.Split(strings.Trim(path, "/"), "/")
+	for i, p := range parts {
+		if id, ok := strings.CutPrefix(p, "user@"); ok && strings.HasSuffix(id, ".service") {
+			return "/" + strings.Join(parts[:i+1], "/"), p, strings.TrimSuffix(id, ".service")
+		}
+	}
+	if len(parts) >= 2 && parts[0] == "system.slice" && strings.HasSuffix(parts[1], ".service") {
+		return "/system.slice/" + parts[1], parts[1], ""
+	}
+	if len(parts) >= 2 && parts[0] == "user.slice" {
+		if id, ok := strings.CutPrefix(parts[1], "user-"); ok && strings.HasSuffix(id, ".slice") {
+			id = strings.TrimSuffix(id, ".slice")
+			return fmt.Sprintf("/user.slice/user-%s.slice/user@%s.service", id, id), "user@" + id + ".service", id
+		}
+	}
+	return "", "", ""
+}
+
+// ioWeight reads the default disk weight of a cgroup: io.bfq.weight, which
+// BFQ uses, or io.weight.
+func (h Host) ioWeight(cg string) (int, bool) {
+	for _, name := range []string{"io.bfq.weight", "io.weight"} {
+		b, err := os.ReadFile(filepath.Join(h.sys(), "fs", "cgroup", cg, name))
+		if err != nil {
+			continue
+		}
+		for _, line := range strings.Split(string(b), "\n") {
+			f := strings.Fields(line)
+			// "default 100", or a bare "100" from older kernels.
+			if len(f) == 2 && f[0] == "default" {
+				f = f[1:]
+			}
+			if len(f) == 1 {
+				if w, err := strconv.Atoi(f[0]); err == nil {
+					return w, true
+				}
+			}
+		}
+	}
+	return 0, false
 }
 
 func (h Host) kernelAtLeast(major, minor int) bool {

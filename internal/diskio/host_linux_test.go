@@ -135,3 +135,46 @@ func TestReadPressure(t *testing.T) {
 		t.Fatalf("ReadPressure = %+v, %v", p, ok)
 	}
 }
+
+func TestWeightCheck(t *testing.T) {
+	const agent = "user.slice/user-1000.slice/user@1000.service"
+	setup := func(scheduler, priority, self string, weights map[string]string) Host {
+		h := fakeHost(t, scheduler)
+		h.Priority = priority
+		os.MkdirAll(filepath.Join(h.ProcRoot, "self"), 0o755)
+		os.WriteFile(filepath.Join(h.ProcRoot, "self", "cgroup"), []byte("0::/"+self+"\n"), 0o644)
+		for path, w := range weights {
+			p := filepath.Join(h.SysRoot, "fs", "cgroup", path)
+			os.MkdirAll(filepath.Dir(p), 0o755)
+			os.WriteFile(p, []byte(w), 0o644)
+		}
+		return h
+	}
+	userUnit := agent + "/app.slice/packmule-agent.service"
+	f := setup("mq-deadline [bfq]", "low", userUnit, map[string]string{agent + "/io.bfq.weight": "default 100\n"}).checkWeight("sda")
+	if len(f) != 1 || !strings.Contains(f[0].Message, "by the weight of "+agent+" (100); disk_io.priority only orders the VMs inside it") ||
+		!strings.Contains(f[0].Message, "every program of user 1000") || f[0].Fix != "sudo systemctl set-property user@1000.service IOWeight=10" {
+		t.Fatalf("the default weight of the user manager: %+v", f)
+	}
+	if f := setup("mq-deadline [bfq]", "low", userUnit, map[string]string{agent + "/io.bfq.weight": "default 10\n"}).checkWeight("sda"); len(f) != 0 {
+		t.Errorf("weight 10 keeps the VMs behind other services: %v", f)
+	}
+	if f := setup("mq-deadline [bfq]", "normal", userUnit, map[string]string{agent + "/io.bfq.weight": "default 100\n"}).checkWeight("sda"); len(f) != 0 {
+		t.Errorf("normal priority asks for nothing: %v", f)
+	}
+	if f := setup("[mq-deadline] bfq", "idle", userUnit, map[string]string{agent + "/io.bfq.weight": "default 100\n"}).checkWeight("sda"); len(f) != 0 {
+		t.Errorf("only BFQ shares the disk by weight: %v", f)
+	}
+	// doctor in an SSH session: the agent's user unit is still under
+	// user@1000.service. Without the io controller there, the weight of the
+	// nearest ancestor with it counts.
+	f = setup("[bfq]", "idle", "user.slice/user-1000.slice/session-3.scope", map[string]string{"user.slice/user-1000.slice/io.weight": "default 100\n"}).checkWeight("sda")
+	if len(f) != 1 || !strings.Contains(f[0].Message, "by the weight of user.slice/user-1000.slice (100)") || f[0].Fix != "sudo systemctl set-property user@1000.service IOWeight=10" {
+		t.Fatalf("from a session scope: %+v", f)
+	}
+	f = setup("[bfq]", "low", "system.slice/packmule.service", map[string]string{"system.slice/packmule.service/io.weight": "default 100\n"}).checkWeight("sda")
+	if len(f) != 1 || !strings.Contains(f[0].Message, "by the weight of system.slice/packmule.service (100)") || strings.Contains(f[0].Message, "every program") ||
+		f[0].Fix != "sudo systemctl set-property packmule.service IOWeight=10" {
+		t.Fatalf("a system service: %+v", f)
+	}
+}
