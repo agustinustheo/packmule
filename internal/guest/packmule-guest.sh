@@ -383,6 +383,14 @@ cmd_runner_update() {
   printf 'updated\n'
 }
 
+cmd_drop_caches() {
+  if [[ ${1:-} != --no-sync ]]; then
+    sync
+  fi
+  printf '3\n' > /proc/sys/vm/drop_caches
+  printf 'dropped\n'
+}
+
 # configure reads "key base64-value" lines on standard input. Its argument is
 # a hash of the input, which status reports so the host can skip unchanged
 # settings.
@@ -455,7 +463,8 @@ case ${1:-} in
   slot-clean) shift; cmd_slot_clean "$@" ;;
   slot-log) shift; cmd_slot_log "$@" ;;
   runner-update) shift; cmd_runner_update "$@" ;;
+  drop-caches) shift; cmd_drop_caches "$@" ;;
   configure) shift; cmd_configure "$@" ;;
   version) printf '%s\n' '@VERSION@' ;;
-  *) die "usage: packmule-guest status|slot-start|slot-stop|slot-clean|slot-log|runner-update|configure|version" ;;
+  *) die "usage: packmule-guest status|slot-start|slot-stop|slot-clean|slot-log|runner-update|drop-caches|configure|version" ;;
 esac

@@ -302,13 +302,21 @@ func memoryLine(m *fleet.MemoryReport) string {
 	if m.Total > 0 {
 		s += " of " + sizeText(m.Total)
 	}
-	s += " (reserve " + sizeText(m.Reserve) + "), packmule VMs " + sizeText(m.VMs)
+	s += " (reserve " + sizeText(m.Reserve)
+	if m.MinAvailable > 0 && m.MinAvailable != m.Reserve {
+		s += ", job floor " + sizeText(m.MinAvailable)
+	}
+	s += "), packmule VMs " + sizeText(m.VMs)
 	if m.Budget > 0 {
 		s += " of " + sizeText(m.Budget) + " max"
 	}
 	switch {
 	case m.PSI >= 0:
-		s += fmt.Sprintf(", pressure %.0f%%", m.PSI)
+		if m.MaxPSI > 0 {
+			s += fmt.Sprintf(", pressure %.0f%% (limit %.0f%%)", m.PSI, m.MaxPSI)
+		} else {
+			s += fmt.Sprintf(", pressure %.0f%%", m.PSI)
+		}
 	case m.Pressure != "":
 		s += ", pressure " + m.Pressure
 	}

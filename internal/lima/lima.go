@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -79,6 +80,9 @@ type Driver interface {
 	SetDiskIO(name string, lim diskio.Limits, priority string) ([]string, error)
 	// DiskIO reads the disk limits a running VM has now.
 	DiskIO(name string) (DiskState, error)
+	// HasBalloon reports whether a running QEMU VM has an active virtio-balloon
+	// device. Non-QEMU VMs return false, nil.
+	HasBalloon(name string) (bool, error)
 	// TrustHostKey makes Lima's own SSH connections to the VM accept the
 	// public host key pub, next to the key Lima pinned at the first boot.
 	// With pin, pub becomes the key that Lima checks when it starts the VM.
@@ -110,7 +114,13 @@ var _ Driver = (*Limactl)(nil)
 
 func (l *Limactl) cmd(ctx context.Context, args ...string) *exec.Cmd {
 	c := exec.CommandContext(ctx, l.Path, args...)
-	c.Env = append(os.Environ(), "LIMA_HOME="+l.Home, "LIMA_SHELLENV_BLOCK=*")
+	env := append(os.Environ(), "LIMA_HOME="+l.Home, "LIMA_SHELLENV_BLOCK=*")
+	if len(args) > 0 && args[0] == "start" {
+		if kv := qemuBalloonEnv(runtime.GOOS, runtime.GOARCH, os.Getenv, QEMUBalloonSupported); kv != "" {
+			env = append(env, kv)
+		}
+	}
+	c.Env = env
 	c.Dir = os.TempDir()
 	return c
 }

@@ -95,6 +95,25 @@ func (m *Manager) HeartbeatOnly(ctx context.Context) bool {
 	if !m.HasCoordinatedPools() {
 		return false
 	}
+	// Check live host memory and pressure before posting cached capacity: if
+	// the admission gate just closed or reopened, run a full Pass immediately
+	// so the coordinator and build boxes react within one heartbeat tick.
+	if ms, ok := m.Sampler.(hostload.MemorySampler); ok {
+		if load, err := ms.SampleMemory(ctx); err == nil {
+			mv := hostload.DecideMemory(load, m.Cfg.Host)
+			m.mu.Lock()
+			last := m.lastVerdict
+			m.mu.Unlock()
+			if last != nil {
+				if last.Allow && !mv.Allow {
+					return true
+				}
+				if !last.Allow && (last.Cause == "low memory" || last.Cause == "memory pressure") && mv.Allow {
+					return true
+				}
+			}
+		}
+	}
 	m.mu.Lock()
 	if len(m.lastReports) == 0 {
 		m.mu.Unlock()
@@ -537,6 +556,9 @@ func (m *Manager) buildPoolReport(cs *coordPoolState, includeUpdates bool) (coor
 	}
 
 	accepting := verdict.Allow && cs.runnerBlock == "" && pool.VMs.Max > 0
+	if !accepting {
+		warmIdleSlots = 0
+	}
 	reason := ""
 	switch {
 	case !verdict.Allow:

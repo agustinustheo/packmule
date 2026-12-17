@@ -147,3 +147,33 @@ func TestParsePSI(t *testing.T) {
 		}
 	}
 }
+
+func TestDecideConfigurableMemoryThresholds(t *testing.T) {
+	h := config.Host{
+		ReserveMemory:      2 * config.GiB,
+		MinAvailableMemory: 3 * config.GiB,
+		MaxMemoryPSI:       5,
+		MaxCPUPercent:      75,
+	}
+	// Below min_available_memory (3GiB) even though above reserve_memory (2GiB).
+	if v := Decide(Load{MemAvailable: int64(2500 * config.MiB), MemPSI: 0}, h); v.Allow || v.Cause != "low memory" || !strings.Contains(v.Reason, "min_available_memory") {
+		t.Fatalf("expected low memory below min_available_memory, got %+v", v)
+	}
+	// Above max_memory_psi (5%) even though below hardcoded 10% warning.
+	if v := Decide(Load{MemAvailable: int64(6 * config.GiB), MemPSI: 6.5, MemPressure: "normal"}, h); v.Allow || v.Cause != "memory pressure" || !strings.Contains(v.Reason, "limit 5%") {
+		t.Fatalf("expected memory pressure above 5%%, got %+v", v)
+	}
+	// Within both limits.
+	if v := Decide(Load{MemAvailable: int64(4 * config.GiB), MemPSI: 4.9, MemPressure: "normal"}, h); !v.Allow {
+		t.Fatalf("within thresholds should allow: %+v", v)
+	}
+	// Raising max_memory_psi above 10% allows 12% PSI even though parsePSI labeled it warning.
+	h.MaxMemoryPSI = 20
+	if v := Decide(Load{MemAvailable: int64(4 * config.GiB), MemPSI: 12.5, MemPressure: "warning"}, h); !v.Allow {
+		t.Fatalf("PSI below raised 20%% limit should allow: %+v", v)
+	}
+	// macOS (MemPSI == -1) still respects MemPressure warning/critical.
+	if v := Decide(Load{MemAvailable: int64(8 * config.GiB), MemPSI: -1, MemPressure: "warning"}, h); v.Allow || v.Cause != "memory pressure" {
+		t.Fatalf("macOS warning pressure must block: %+v", v)
+	}
+}

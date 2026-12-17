@@ -62,14 +62,44 @@ type Sampler interface {
 	Sample(ctx context.Context, vmPIDs []int) (Load, error)
 }
 
-// Decide applies the host limits of the config to a measurement.
-func Decide(l Load, h config.Host) Verdict {
-	if l.MemPressure == "warning" || l.MemPressure == "critical" {
+// MemorySampler is an optional fast path for checking host memory availability
+// and pressure without measuring CPU over a sleep window.
+type MemorySampler interface {
+	SampleMemory(ctx context.Context) (Load, error)
+}
+
+// DecideMemory checks only the memory pressure and available memory admission
+// thresholds against a measurement.
+func DecideMemory(l Load, h config.Host) Verdict {
+	if l.MemPSI > 0 {
+		if limit := h.EffectiveMaxMemoryPSI(); l.MemPSI > limit {
+			return Verdict{
+				Reason: fmt.Sprintf("memory pressure is %.1f%% (limit %.0f%%)", l.MemPSI, limit),
+				Cause:  "memory pressure",
+			}
+		}
+	} else if l.MemPressure == "warning" || l.MemPressure == "critical" {
 		return Verdict{Reason: fmt.Sprintf("memory pressure is %s", l.MemPressure), Cause: "memory pressure"}
 	}
-	if l.MemAvailable < int64(h.ReserveMemory) {
-		return Verdict{Reason: fmt.Sprintf("only %s of memory is free, below the %s reserve",
-			config.Size(l.MemAvailable).String(), h.ReserveMemory.String()), Cause: "low memory"}
+	floor := h.JobMemoryFloor()
+	if l.MemAvailable < int64(floor) {
+		label := "reserve"
+		if h.MinAvailableMemory > 0 {
+			label = "min_available_memory limit"
+		}
+		return Verdict{
+			Reason: fmt.Sprintf("only %s of memory is free, below the %s %s",
+				config.Size(l.MemAvailable).String(), floor.String(), label),
+			Cause: "low memory",
+		}
+	}
+	return Verdict{Allow: true}
+}
+
+// Decide applies the host limits of the config to a measurement.
+func Decide(l Load, h config.Host) Verdict {
+	if v := DecideMemory(l, h); !v.Allow {
+		return v
 	}
 	if other := l.OtherCPUPercent(); other >= h.MaxCPUPercent {
 		return Verdict{Reason: fmt.Sprintf("CPU use outside packmule VMs is %.0f%%, at or above the %.0f%% limit", other, h.MaxCPUPercent), Cause: "high CPU use"}

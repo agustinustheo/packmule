@@ -301,6 +301,13 @@ func Decide(in Input) Plan {
 				}
 				acted[vm.Name] = true
 			}
+			if !acted[vm.Name] && pool.Kind == config.KindRunner && !pool.IsCoordinatedRunner() && vm.Guest != nil {
+				for slot := 1; slot <= pool.Slots; slot++ {
+					if s, _ := vm.Guest.Slot(slot); s.Listener && !s.Worker && s.RunnerID != 0 {
+						plan.Drain = append(plan.Drain, SlotRef{VM: vm.Name, Slot: slot})
+					}
+				}
+			}
 		}
 		return plan
 	}

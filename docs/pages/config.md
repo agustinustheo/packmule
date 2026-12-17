@@ -11,7 +11,9 @@ Default path: `~/.config/packmule/packmule.yaml` (`$PACKMULE_CONFIG` or `--confi
 | Field | Default | Effect |
 | --- | --- | --- |
 | `name` | short hostname | Runner name prefix; must be unique per repo. |
-| `reserve_memory` | `2GiB` | Min free memory to accept work and start another VM. |
+| `reserve_memory` | `2GiB` | Min free memory after starting another VM (and default job floor). |
+| `min_available_memory` | `reserve_memory` | Min available host memory to admit any new runner or build-box job. |
+| `max_memory_psi` | `10` | Linux only: max memory PSI `some avg10` (%) to admit new jobs. |
 | `max_vm_memory` | `0` (no limit) | Max combined configured `memory` of all running packmule VMs. |
 | `max_cpu_percent` | `75` | Max non-VM host CPU to accept work. |
 | `idle_seconds` | `0` | macOS: required idle seconds (`init` sets `600`). |
@@ -19,8 +21,8 @@ Default path: `~/.config/packmule/packmule.yaml` (`$PACKMULE_CONFIG` or `--confi
 | `awdl_off_while_busy` | `false` | macOS: turn `awdl0` off during jobs (needs `sudoers`). |
 | `interval` | `15s` | Time between agent passes. |
 | `state_dir` | `~/.local/state/packmule` | Root for per-fleet state and broken VM logs. |
-| `disk_io.read_bandwidth` / `write_bandwidth` | `0` (no cap) | Per-VM bytes/sec cap (e.g. `60M`, `30M`). |
-| `disk_io.read_iops` / `write_iops` | `0` (no cap) | Per-VM IOPS cap (e.g. `1500`, `600`). |
+| `disk_io.read_bandwidth` / `write_bandwidth` | `0` (no cap) | Per-VM bytes/sec cap (e.g. `60M`, `30M`). Usually enough on slow disks. |
+| `disk_io.read_iops` / `write_iops` | `0` (no cap) | Per-VM IOPS cap; heavily slows pnpm and Docker workloads ([details](busy-host.md)). |
 | `disk_io.priority` | `normal` | Linux only: `normal`, `low`, or `idle` ([details](busy-host.md)). |
 
 ## `lima`, `github`, and `coordinator`

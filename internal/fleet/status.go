@@ -63,6 +63,8 @@ type MemoryReport struct {
 	Total     int64 `json:"total,omitempty"`
 	Available int64 `json:"available"`
 	Reserve   int64 `json:"reserve"`
+	// MinAvailable is host.min_available_memory when set separately from reserve_memory.
+	MinAvailable int64 `json:"min_available,omitempty"`
 	// VMs is the configured memory of the packmule VMs that run.
 	VMs int64 `json:"vms"`
 	// Budget is host.max_vm_memory; 0 is no limit.
@@ -71,6 +73,7 @@ type MemoryReport struct {
 	// "some avg10" in percent, or -1.
 	Pressure string  `json:"pressure,omitempty"`
 	PSI      float64 `json:"psi"`
+	MaxPSI   float64 `json:"max_psi,omitempty"`
 	// Other are VMs that packmule does not run (Linux only).
 	Other []hostload.OtherVM `json:"other_vms,omitempty"`
 }
@@ -97,8 +100,9 @@ func (m *Manager) Status(ctx context.Context) (*Report, error) {
 		running, _, _ := m.vmMemory(insts)
 		rep.Memory = &MemoryReport{
 			Total: load.MemTotal, Available: load.MemAvailable, Reserve: int64(m.Cfg.Host.ReserveMemory),
-			VMs: running, Budget: int64(m.Cfg.Host.MaxVMMemory),
-			Pressure: load.MemPressure, PSI: load.MemPSI,
+			MinAvailable: int64(m.Cfg.Host.MinAvailableMemory),
+			VMs:          running, Budget: int64(m.Cfg.Host.MaxVMMemory),
+			Pressure: load.MemPressure, PSI: load.MemPSI, MaxPSI: m.Cfg.Host.MaxMemoryPSI,
 			Other: hostload.OtherVMs("/proc", m.Cfg.Lima.Home),
 		}
 	}

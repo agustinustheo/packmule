@@ -92,8 +92,16 @@ type Manager struct {
 	cleanRetry  map[string]time.Time
 	wg          sync.WaitGroup
 	lastVerdict *hostload.Verdict
+	lastLoad    hostload.Load
+	lastLoadOK  bool
 	// mem is the memory new VMs may still take in this pass.
-	mem            memBudget
+	mem memBudget
+	// Page-cache reclaim tracking for Linux QEMU VMs with virtio-balloon.
+	balloonState    map[string]balloonInfo
+	reclaiming      map[string]bool
+	lastReclaim     map[string]time.Time
+	reclaimDoneIdle map[string]bool
+	lastReclaimRSS  map[string]int64
 	displayAwakeAt time.Time
 	// While the host refuses work only because the owner uses it,
 	// ownerFirstAt and ownerLastAt are the first and the last owner activity
@@ -151,6 +159,11 @@ func (m *Manager) init() {
 	m.portClosedAt = map[string]time.Time{}
 	m.reservations = map[string]*localReservation{}
 	m.lastReports = map[string]coordinator.PoolReport{}
+	m.balloonState = map[string]balloonInfo{}
+	m.reclaiming = map[string]bool{}
+	m.lastReclaim = map[string]time.Time{}
+	m.reclaimDoneIdle = map[string]bool{}
+	m.lastReclaimRSS = map[string]int64{}
 	m.wakeCh = make(chan struct{}, 1)
 	if m.Now == nil {
 		m.Now = time.Now
@@ -210,11 +223,13 @@ func (m *Manager) Pass(ctx context.Context) (*PassResult, error) {
 	if err != nil {
 		return nil, err
 	}
-	verdict := m.verdict(ctx, insts)
+	verdict, verdictChanged := m.verdict(ctx, insts)
 	m.forgetGone(insts)
 	res := &PassResult{Verdict: verdict, Plans: map[string]Plan{}}
 	// Coordinated provisioning wakes the agent more often than host.interval.
-	// Keep standalone GitHub queue polling on the configured cadence.
+	// Keep standalone GitHub queue polling on the configured cadence, except
+	// when the host admission verdict just flipped so build boxes pause or
+	// resume immediately.
 	standalone := m.Wait || m.Coordinator == nil || !m.Now().Before(m.nextStandalone)
 	if standalone {
 		m.nextStandalone = m.Now().Add(m.Cfg.Host.Interval.D())
@@ -226,7 +241,7 @@ func (m *Manager) Pass(ctx context.Context) (*PassResult, error) {
 			coordPools = append(coordPools, coordPoolInput{pool: pool, pinned: pinned})
 			continue
 		}
-		if !standalone {
+		if !standalone && !(verdictChanged && pool.Kind == config.KindBuildbox) {
 			continue
 		}
 		plan, err := m.passPool(ctx, &pool, pinned, insts, verdict)
@@ -256,11 +271,13 @@ func (m *Manager) sampleLoad(ctx context.Context, insts []lima.Instance) (hostlo
 	return m.Sampler.Sample(ctx, pids)
 }
 
-func (m *Manager) verdict(ctx context.Context, insts []lima.Instance) hostload.Verdict {
+func (m *Manager) verdict(ctx context.Context, insts []lima.Instance) (hostload.Verdict, bool) {
 	load, err := m.sampleLoad(ctx, insts)
 	mem := m.newMemBudget(load, err == nil, insts)
 	m.mu.Lock()
 	m.mem = mem
+	m.lastLoad = load
+	m.lastLoadOK = err == nil
 	m.mu.Unlock()
 	var v hostload.Verdict
 	now := m.Now()
@@ -303,7 +320,7 @@ func (m *Manager) verdict(ctx context.Context, insts []lima.Instance) hostload.V
 			m.Log.Printf("host takes no new work: %s", v.Reason)
 		}
 	}
-	return v
+	return v, changed
 }
 
 // stopIdleAfter is how long the owner must use the host before
@@ -344,6 +361,7 @@ func (m *Manager) observeAndMaintain(ctx context.Context, pool *config.Pool, ins
 	views = m.observe(ctx, pool, insts, spec, verdict, true)
 	m.serveUntilNewBase(ctx, pool, insts, spec, views, verdict)
 	m.applyDiskIO(pool, views, insts)
+	m.reclaimPoolMemory(ctx, views, insts)
 	if pool.Kind == config.KindRunner {
 		block = m.runnerBlock(ctx, pool)
 		if block == "" {
@@ -1099,8 +1117,16 @@ func (m *Manager) apply(ctx context.Context, pool *config.Pool, plan Plan, views
 	}
 	for _, ref := range plan.Drain {
 		s, _ := byName[ref.VM].Guest.Slot(ref.Slot)
-		if m.teardownIdleSlot(ctx, pool.Runner.Scope(), views, ref.VM, ref.Slot, s.RunnerID, "slots_when_active") {
-			m.Log.Printf("%s: slot %d: removed the idle runner while the owner uses the host", ref.VM, ref.Slot)
+		why := "slots_when_active"
+		if !verdict.Allow {
+			why = "host busy"
+		}
+		if m.teardownIdleSlot(ctx, pool.Runner.Scope(), views, ref.VM, ref.Slot, s.RunnerID, why) {
+			if !verdict.Allow {
+				m.Log.Printf("%s: slot %d: removed the idle runner because the host takes no new work (%s)", ref.VM, ref.Slot, verdict.Reason)
+			} else {
+				m.Log.Printf("%s: slot %d: removed the idle runner while the owner uses the host", ref.VM, ref.Slot)
+			}
 		}
 	}
 	for _, name := range plan.Stop {
@@ -1624,6 +1650,14 @@ func (m *Manager) forgetGone(insts []lima.Instance) {
 		if !have[name] {
 			delete(m.diskSet, name)
 			delete(m.diskErr, name)
+		}
+	}
+	for name := range m.balloonState {
+		if !have[name] {
+			delete(m.balloonState, name)
+			delete(m.lastReclaim, name)
+			delete(m.reclaimDoneIdle, name)
+			delete(m.lastReclaimRSS, name)
 		}
 	}
 }

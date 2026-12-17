@@ -189,6 +189,11 @@ func (a *app) cmdDoctor(ctx context.Context, args []string) (int, error) {
 			add(false, "QEMU: qemu-system-%s is missing. Install the qemu-system package", qemuArch())
 		} else {
 			add(true, "QEMU: found")
+			if lima.QEMUBalloonSupported() {
+				add(true, "QEMU memory reclaim: virtio-balloon free-page-reporting supported")
+			} else {
+				warn("QEMU memory reclaim: qemu-system-%s does not report virtio-balloon free-page-reporting (needs QEMU 5.1+)", qemuArch())
+			}
 		}
 	}
 	if cfg == nil {

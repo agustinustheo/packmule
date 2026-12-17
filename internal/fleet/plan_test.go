@@ -194,13 +194,19 @@ func TestScaleDownDeleteMode(t *testing.T) {
 
 func TestHostBusyStartsNothing(t *testing.T) {
 	busy := hostload.Verdict{Reason: "memory"}
+	vm := runnerVM(1, "empty", "idle")
+	vm.Guest.SlotStates[1].RunnerID = 42
 	plan := Decide(Input{Pool: runnerPool(1, 3, 2), Queued: 5, Verdict: busy,
-		VMs: []VMView{runnerVM(1, "empty", "idle"), stoppedVM("packmule-ci-", 2)}})
+		VMs: []VMView{vm, stoppedVM("packmule-ci-", 2)}})
 	if len(plan.Create)+len(plan.Start)+len(plan.Fill) != 0 {
 		t.Fatalf("a busy host must start nothing: %+v", plan)
 	}
 	if len(plan.Stop) != 0 {
 		t.Fatalf("without stop_vms_when_busy nothing stops: %v", plan.Stop)
+	}
+	wantDrain := []SlotRef{{VM: "packmule-ci-1", Slot: 2}}
+	if !reflect.DeepEqual(plan.Drain, wantDrain) {
+		t.Fatalf("idle standalone listeners must drain while host refuses work: got %v, want %v", plan.Drain, wantDrain)
 	}
 }
 

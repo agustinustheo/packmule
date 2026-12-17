@@ -63,10 +63,16 @@ type Config struct {
 type Host struct {
 	// Name goes into VM runner names. Defaults to the short host name.
 	Name string `yaml:"name"`
-	// ReserveMemory is the memory the host keeps for its owner. No new work
-	// starts while less than this is available, and a VM starts only if this
-	// much stays available after its own memory.
+	// ReserveMemory is the memory the host keeps for its owner. A VM starts
+	// only if this much stays available after its own memory, and no new work
+	// starts below it unless min_available_memory sets a separate job limit.
 	ReserveMemory Size `yaml:"reserve_memory"`
+	// MinAvailableMemory is the lowest available host memory at which runner
+	// and build-box pools still accept new jobs. 0 uses reserve_memory.
+	MinAvailableMemory Size `yaml:"min_available_memory"`
+	// MaxMemoryPSI is the highest Linux memory PSI "some avg10" (in percent)
+	// at which new jobs still start. 0 uses 10%. Ignored outside Linux.
+	MaxMemoryPSI float64 `yaml:"max_memory_psi"`
 	// MaxVMMemory is the most memory all packmule VMs of this host may have
 	// together, counted by their configured memory. 0: no limit.
 	MaxVMMemory Size `yaml:"max_vm_memory"`
@@ -576,6 +582,9 @@ func (c *Config) Validate() error {
 	if c.Host.MaxCPUPercent < 0 || c.Host.MaxCPUPercent > 100 {
 		add("host.max_cpu_percent must be between 0 and 100")
 	}
+	if c.Host.MaxMemoryPSI < 0 || c.Host.MaxMemoryPSI > 100 {
+		add("host.max_memory_psi must be between 0 and 100")
+	}
 	if c.Host.IdleSeconds < 0 {
 		add("host.idle_seconds must not be negative")
 	}
@@ -871,6 +880,31 @@ func (r *RunnerSpec) QueueRepos() []string {
 // instead of independent GitHub queue polling.
 func (p *Pool) IsCoordinatedRunner() bool {
 	return p.Kind == KindRunner && p.Runner != nil && p.Runner.Coordinated
+}
+
+// JobMemoryFloor returns the minimum available host memory required to admit
+// a new job: min_available_memory when set, else reserve_memory.
+func (h Host) JobMemoryFloor() Size {
+	if h.MinAvailableMemory > 0 {
+		return h.MinAvailableMemory
+	}
+	return h.ReserveMemory
+}
+
+// EffectiveMaxMemoryPSI returns the Linux memory PSI "some avg10" percentage
+// ceiling above which no new job starts (default 10%).
+func (h Host) EffectiveMaxMemoryPSI() float64 {
+	if h.MaxMemoryPSI > 0 {
+		return h.MaxMemoryPSI
+	}
+	return 10
+}
+
+// ReclaimThreshold returns the host available memory threshold below which
+// packmule drops clean guest page cache on all running QEMU VMs (1 GiB above
+// the job admission floor).
+func (h Host) ReclaimThreshold() Size {
+	return h.JobMemoryFloor() + 1*GiB
 }
 
 // ValidHostName reports whether s is a valid Packmule host name.
