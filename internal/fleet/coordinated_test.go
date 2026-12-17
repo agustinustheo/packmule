@@ -537,8 +537,8 @@ func TestCoordinatedBusyBeforeGuestRefreshAndDrain(t *testing.T) {
 }
 
 // While the owner uses the host, a coordinated pool with slots_when_active
-// reports only those slots per VM, counts a job above them as busy, and gives
-// reservations only slots within them.
+// reports only those slots per VM, leaves jobs above them out of the report,
+// and gives reservations only slots within them.
 func TestCoordinatedSlotsWhenActive(t *testing.T) {
 	h := newCoordHarness(t)
 	m, _, _, _ := newCoordinatedManager(t, h, coordinatedYAML(h.agent.BaseURL))
