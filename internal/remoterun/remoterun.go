@@ -549,9 +549,12 @@ func sshArgs(t Target, known string) []string {
 func tryTarget(ctx context.Context, o Options, t Target, j *job, known string, wait int) (code int, started bool, err error) {
 	base := sshArgs(t, known)
 	dest := t.User + "@" + t.Host
-	// Reuse one SSH connection for init, git push, and run. Keep ControlPath
-	// short because macOS limits Unix domain socket paths to 104 bytes.
-	if ctlDir, cerr := os.MkdirTemp("", "pm-"); cerr == nil {
+	// Reuse one SSH connection for init, git push, and run. ssh binds the
+	// socket at ControlPath plus a random suffix, and macOS limits Unix socket
+	// paths to 104 bytes, so a long TMPDIR runs without reuse.
+	if ctlDir, cerr := os.MkdirTemp("", "pm-"); cerr == nil && len(ctlDir) > 80 {
+		os.RemoveAll(ctlDir)
+	} else if cerr == nil {
 		ctlPath := filepath.Join(ctlDir, "s")
 		base = append(base,
 			"-o", "ControlMaster=auto",

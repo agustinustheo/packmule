@@ -395,6 +395,10 @@ func (m *Manager) observe(ctx context.Context, pool *config.Pool, insts []lima.I
 				defer func() { <-sem }()
 				m.trustHostKey(pool, name, false)
 				st, err := m.guestStatus(ctx, name)
+				if err != nil {
+					// Lima's known_hosts may be new or reset: check it again.
+					m.clearPinnedKey(name)
+				}
 				if err == nil && st.Settings == wantHash {
 					m.trustHostKey(pool, name, true)
 				}
@@ -787,6 +791,9 @@ func (m *Manager) apply(ctx context.Context, pool *config.Pool, plan Plan, views
 			if err := m.Lima.Start(ctx, name); err != nil {
 				return err
 			}
+			// Lima writes known_hosts when it starts a VM for the first time,
+			// so the pin above may have had no file to change.
+			m.clearPinnedKey(name)
 			return m.syncGuest(ctx, pool, name, verdict, "")
 		})
 	}

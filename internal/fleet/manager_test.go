@@ -722,3 +722,33 @@ pools:
 		}
 	}
 }
+
+// Lima writes known_hosts when it starts a VM, so the agent pins the build box
+// key again after every start, even if it pinned it before.
+func TestBuildboxKeyPinnedAfterStart(t *testing.T) {
+	m, fl, _, logs := newManager(t, `
+host: {name: host1}
+pools:
+  - name: build
+    kind: buildbox
+    vms: {min: 1, max: 1}
+`)
+	pass(t, m)
+	pass(t, m)
+	vm := fl.vms["packmule-build-1"]
+	vm.inst.Status = lima.StatusStopped
+	fl.calls = nil
+	pass(t, m)
+	start, pinAfter := -1, false
+	for i, c := range fl.calls {
+		if c == "start packmule-build-1" {
+			start = i
+		}
+		if start >= 0 && i > start && c == "trust packmule-build-1 true" {
+			pinAfter = true
+		}
+	}
+	if start < 0 || !pinAfter {
+		t.Fatalf("want the key pinned after start, calls:\n%s\nlog:\n%s", strings.Join(fl.calls, "\n"), logs)
+	}
+}
