@@ -286,7 +286,8 @@ child=$!
 # ssh would wait for it, and must not hold the slot or worktree lock FDs.
 {
   exec {slot_fd}>&- {wfd}>&-
-  trap 'kill "$bg" 2>/dev/null; exit 0' TERM
+  bg=''
+  trap '[[ -n $bg ]] && kill "$bg" 2>/dev/null; exit 0' TERM
   cat <&4 > /dev/null 2>&1 &
   bg=$!
   wait "$bg"

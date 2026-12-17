@@ -40,8 +40,9 @@ of this pool runs at most `slots_when_active` jobs at once:
   to the next build box.
 - A runner pool registers runners only in the first `slots_when_active` slots
   of each VM and removes the idle runners above them. A coordinated pool
-  reports only those slots to the coordinator. The number of VMs does not grow
-  to make up for the slots.
+  reports only those slots to the coordinator. When jobs wait, the pool can
+  start more VMs up to `vms.max`, so it runs at most `vms.max` x
+  `slots_when_active` jobs.
 
 Low memory or high CPU use still stop the pool completely. Running jobs always
 finish, also in the slots above the limit.

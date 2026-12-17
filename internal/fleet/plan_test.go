@@ -274,6 +274,16 @@ func TestBrokenVMIsCheckedStoppedThenDeleted(t *testing.T) {
 	if plan := decide(broken); !reflect.DeepEqual(plan.Delete, []string{"packmule-build-1"}) {
 		t.Fatalf("still Broken after a stop: delete it, got %+v", plan)
 	}
+	// A busy host with recycle: vm deletes idle VMs, but still gives a Broken
+	// VM its stop first.
+	pool := runnerPool(0, 2, 1)
+	pool.Runner.Recycle = config.RecycleVM
+	vm := VMView{Name: "packmule-ci-1", N: 1, Status: lima.StatusBroken, BrokenFor: brokenAfter}
+	plan := Decide(Input{Pool: pool, Verdict: hostload.Verdict{Reason: "memory pressure is critical"}, StopWhenBusy: true,
+		VMs: []VMView{vm, runnerVM(2, "empty")}})
+	if !reflect.DeepEqual(plan.Stop, []string{"packmule-ci-1"}) || !reflect.DeepEqual(plan.Delete, []string{"packmule-ci-2"}) {
+		t.Fatalf("busy host with recycle: vm: stop the Broken VM, delete the idle one; got %+v", plan)
+	}
 }
 
 func TestUnreachableVMIsLeftAlone(t *testing.T) {
@@ -309,5 +319,14 @@ func TestRunnerSlotsWhenActive(t *testing.T) {
 	}
 	if v := poolVerdict(&pool, hostload.Verdict{Reason: "memory pressure is critical"}); v.Allow {
 		t.Fatal("memory pressure must still stop the pool")
+	}
+	// Jobs wait and the first VM has its 2 jobs: a second VM starts, as the
+	// coordinator counts vms.max x slots_when_active slots.
+	coord := pool
+	coord.VMs.Max = 2
+	coord.Runner.Coordinated = true
+	full := runnerVM(1, "busy", "busy", "empty", "empty")
+	if plan := Decide(Input{Pool: coord, Verdict: active, Queued: 1, VMs: []VMView{full}}); !reflect.DeepEqual(plan.Create, []int{2}) {
+		t.Fatalf("owner active, 2 of 2 slots busy, 1 waiting: start VM 2, got %+v", plan)
 	}
 }

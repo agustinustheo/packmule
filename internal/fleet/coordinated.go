@@ -445,12 +445,12 @@ func (m *Manager) buildPoolReport(cs *coordPoolState, includeUpdates bool) (coor
 			inFlightVMs++
 			existingUsableVMs++
 		case vm.Status == lima.StatusBroken:
-			unavailableSlots += pool.Slots
+			unavailableSlots += limit
 		case vm.Status == lima.StatusRunning:
 			runningVMs++
 			existingUsableVMs++
 			if vm.Guest == nil {
-				unavailableSlots += pool.Slots
+				unavailableSlots += limit
 				continue
 			}
 			if !vm.Guest.Ready {
@@ -495,7 +495,7 @@ func (m *Manager) buildPoolReport(cs *coordPoolState, includeUpdates bool) (coor
 
 	if !cs.baseValid && m.baseInBackoff(pool.Name) {
 		if uncreatable := pool.VMs.Max - existingUsableVMs; uncreatable > 0 {
-			unavailableSlots += uncreatable * pool.Slots
+			unavailableSlots += uncreatable * limit
 		}
 	}
 

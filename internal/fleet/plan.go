@@ -141,13 +141,15 @@ func Decide(in Input) Plan {
 	desired := capacity
 	switch pool.Kind {
 	case config.KindRunner:
+		// While the owner uses the host, each VM takes at most limit jobs.
+		limit := activeSlots(&pool, in.Verdict)
 		busy := 0
 		for _, vm := range running {
 			if pool.IsCoordinatedRunner() && in.Queued > 0 {
 				// Queued counts only unbound requests. A slot in backoff or
 				// awaiting cleanup cannot satisfy an additional request.
 				if vm.Guest == nil || vm.Outdated {
-					busy += pool.Slots
+					busy += limit
 					continue
 				}
 				occupied := 0
@@ -157,12 +159,12 @@ func Decide(in Input) Plan {
 						occupied++
 					}
 				}
-				busy += max(occupied, vm.Reserved)
+				busy += min(max(occupied, vm.Reserved), limit)
 			} else if vm.Guest != nil {
-				busy += vm.Guest.Busy()
+				busy += min(vm.Guest.Busy(), limit)
 			}
 		}
-		desired = ceilDiv(busy+in.Queued, pool.Slots)
+		desired = ceilDiv(busy+in.Queued, limit)
 	case config.KindBuildbox:
 		full := len(running) > 0
 		for _, vm := range running {
@@ -183,13 +185,13 @@ func Decide(in Input) Plan {
 				plan.Pause[vm.Name] = true
 			}
 			if in.StopWhenBusy && vm.Guest != nil && !vm.activeWork() {
-				plan.Stop = append(plan.Stop, vm.Name)
+				if recycleVM {
+					plan.Delete = append(plan.Delete, vm.Name)
+				} else {
+					plan.Stop = append(plan.Stop, vm.Name)
+				}
 				acted[vm.Name] = true
 			}
-		}
-		if recycleVM {
-			plan.Delete = append(plan.Delete, plan.Stop...)
-			plan.Stop = nil
 		}
 		return plan
 	}
