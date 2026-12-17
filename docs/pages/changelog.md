@@ -8,6 +8,9 @@ User-visible changes in each packmule release, newest first.
 
 ## Unreleased (main)
 
+- **Coordinated `recycle: vm` keeps `vms.min`.** When several used VMs wait for a recycle, the agent deletes only as many as the pool has above `vms.min` and recycles the rest. Before, it could delete them all, and the pool had no VM until it built a new one.
+- **Broken VM and base image backoff.** While the base image of a coordinated pool is in backoff, a Broken VM's slots count as unavailable only once, so the coordinator still sends jobs to the healthy VMs.
+
 ## v0.4.0
 
 - **`runner.keep_cache`.** Keep the job work folder (`_work`), the tool cache and the pnpm store of each runner slot between jobs, so CI does not download them again. Everything else in the slot user's home is still deleted. Use it only for trusted repositories. With it, runner slots also set `npm_config_store_dir` to the slot's pnpm store. packmule deletes a link in place of a kept folder and gives files that a job made as root back to the slot user.

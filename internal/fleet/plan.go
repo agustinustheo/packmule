@@ -223,6 +223,9 @@ func Decide(in Input) Plan {
 	}
 
 	healthy := capacity - recovering
+	// excess is shared by scale-down and the coordinated recycle below, so
+	// together they never take the pool under desired.
+	excess := max(0, healthy-desired)
 	grow := desired - capacity
 	if pool.Kind == config.KindRunner {
 		grow = max(min(work, pool.VMs.Max), pool.VMs.Min-recovering) - healthy
@@ -244,8 +247,7 @@ func Decide(in Input) Plan {
 				need--
 			}
 		}
-	case healthy > desired:
-		excess := healthy - desired
+	case excess > 0:
 		for i := len(running) - 1; i >= 0 && excess > 0; i-- {
 			vm := running[i]
 			if vm.Guest == nil || vm.activeWork() {
@@ -287,8 +289,9 @@ func Decide(in Input) Plan {
 			}
 			if recycleVM && s.Used {
 				if vm.Reserved == 0 {
-					if coordinated && healthy > desired {
+					if coordinated && excess > 0 {
 						plan.Delete = append(plan.Delete, vm.Name)
+						excess--
 					} else {
 						plan.Recycle = append(plan.Recycle, vm.Name)
 					}

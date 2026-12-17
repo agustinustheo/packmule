@@ -304,6 +304,10 @@ func TestBrokenVMIsCheckedStoppedThenDeleted(t *testing.T) {
 		if plan := Decide(Input{Pool: coord, Verdict: allow, VMs: []VMView{vm, used}}); !reflect.DeepEqual(plan.Recycle, []string{used.Name}) || len(plan.Delete) != 0 {
 			t.Fatalf("recycle: vm beside a Broken VM: recycle the used VM, got %+v", plan)
 		}
+		// Two used VMs and vms.min 1: one goes, the other is recycled.
+		if plan := Decide(Input{Pool: coord, Verdict: allow, VMs: []VMView{runnerVM(1, "used"), used}}); len(plan.Delete) != 1 || len(plan.Recycle) != 1 {
+			t.Fatalf("recycle: vm with one VM above vms.min: delete one, recycle one, got %+v", plan)
+		}
 	}
 	// A busy host with recycle: vm deletes idle VMs, but still gives a Broken
 	// VM its stop first.

@@ -438,6 +438,7 @@ func (m *Manager) buildPoolReport(cs *coordPoolState, includeUpdates bool) (coor
 	busySlots := 0
 	unavailableSlots := 0
 	existingUsableVMs := 0
+	brokenVMs := 0
 
 	for _, vm := range cs.views {
 		switch {
@@ -446,6 +447,7 @@ func (m *Manager) buildPoolReport(cs *coordPoolState, includeUpdates bool) (coor
 			existingUsableVMs++
 		case vm.Status == lima.StatusBroken:
 			unavailableSlots += limit
+			brokenVMs++
 		case vm.Status == lima.StatusRunning:
 			runningVMs++
 			existingUsableVMs++
@@ -493,7 +495,8 @@ func (m *Manager) buildPoolReport(cs *coordPoolState, includeUpdates bool) (coor
 	}
 
 	if !cs.baseValid && m.baseInBackoff(pool.Name) {
-		if uncreatable := pool.VMs.Max - existingUsableVMs; uncreatable > 0 {
+		// A Broken VM's slots are already unavailable above.
+		if uncreatable := pool.VMs.Max - existingUsableVMs - brokenVMs; uncreatable > 0 {
 			unavailableSlots += uncreatable * limit
 		}
 	}
