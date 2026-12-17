@@ -91,10 +91,6 @@ func rewritten(f string, fi os.FileInfo, p logPos) bool {
 	if !os.SameFile(fi, p.fi) || fi.Size() < p.off {
 		return true
 	}
-	// Written again to the same size: an append would have grown it.
-	if fi.Size() == p.off && !fi.ModTime().Equal(p.fi.ModTime()) {
-		return true
-	}
 	if len(p.tail) == 0 {
 		return false
 	}

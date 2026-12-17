@@ -1194,4 +1194,14 @@ pools:
 	if !v.PortClosed {
 		t.Fatalf("a refused connection must count as a closed port: %+v", v)
 	}
+	// A timeout between two refusals starts the count again.
+	refuse := m.DialPort
+	m.DialPort = func(context.Context, string) error { return context.DeadlineExceeded }
+	m.checkPort(t.Context(), pool, &VMView{Name: v.Name}, now.Add(time.Minute), true)
+	m.DialPort = refuse
+	v = VMView{Name: "packmule-build-1"}
+	m.checkPort(t.Context(), pool, &v, now.Add(5*time.Minute), true)
+	if !v.PortClosed || v.PortClosedFor != 0 {
+		t.Fatalf("refusals must be in a row: %+v", v)
+	}
 }
