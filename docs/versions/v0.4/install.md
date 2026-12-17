@@ -19,17 +19,17 @@ This step checks the requirements, installs the `packmule` binary, and checks th
 
 1. Install the binary. Pick one way:
 
-   - **With Go**, from the v0.4.1 release:
+   - **With Go**, from the v0.4.2 release:
 
      ```sh
-     go install github.com/agustinustheo/packmule/cmd/packmule@v0.4.1
+     go install github.com/agustinustheo/packmule/cmd/packmule@v0.4.2
      ```
 
      Add your Go bin directory (`$(go env GOPATH)/bin`) to `PATH`.
 
    - **Prebuilt**, for macOS or Linux on amd64 or arm64: download the archive for
      your platform from the
-     [v0.4.1 release](https://github.com/agustinustheo/packmule/releases/tag/v0.4.1),
+     [v0.4.2 release](https://github.com/agustinustheo/packmule/releases/tag/v0.4.2),
      check it against `checksums.txt`, unpack it, and put `packmule` on `PATH`.
 
    - **From a checkout**, to work on packmule itself:
@@ -50,5 +50,13 @@ This step checks the requirements, installs the `packmule` binary, and checks th
 ## What you should see
 
 `packmule version` prints the version string and exits with code 0.
+
+## Upgrade
+
+Install the new binary the same way. If the agent runs as a service, run
+`packmule service install` again, because it writes the service file for the
+new version. On Linux, then restart the agent with
+`systemctl --user restart packmule-agent`. On macOS, `packmule service install`
+restarts it. The VMs keep running while the agent restarts.
 
 Next, [run your first build box](first-build-box.md).

@@ -8,6 +8,8 @@ User-visible changes in each packmule release, newest first.
 
 ## Unreleased (main)
 
+## v0.4.2
+
 - **Agent restarts on Linux leave the VMs running.** The systemd unit that `packmule service install` writes now sets `KillMode=process`. Before, stopping or restarting the agent also killed the QEMU processes of its VMs, which could corrupt a guest's disk. After you upgrade, run `packmule service install` once, then restart the agent.
 
 ## v0.4.1
