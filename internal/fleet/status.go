@@ -103,10 +103,12 @@ func (m *Manager) Status(ctx context.Context) (*Report, error) {
 					r.Status = StatusStarting
 				}
 			}
-			if v.Status == lima.StatusRunning {
+			if capped, prio := m.Cfg.DiskLimits(); v.Status == lima.StatusRunning && (capped || prio != "normal") {
 				if d, err := m.Lima.DiskIO(in.Name); err == nil {
 					r.Disk = &d
 				}
+			}
+			if v.Status == lima.StatusRunning {
 				pr.Running++
 				// The guest's slots, because slots_when_active can lower them.
 				// A runner guest keeps all slots, so its pool's limit counts.

@@ -37,7 +37,9 @@ func DialQMP(sock string) (*QMP, error) {
 	if err != nil {
 		return nil, err
 	}
-	_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
+	// A few local commands: a monitor that does not answer in 3 s is hung,
+	// and must not hold up the pass.
+	_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
 	q := &QMP{conn: conn, r: bufio.NewReader(conn)}
 	if _, err := q.r.ReadBytes('\n'); err != nil { // the greeting
 		conn.Close()
@@ -94,7 +96,6 @@ func (q *QMP) run(cmd string, args any, out any) error {
 func (q *QMP) Drives() ([]Drive, error) {
 	var blocks []struct {
 		Device   string `json:"device"`
-		QDev     string `json:"qdev"`
 		Inserted *struct {
 			RO     bool  `json:"ro"`
 			BpsRd  int64 `json:"bps_rd"`
@@ -108,14 +109,11 @@ func (q *QMP) Drives() ([]Drive, error) {
 	}
 	var out []Drive
 	for _, b := range blocks {
-		if b.Inserted == nil || b.Inserted.RO {
+		// Lima names every drive; a drive without a name is not Lima's.
+		if b.Inserted == nil || b.Inserted.RO || b.Device == "" {
 			continue
 		}
-		name := b.Device
-		if name == "" {
-			name = b.QDev
-		}
-		out = append(out, Drive{Name: name, Limits: Limits{
+		out = append(out, Drive{Name: b.Device, Limits: Limits{
 			ReadBps: b.Inserted.BpsRd, WriteBps: b.Inserted.BpsWr,
 			ReadIOPS: b.Inserted.IopsRd, WriteIOPS: b.Inserted.IopsWr,
 		}})
@@ -123,8 +121,9 @@ func (q *QMP) Drives() ([]Drive, error) {
 	return out, nil
 }
 
-// SetLimits gives every writable disk the limits and returns the names of the
-// disks it changed.
+// SetLimits gives the writable disks the limits and returns the names of the
+// disks it changed. The disks share one throttle group, so the limits are
+// for the whole VM, also when it has more than one disk.
 func (q *QMP) SetLimits(l Limits) ([]string, error) {
 	drives, err := q.Drives()
 	if err != nil {
@@ -136,13 +135,9 @@ func (q *QMP) SetLimits(l Limits) ([]string, error) {
 			continue
 		}
 		args := map[string]any{
+			"device": d.Name, "group": "packmule",
 			"bps": 0, "bps_rd": l.ReadBps, "bps_wr": l.WriteBps,
 			"iops": 0, "iops_rd": l.ReadIOPS, "iops_wr": l.WriteIOPS,
-		}
-		if len(d.Name) > 0 && d.Name[0] == '/' {
-			args["id"] = d.Name // a qdev path
-		} else {
-			args["device"] = d.Name
 		}
 		if err := q.run("block_set_io_throttle", args, nil); err != nil {
 			return changed, err

@@ -225,7 +225,7 @@ pools:
     runner: {repo: acme/app}
   - name: box
     kind: buildbox
-    disk_io: {write_bandwidth: 50M}
+    disk_io: {write_bandwidth: 50M, read_iops: 0}
 `))
 	if err != nil {
 		t.Fatal(err)
@@ -234,11 +234,16 @@ pools:
 	if ci.ReadBandwidth != 60*MiB || ci.WriteBandwidth != 30*MiB || ci.ReadIOPS != 1500 || ci.WriteIOPS != 600 || ci.Priority != "normal" {
 		t.Errorf("pool ci gets host.disk_io, got %+v", ci)
 	}
-	if box.ReadBandwidth != 60*MiB || box.WriteBandwidth != 50*MiB || box.WriteIOPS != 600 {
-		t.Errorf("pool box overrides only write_bandwidth, got %+v", box)
+	if box.ReadBandwidth != 60*MiB || box.WriteBandwidth != 50*MiB || box.ReadIOPS != 0 || box.WriteIOPS != 600 {
+		t.Errorf("pool box overrides write_bandwidth and removes the read_iops cap, got %+v", box)
 	}
 	if capped, prio := cfg.DiskLimits(); !capped || prio != "normal" {
 		t.Errorf("DiskLimits = %v, %q", capped, prio)
+	}
+	// low needs BFQ, idle does not: doctor must check for the stricter one.
+	mixed := &Config{Pools: []Pool{{DiskIO: &DiskIOOverride{Priority: "idle"}}, {DiskIO: &DiskIOOverride{Priority: "low"}}, {}}}
+	if capped, prio := mixed.DiskLimits(); capped || prio != "low" {
+		t.Errorf("DiskLimits of idle and low pools = %v, %q, want low", capped, prio)
 	}
 
 	_, err = Parse([]byte(`

@@ -28,33 +28,36 @@ type DiskState struct {
 func (l *Limactl) SetDiskIO(name string, lim diskio.Limits, priority string) ([]string, error) {
 	dir := filepath.Join(l.Home, name)
 	var changed []string
+	var errs []error
 	q, err := diskio.DialQMP(filepath.Join(dir, "qmp.sock"))
 	switch {
 	case err == nil:
 		drives, err := q.SetLimits(lim)
 		q.Close()
 		if err != nil {
-			return changed, err
+			errs = append(errs, err)
 		}
 		if len(drives) > 0 {
 			changed = append(changed, "caps on "+strings.Join(drives, ", "))
 		}
 	case lim != (diskio.Limits{}):
 		if _, statErr := os.Stat(filepath.Join(dir, "qmp.sock")); os.IsNotExist(statErr) {
-			return changed, ErrNoQMP
+			err = ErrNoQMP
 		}
-		return changed, err
+		errs = append(errs, err)
 	}
+	// The priority does not depend on the monitor: set it also when that
+	// failed.
 	if pid := qemuPID(dir); pid > 0 {
 		ok, err := diskio.SetPriority(pid, priority)
 		if err != nil {
-			return changed, err
+			errs = append(errs, err)
 		}
 		if ok {
 			changed = append(changed, "priority "+priority)
 		}
 	}
-	return changed, nil
+	return changed, errors.Join(errs...)
 }
 
 // DiskIO reads the limits a running VM has now.

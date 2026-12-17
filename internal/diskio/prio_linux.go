@@ -26,6 +26,15 @@ func prioValue(priority string) int {
 	return 0
 }
 
+// samePrio compares two ioprio values. Class none is normal at any level:
+// kernels before 5.18 report a thread without an I/O context as none, level 4.
+func samePrio(a, b int) bool {
+	if a>>ioprioClassShift == 0 && b>>ioprioClassShift == 0 {
+		return true
+	}
+	return a == b
+}
+
 // SetPriority gives every thread of the process the disk priority (normal,
 // low or idle) and reports whether it changed one. A process may lower its
 // own priority without root. The kernel's BFQ scheduler honors all levels;
@@ -43,7 +52,7 @@ func SetPriority(pid int, priority string) (bool, error) {
 			continue
 		}
 		cur, _, errno := syscall.Syscall(syscall.SYS_IOPRIO_GET, ioprioWhoProcess, uintptr(tid), 0)
-		if errno == 0 && int(cur) == want {
+		if errno == 0 && samePrio(int(cur), want) {
 			continue
 		}
 		if _, _, errno := syscall.Syscall(syscall.SYS_IOPRIO_SET, ioprioWhoProcess, uintptr(tid), uintptr(want)); errno != 0 {
@@ -65,7 +74,7 @@ func Priority(pid int) (string, error) {
 		return "", errno
 	}
 	for _, p := range []string{"normal", "low", "idle"} {
-		if int(cur) == prioValue(p) {
+		if samePrio(int(cur), prioValue(p)) {
 			return p, nil
 		}
 	}

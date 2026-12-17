@@ -107,22 +107,33 @@ func (d DiskIO) Capped() bool {
 	return d.ReadBandwidth > 0 || d.WriteBandwidth > 0 || d.ReadIOPS > 0 || d.WriteIOPS > 0
 }
 
+// DiskIOOverride is a pool's disk_io. Each field it sets, 0 included,
+// replaces the one in host.disk_io.
+type DiskIOOverride struct {
+	ReadBandwidth  *Size  `yaml:"read_bandwidth"`
+	WriteBandwidth *Size  `yaml:"write_bandwidth"`
+	ReadIOPS       *int   `yaml:"read_iops"`
+	WriteIOPS      *int   `yaml:"write_iops"`
+	Priority       string `yaml:"priority"`
+}
+
 // PoolDiskIO returns the disk limits of the pool's VMs: host.disk_io, with
 // each value that the pool's disk_io sets in its place.
 func (c *Config) PoolDiskIO(p *Pool) DiskIO {
 	d := c.Host.DiskIO
 	if o := p.DiskIO; o != nil {
-		if o.ReadBandwidth > 0 {
-			d.ReadBandwidth = o.ReadBandwidth
+		set := func(dst *Size, v *Size) {
+			if v != nil {
+				*dst = *v
+			}
 		}
-		if o.WriteBandwidth > 0 {
-			d.WriteBandwidth = o.WriteBandwidth
+		set(&d.ReadBandwidth, o.ReadBandwidth)
+		set(&d.WriteBandwidth, o.WriteBandwidth)
+		if o.ReadIOPS != nil {
+			d.ReadIOPS = *o.ReadIOPS
 		}
-		if o.ReadIOPS > 0 {
-			d.ReadIOPS = o.ReadIOPS
-		}
-		if o.WriteIOPS > 0 {
-			d.WriteIOPS = o.WriteIOPS
+		if o.WriteIOPS != nil {
+			d.WriteIOPS = *o.WriteIOPS
 		}
 		if o.Priority != "" {
 			d.Priority = o.Priority
@@ -134,10 +145,11 @@ func (c *Config) PoolDiskIO(p *Pool) DiskIO {
 	return d
 }
 
-// DiskLimits reports whether any pool's VMs get a disk cap, and the lowest
-// disk priority a pool asks for.
+// DiskLimits reports whether any pool's VMs get a disk cap, and the disk
+// priority whose scheduler need is the strictest: low (needs BFQ) before
+// idle (BFQ or mq-deadline) before normal.
 func (c *Config) DiskLimits() (capped bool, priority string) {
-	rank := map[string]int{"normal": 0, "low": 1, "idle": 2}
+	rank := map[string]int{"normal": 0, "idle": 1, "low": 2}
 	priority = "normal"
 	for i := range c.Pools {
 		d := c.PoolDiskIO(&c.Pools[i])
@@ -217,7 +229,7 @@ type Pool struct {
 	ScaleDown   string   `yaml:"scale_down"`
 
 	// DiskIO overrides host.disk_io for the VMs of this pool.
-	DiskIO *DiskIO `yaml:"disk_io"`
+	DiskIO *DiskIOOverride `yaml:"disk_io"`
 
 	Runner   *RunnerSpec   `yaml:"runner"`
 	Buildbox *BuildboxSpec `yaml:"buildbox"`
@@ -610,8 +622,15 @@ func (c *Config) Validate() error {
 		if p.Slots < 1 || p.Slots > 32 {
 			add("%s: slots must be between 1 and 32", where)
 		}
-		if p.DiskIO != nil {
-			validateDiskIO(where+": disk_io", *p.DiskIO, add)
+		if o := p.DiskIO; o != nil {
+			d := DiskIO{Priority: o.Priority}
+			if o.ReadIOPS != nil {
+				d.ReadIOPS = *o.ReadIOPS
+			}
+			if o.WriteIOPS != nil {
+				d.WriteIOPS = *o.WriteIOPS
+			}
+			validateDiskIO(where+": disk_io", d, add)
 		}
 		if p.SlotsWhenActive < 0 || p.SlotsWhenActive > p.Slots {
 			add("%s: slots_when_active must be between 0 and slots", where)

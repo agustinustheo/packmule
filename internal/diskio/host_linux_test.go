@@ -37,6 +37,7 @@ func fakeHost(t *testing.T, scheduler string) Host {
 	link("sys/devices/pci/block/sda/sda3", "sys/class/block/sda3")
 	link("sys/devices/pci/block/sda", "sys/block/sda")
 	write("proc/swaps", "Filename Type Size Used Priority\n/dev/sda3 partition 8388604 0 -2\n/dev/zram0 partition 4194300 0 100\n")
+	write("proc/sys/kernel/osrelease", "6.8.0-147-generic\n")
 	write("proc/meminfo", "MemTotal:       16303216 kB\n")
 	write("proc/sys/vm/dirty_bytes", "0\n")
 	write("proc/sys/vm/dirty_ratio", "20\n")
@@ -64,6 +65,10 @@ func TestSchedulerCheck(t *testing.T) {
 	if f := h.checkScheduler("sda"); len(f) != 0 {
 		t.Errorf("mq-deadline honors the idle class: %v", f)
 	}
+	os.WriteFile(filepath.Join(h.ProcRoot, "sys/kernel/osrelease"), []byte("5.10.0-28-amd64\n"), 0o644)
+	if f := h.checkScheduler("sda"); len(f) != 1 {
+		t.Errorf("mq-deadline ignores the idle class before Linux 5.14: %v", f)
+	}
 	h.Priority = "low"
 	f := h.checkScheduler("sda")
 	if len(f) != 1 || !strings.Contains(f[0].Message, "mq-deadline scheduler") || !strings.Contains(f[0].Fix, "sudo modprobe bfq") || !strings.Contains(f[0].Fix, "/sys/block/sda/queue/scheduler") {
@@ -78,12 +83,25 @@ func TestSchedulerCheck(t *testing.T) {
 
 func TestSwapCheck(t *testing.T) {
 	h := fakeHost(t, "[bfq]")
+	if f := h.checkSwap("sda"); len(f) != 0 {
+		t.Errorf("zram in front of the disk swap is the recommended setup: %v", f)
+	}
+	os.WriteFile(filepath.Join(h.ProcRoot, "swaps"), []byte("Filename Type Size Used Priority\n/dev/sda3 partition 8388604 0 -2\n"), 0o644)
 	f := h.checkSwap("sda")
-	if len(f) != 1 || !strings.Contains(f[0].Message, "swap /dev/sda3 is on sda") || !strings.Contains(f[0].Fix, "swapoff /dev/sda3") {
-		t.Fatalf("swap on the VM disk: %+v", f)
+	if len(f) != 1 || !strings.Contains(f[0].Message, "swap /dev/sda3 is on sda") || !strings.Contains(f[0].Fix, "zram-generator.conf") {
+		t.Fatalf("swap on the VM disk without zram: %+v", f)
 	}
 	if f := h.checkSwap("nvme0n1"); len(f) != 0 {
-		t.Errorf("swap on another disk and zram are fine: %v", f)
+		t.Errorf("swap on another disk is fine: %v", f)
+	}
+}
+
+func TestCheckWithoutABlockDevice(t *testing.T) {
+	h := fakeHost(t, "[bfq]")
+	h.LimaHome = filepath.Join(t.TempDir(), "missing")
+	f := h.Check()
+	if len(f) < 3 || !strings.Contains(f[0].Message, "cannot find the disk that holds the VMs") {
+		t.Fatalf("an unknown disk is reported, and the dirty and other-VM checks still run: %+v", f)
 	}
 }
 

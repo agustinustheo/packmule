@@ -282,8 +282,9 @@ func (a *app) cmdStatus(ctx context.Context, args []string) (int, error) {
 	return 0, nil
 }
 
-// vmDisk shows the caps a running VM has now: read/write bandwidth, read/write
-// IOPS and the disk priority, such as "60M/30M 1500/600 low".
+// vmDisk shows the caps a running VM has now: read/write bandwidth per
+// second, read/write IOPS and the disk priority, such as
+// "60MiB/30MiB 1500/600 low".
 func vmDisk(d *lima.DiskState) string {
 	switch {
 	case d == nil:
@@ -295,8 +296,10 @@ func vmDisk(d *lima.DiskState) string {
 		switch {
 		case v == 0:
 			return "-"
-		case size:
-			return config.Size(v).String()
+		case size && v%int64(config.MiB) == 0:
+			return strconv.FormatInt(v/int64(config.MiB), 10) + "MiB"
+		case size && v%int64(config.KiB) == 0:
+			return strconv.FormatInt(v/int64(config.KiB), 10) + "KiB"
 		}
 		return strconv.FormatInt(v, 10)
 	}

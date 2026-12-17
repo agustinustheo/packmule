@@ -50,6 +50,7 @@ type fakeLima struct {
 	failStart map[string]bool
 	failSlot  bool
 	diskErr   error
+	diskCalls int
 }
 
 func newFakeLima() *fakeLima {
@@ -145,6 +146,7 @@ func (f *fakeLima) SaveLogs(name string) (string, error) {
 func (f *fakeLima) SetDiskIO(name string, lim diskio.Limits, priority string) ([]string, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.diskCalls++
 	vm, ok := f.vms[name]
 	if !ok || vm.inst.Status != lima.StatusRunning {
 		return nil, fmt.Errorf("%s is not running", name)
@@ -993,19 +995,22 @@ pools:
     runner: {repo: acme/app, labels: [packmule]}
 `)
 	pass(t, m)
-	fl.calls = nil
 	pass(t, m)
 	pass(t, m)
-	want := fmt.Sprintf("diskio packmule-ci-1 %v normal", diskio.Limits{ReadBps: 60 << 20, WriteBps: 30 << 20, ReadIOPS: 1500, WriteIOPS: 600})
+	lim := diskio.Limits{ReadBps: 60 << 20, WriteBps: 30 << 20, ReadIOPS: 1500, WriteIOPS: 600}
+	want := []string{
+		fmt.Sprintf("diskio packmule-ci-base %v normal", lim),
+		fmt.Sprintf("diskio packmule-ci-1 %v normal", lim),
+	}
 	var disk []string
 	for _, c := range fl.calls {
 		if strings.HasPrefix(c, "diskio") {
 			disk = append(disk, c)
 		}
 	}
-	// The first pass started the VM: the caps follow on the next pass, once.
-	if len(disk) != 1 || disk[0] != want {
-		t.Fatalf("disk calls %q, want once %q\nlog:\n%s", disk, want, logs)
+	// The base image VM and the VM get the caps when they start, once.
+	if strings.Join(disk, "|") != strings.Join(want, "|") {
+		t.Fatalf("disk calls %q, want %q\nlog:\n%s", disk, want, logs)
 	}
 	if !strings.Contains(logs.String(), "pool ci: packmule-ci-1: set caps") {
 		t.Errorf("the change is logged:\n%s", logs)
@@ -1016,5 +1021,14 @@ pools:
 	pass(t, m)
 	if n := strings.Count(logs.String(), "disk limits: "+lima.ErrNoQMP.Error()); n != 1 {
 		t.Errorf("the error is logged once, not %d times:\n%s", n, logs)
+	}
+}
+
+func TestManagerLeavesDisksAloneWithoutDiskIO(t *testing.T) {
+	m, fl, _, _ := newManager(t, runnerYAML)
+	pass(t, m)
+	pass(t, m)
+	if fl.diskCalls != 0 {
+		t.Fatalf("without disk_io the agent must not touch the VMs' disk limits, got %d calls", fl.diskCalls)
 	}
 }

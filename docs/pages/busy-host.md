@@ -64,28 +64,40 @@ host:
 ```
 
 - **Caps** limit the bandwidth (bytes per second) and the operations per
-  second of each VM's disks. They apply to every VM on its own: two VMs with a
-  60M read cap can read 120M together. QEMU applies them, so they work for
-  VMs that run on QEMU: on Linux always, on macOS only with
+  second of each VM. All disks of a VM share them, but every VM has its own:
+  two VMs with a 60M read cap can read 120M together. QEMU applies them, so
+  they work for VMs that run on QEMU: on Linux always, on macOS only with
   `lima.vm_type: qemu`. VMs on vz or krunkit get no caps, and `packmule
-  doctor` says so.
+  doctor` says so. The caps are what limits the writes of a build.
 - **`priority`** (Linux only) lowers the disk priority of the VMs against
   the owner's programs: `low` is the lowest best-effort level, `idle` gets the
-  disk only when nothing else uses it. `low` needs the BFQ I/O scheduler on
-  the disk that holds the VMs; `idle` also works with mq-deadline.
+  disk only when nothing else uses it. It acts on the VMs' reads and on the
+  writes a guest flushes. Most writes go through the host's page cache first,
+  and the kernel writes those back at its own priority, so use the write
+  caps for them. `low` needs the BFQ I/O scheduler on the disk that holds the
+  VMs; `idle` also works with mq-deadline from Linux 5.14.
   `packmule doctor` checks this and prints the commands that switch the disk
   to BFQ.
 
-The agent applies the caps and the priority to each running VM on every
-pass. They take effect at once, without a VM restart, and the agent sets them
-again after a VM starts. A change of `disk_io` reaches running VMs on the next
-pass. Removing a cap removes it from the running VMs too. Neither needs root.
+A pool's `disk_io` replaces each value it sets, also with `0`: `read_iops: 0`
+in a pool removes the host's read IOPS cap for that pool.
+
+The agent gives a VM the caps and the priority as soon as QEMU runs, so the
+boot and the base image build are capped too, and checks them on every pass.
+They take effect at once, without a VM restart, and need no root. A change of
+`disk_io` reaches running VMs on the next pass. When you remove `disk_io`, the
+agent removes the limits it set; after an agent restart, VMs keep them until
+they stop. Without `disk_io`, packmule does not touch the VMs' disk limits.
 
 On Linux, `packmule doctor` also looks for host settings that make a slow
 disk worse when `disk_io` is set, and prints a fix for each:
 
-- swap on the disk that holds the VMs (use zram instead),
-- dirty page limits above 512 MiB, which make a flush stall every program,
+- swap on the disk that holds the VMs with no zram swap in front of it (zram
+  with a higher priority, and the disk swap as a fallback, is the recommended
+  setup),
+- dirty page limits above 512 MiB, which make a flush stall every program.
+  With the kernel's default `dirty_ratio` of 20%, every host with more than
+  about 2.5 GiB of memory gets this note,
 - other QEMU VMs that packmule does not cap, such as Incus VMs.
 
 `packmule status` shows the caps and the priority each running VM has now

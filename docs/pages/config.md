@@ -59,7 +59,7 @@ pools:
       apt-get install -y nodejs
     idle_timeout: 15m        # how long an extra VM may sit idle before it scales down. Default 10m
     scale_down: stop         # stop keeps the disk for a fast start; delete frees the disk
-    disk_io: {write_bandwidth: 50M}  # each field set here replaces the one in host.disk_io
+    disk_io: {write_bandwidth: 50M, read_iops: 0}  # each field set here, 0 too, replaces host.disk_io's
     runner:
       repo: you/app          # or org: your-org with repos: [app, lib]
       labels: [packmule]       # self-hosted, linux and x64/arm64 are added
