@@ -8,6 +8,10 @@ User-visible changes in each packmule release, newest first.
 
 ## Unreleased (main)
 
+- **Disk caps and disk priority (`disk_io`).** `host.disk_io` caps the read and write bandwidth and IOPS of each VM's disks, and on Linux sets the VMs' disk priority to `low` or `idle`, so a slow disk stays usable for the owner. Pools can override each value. The agent applies them to running VMs on every pass, without a restart and without root. Caps need QEMU VMs (on macOS, `lima.vm_type: qemu`).
+- **Disk checks in `packmule doctor`.** With `disk_io` set, doctor checks on Linux that the disk scheduler honors the priority, and warns about swap on the VM disk, large dirty page limits and other QEMU VMs without caps, each with the commands that fix it.
+- **Disk in `packmule status`.** A `DISK` column shows the caps and priority each running VM has now, and on Linux a line shows the disk pressure when programs wait for the disk.
+
 ## v0.4.2
 
 - **Agent restarts on Linux leave the VMs running.** The systemd unit that `packmule service install` writes now sets `KillMode=process`. Before, stopping or restarting the agent also killed the QEMU processes of its VMs, which could corrupt a guest's disk. After you upgrade, run `packmule service install` once, then restart the agent.

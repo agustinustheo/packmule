@@ -6,6 +6,7 @@ import (
 	"strconv"
 
 	"github.com/agustinustheo/packmule/internal/config"
+	"github.com/agustinustheo/packmule/internal/diskio"
 	"github.com/agustinustheo/packmule/internal/hostload"
 	"github.com/agustinustheo/packmule/internal/lima"
 	"github.com/agustinustheo/packmule/internal/vmspec"
@@ -17,6 +18,8 @@ type VMReport struct {
 	CPUs     int    `json:"cpus"`
 	Memory   int64  `json:"memory"`
 	Endpoint string `json:"endpoint,omitempty"`
+	// Disk is the disk caps and priority the running VM has now.
+	Disk *lima.DiskState `json:"disk,omitempty"`
 }
 
 // StatusStarting is the VM status `packmule status` shows while the agent
@@ -48,6 +51,8 @@ type Report struct {
 	Pools   []PoolReport     `json:"pools"`
 	// Strays are packmule VMs whose pool is no longer in the config.
 	Strays []string `json:"strays,omitempty"`
+	// DiskPressure is the host's disk pressure. Only Linux reports it.
+	DiskPressure *diskio.Pressure `json:"disk_pressure,omitempty"`
 }
 
 // Status observes everything without changing anything.
@@ -62,6 +67,9 @@ func (m *Manager) Status(ctx context.Context) (*Report, error) {
 		return nil, err
 	}
 	rep := &Report{Host: m.Cfg.Host.Name}
+	if p, ok := (diskio.Host{}).ReadPressure(); ok {
+		rep.DiskPressure = &p
+	}
 	if load, err := m.sampleLoad(ctx, insts); err != nil {
 		rep.Verdict = hostload.Verdict{Reason: "cannot measure the host load: " + err.Error()}
 	} else {
@@ -96,6 +104,9 @@ func (m *Manager) Status(ctx context.Context) (*Report, error) {
 				}
 			}
 			if v.Status == lima.StatusRunning {
+				if d, err := m.Lima.DiskIO(in.Name); err == nil {
+					r.Disk = &d
+				}
 				pr.Running++
 				// The guest's slots, because slots_when_active can lower them.
 				// A runner guest keeps all slots, so its pool's limit counts.

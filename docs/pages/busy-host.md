@@ -47,6 +47,53 @@ Jobs that were already running in other slots when the owner came back finish, s
 for a while a VM can run more than `slots_when_active` jobs. Low memory or high
 CPU use still hold the whole pool back, as above. Running jobs always finish.
 
+## A slow disk
+
+A build that writes a lot can fill a slow disk so that the owner's programs
+wait seconds for every file. `host.disk_io` caps the disk use of each VM, and
+a pool can change any of its values with its own `disk_io`:
+
+```yaml
+host:
+  disk_io:
+    read_bandwidth: 60M
+    write_bandwidth: 30M
+    read_iops: 1500
+    write_iops: 600
+    priority: low
+```
+
+- **Caps** limit the bandwidth (bytes per second) and the operations per
+  second of each VM's disks. They apply to every VM on its own: two VMs with a
+  60M read cap can read 120M together. QEMU applies them, so they work for
+  VMs that run on QEMU: on Linux always, on macOS only with
+  `lima.vm_type: qemu`. VMs on vz or krunkit get no caps, and `packmule
+  doctor` says so.
+- **`priority`** (Linux only) lowers the disk priority of the VMs against
+  the owner's programs: `low` is the lowest best-effort level, `idle` gets the
+  disk only when nothing else uses it. `low` needs the BFQ I/O scheduler on
+  the disk that holds the VMs; `idle` also works with mq-deadline.
+  `packmule doctor` checks this and prints the commands that switch the disk
+  to BFQ.
+
+The agent applies the caps and the priority to each running VM on every
+pass. They take effect at once, without a VM restart, and the agent sets them
+again after a VM starts. A change of `disk_io` reaches running VMs on the next
+pass. Removing a cap removes it from the running VMs too. Neither needs root.
+
+On Linux, `packmule doctor` also looks for host settings that make a slow
+disk worse when `disk_io` is set, and prints a fix for each:
+
+- swap on the disk that holds the VMs (use zram instead),
+- dirty page limits above 512 MiB, which make a flush stall every program,
+- other QEMU VMs that packmule does not cap, such as Incus VMs.
+
+`packmule status` shows the caps and the priority each running VM has now
+in the `DISK` column, read bandwidth/write bandwidth, read IOPS/write IOPS and
+priority, such as `60MiB/30MiB 1500/600 low` (`-` is no cap). On Linux it
+also shows the disk pressure (`/proc/pressure/io`) when programs waited for
+the disk in the last 10 seconds.
+
 ## AirDrop off while a job runs (macOS)
 
 AirDrop and other Apple features use the `awdl0` interface. While it is busy,

@@ -17,6 +17,12 @@ host:
   awdl_off_while_busy: false # macOS only: AirDrop (awdl0) off while a job runs; needs a sudoers rule
   interval: 15s              # time between agent passes
   state_dir: ~/.local/state/packmule  # root for per-config state
+  disk_io:                   # caps for EACH VM's disks, so a slow disk stays usable. Default: none
+    read_bandwidth: 60M      # bytes per second; 0 or unset: no cap
+    write_bandwidth: 30M
+    read_iops: 1500
+    write_iops: 600
+    priority: low            # Linux only: normal (default), low or idle disk priority of the VMs
 
 lima:
   limactl: limactl
@@ -53,6 +59,7 @@ pools:
       apt-get install -y nodejs
     idle_timeout: 15m        # how long an extra VM may sit idle before it scales down. Default 10m
     scale_down: stop         # stop keeps the disk for a fast start; delete frees the disk
+    disk_io: {write_bandwidth: 50M}  # each field set here replaces the one in host.disk_io
     runner:
       repo: you/app          # or org: your-org with repos: [app, lib]
       labels: [packmule]       # self-hosted, linux and x64/arm64 are added

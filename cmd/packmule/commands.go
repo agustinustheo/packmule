@@ -233,6 +233,9 @@ func (a *app) cmdStatus(ctx context.Context, args []string) (int, error) {
 		}
 		fmt.Fprintln(a.stdout)
 	}
+	if p := rep.DiskPressure; p != nil && p.Some >= 1 {
+		fmt.Fprintf(a.stdout, "Disk pressure: programs waited for the disk %.0f%% of the last 10 s (all at once %.0f%%).\n\n", p.Some, p.Full)
+	}
 	w := tabwriter.NewWriter(a.stdout, 0, 2, 2, ' ', 0)
 	fmt.Fprintln(w, "POOL\tKIND\tVMS\tSLOTS/VM\tBUSY\tSCALE\tBASE IMAGE")
 	for _, p := range rep.Pools {
@@ -255,10 +258,20 @@ func (a *app) cmdStatus(ctx context.Context, args []string) (int, error) {
 	if any {
 		fmt.Fprintln(a.stdout)
 		w = tabwriter.NewWriter(a.stdout, 0, 2, 2, ' ', 0)
-		fmt.Fprintln(w, "VM\tSTATE\tCPUS\tMEMORY\tJOBS\tNOTE")
+		capped, priority := cfg.DiskLimits()
+		showDisk := capped || priority != "normal"
+		head := "VM\tSTATE\tCPUS\tMEMORY\tJOBS\tNOTE"
+		if showDisk {
+			head = "VM\tSTATE\tCPUS\tMEMORY\tJOBS\tDISK\tNOTE"
+		}
+		fmt.Fprintln(w, head)
 		for _, p := range rep.Pools {
 			for _, v := range p.VMs {
-				fmt.Fprintf(w, "%s\t%s\t%d\t%s\t%s\t%s\n", v.Name, vmState(v.VMView), v.CPUs, config.Size(v.Memory).String(), vmJobs(p, v.VMView), vmNote(p, v))
+				disk := ""
+				if showDisk {
+					disk = vmDisk(v.Disk) + "\t"
+				}
+				fmt.Fprintf(w, "%s\t%s\t%d\t%s\t%s\t%s%s\n", v.Name, vmState(v.VMView), v.CPUs, config.Size(v.Memory).String(), vmJobs(p, v.VMView), disk, vmNote(p, v))
 			}
 		}
 		w.Flush()
@@ -267,6 +280,28 @@ func (a *app) cmdStatus(ctx context.Context, args []string) (int, error) {
 		fmt.Fprintf(a.stdout, "\nThese packmule VMs belong to no pool in the config: %s. Inspect them with LIMA_HOME=%q limactl list.\n", strings.Join(rep.Strays, ", "), cfg.Lima.Home)
 	}
 	return 0, nil
+}
+
+// vmDisk shows the caps a running VM has now: read/write bandwidth, read/write
+// IOPS and the disk priority, such as "60M/30M 1500/600 low".
+func vmDisk(d *lima.DiskState) string {
+	switch {
+	case d == nil:
+		return "-"
+	case !d.QEMU:
+		return "no caps (not QEMU)"
+	}
+	num := func(v int64, size bool) string {
+		switch {
+		case v == 0:
+			return "-"
+		case size:
+			return config.Size(v).String()
+		}
+		return strconv.FormatInt(v, 10)
+	}
+	l := d.Limits
+	return fmt.Sprintf("%s/%s %s/%s %s", num(l.ReadBps, true), num(l.WriteBps, true), num(l.ReadIOPS, false), num(l.WriteIOPS, false), d.Priority)
 }
 
 func vmState(v fleet.VMView) string {

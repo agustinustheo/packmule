@@ -16,6 +16,7 @@ import (
 	"text/template"
 
 	"github.com/agustinustheo/packmule/internal/config"
+	"github.com/agustinustheo/packmule/internal/diskio"
 	"github.com/agustinustheo/packmule/internal/hostload"
 	"github.com/agustinustheo/packmule/internal/lima"
 	"github.com/agustinustheo/packmule/internal/state"
@@ -260,6 +261,7 @@ func (a *app) cmdDoctor(ctx context.Context, args []string) (int, error) {
 			}
 		}
 	}
+	diskChecks(cfg, add, warn)
 	if cfg.HasCoordinatedPools() {
 		cc := coordinatorFor(cfg)
 		if err := cc.Healthz(ctx); err != nil {
@@ -271,6 +273,25 @@ func (a *app) cmdDoctor(ctx context.Context, args []string) (int, error) {
 		}
 	}
 	return a.printChecks(checks)
+}
+
+// diskChecks looks at the host settings that the disk caps and priority
+// depend on. It runs only when the config sets them.
+func diskChecks(cfg *config.Config, add func(bool, string, ...any), warn func(string, ...any)) {
+	capped, priority := cfg.DiskLimits()
+	if !capped && priority == "normal" {
+		return
+	}
+	if capped && runtime.GOOS == "darwin" && cfg.Lima.VMType != "qemu" {
+		warn("disk caps: VMs on vz have no QEMU monitor, so packmule cannot cap their disks. Set lima.vm_type: qemu; VMs made after that get the caps")
+	}
+	findings := diskio.Host{LimaHome: cfg.Lima.Home, Priority: priority}.Check()
+	for _, f := range findings {
+		warn("disk: %s. Fix:\n        %s", f.Message, strings.ReplaceAll(f.Fix, "\n", "\n        "))
+	}
+	if len(findings) == 0 && runtime.GOOS == "linux" {
+		add(true, "disk: the host settings let the disk caps and priority work")
+	}
 }
 
 func (a *app) printChecks(checks []check) (int, error) {

@@ -85,6 +85,68 @@ type Host struct {
 	Interval Duration `yaml:"interval"`
 	// StateDir holds keys, overrides and logs.
 	StateDir string `yaml:"state_dir"`
+	// DiskIO limits the disk use of each VM, so a slow disk stays usable
+	// for the owner. Pools can override it.
+	DiskIO DiskIO `yaml:"disk_io"`
+}
+
+// DiskIO caps the disk use of one VM. 0 leaves a value without a cap.
+type DiskIO struct {
+	// ReadBandwidth and WriteBandwidth are bytes per second, such as 60M.
+	ReadBandwidth  Size `yaml:"read_bandwidth"`
+	WriteBandwidth Size `yaml:"write_bandwidth"`
+	ReadIOPS       int  `yaml:"read_iops"`
+	WriteIOPS      int  `yaml:"write_iops"`
+	// Priority is normal (the default), low or idle: the disk priority of the
+	// VM against the owner's programs. Linux only.
+	Priority string `yaml:"priority"`
+}
+
+// Capped reports whether d sets a bandwidth or IOPS cap.
+func (d DiskIO) Capped() bool {
+	return d.ReadBandwidth > 0 || d.WriteBandwidth > 0 || d.ReadIOPS > 0 || d.WriteIOPS > 0
+}
+
+// PoolDiskIO returns the disk limits of the pool's VMs: host.disk_io, with
+// each value that the pool's disk_io sets in its place.
+func (c *Config) PoolDiskIO(p *Pool) DiskIO {
+	d := c.Host.DiskIO
+	if o := p.DiskIO; o != nil {
+		if o.ReadBandwidth > 0 {
+			d.ReadBandwidth = o.ReadBandwidth
+		}
+		if o.WriteBandwidth > 0 {
+			d.WriteBandwidth = o.WriteBandwidth
+		}
+		if o.ReadIOPS > 0 {
+			d.ReadIOPS = o.ReadIOPS
+		}
+		if o.WriteIOPS > 0 {
+			d.WriteIOPS = o.WriteIOPS
+		}
+		if o.Priority != "" {
+			d.Priority = o.Priority
+		}
+	}
+	if d.Priority == "" {
+		d.Priority = "normal"
+	}
+	return d
+}
+
+// DiskLimits reports whether any pool's VMs get a disk cap, and the lowest
+// disk priority a pool asks for.
+func (c *Config) DiskLimits() (capped bool, priority string) {
+	rank := map[string]int{"normal": 0, "low": 1, "idle": 2}
+	priority = "normal"
+	for i := range c.Pools {
+		d := c.PoolDiskIO(&c.Pools[i])
+		capped = capped || d.Capped()
+		if rank[d.Priority] > rank[priority] {
+			priority = d.Priority
+		}
+	}
+	return capped, priority
 }
 
 // Lima settings shared by all pools.
@@ -153,6 +215,9 @@ type Pool struct {
 	// before it scales down.
 	IdleTimeout Duration `yaml:"idle_timeout"`
 	ScaleDown   string   `yaml:"scale_down"`
+
+	// DiskIO overrides host.disk_io for the VMs of this pool.
+	DiskIO *DiskIO `yaml:"disk_io"`
 
 	Runner   *RunnerSpec   `yaml:"runner"`
 	Buildbox *BuildboxSpec `yaml:"buildbox"`
@@ -464,6 +529,20 @@ func withDefaultLabels(labels []string) []string {
 	return append(out, labels...)
 }
 
+func validateDiskIO(where string, d DiskIO, add func(string, ...any)) {
+	if d.ReadIOPS < 0 || d.WriteIOPS < 0 {
+		add("%s: read_iops and write_iops must not be negative", where)
+	}
+	switch d.Priority {
+	case "", "normal", "low", "idle":
+	default:
+		add("%s: priority must be normal, low or idle, not %q", where, d.Priority)
+	}
+	if d.Priority != "" && d.Priority != "normal" && runtime.GOOS != "linux" {
+		add("%s: priority works only on Linux; remove it on %s", where, runtime.GOOS)
+	}
+}
+
 // Validate checks the config and names every problem it finds.
 func (c *Config) Validate() error {
 	var errs []string
@@ -487,6 +566,7 @@ func (c *Config) Validate() error {
 	if c.Host.Interval.D() < 5*time.Second {
 		add("host.interval must be at least 5s")
 	}
+	validateDiskIO("host.disk_io", c.Host.DiskIO, add)
 	if !templateRe.MatchString(c.Lima.Template) {
 		add("lima.template %q is not a Lima template name such as ubuntu-24.04", c.Lima.Template)
 	}
@@ -529,6 +609,9 @@ func (c *Config) Validate() error {
 		}
 		if p.Slots < 1 || p.Slots > 32 {
 			add("%s: slots must be between 1 and 32", where)
+		}
+		if p.DiskIO != nil {
+			validateDiskIO(where+": disk_io", *p.DiskIO, add)
 		}
 		if p.SlotsWhenActive < 0 || p.SlotsWhenActive > p.Slots {
 			add("%s: slots_when_active must be between 0 and slots", where)

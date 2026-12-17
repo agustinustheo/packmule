@@ -19,6 +19,7 @@ import (
 
 	"github.com/agustinustheo/packmule/internal/config"
 	"github.com/agustinustheo/packmule/internal/coordinator"
+	"github.com/agustinustheo/packmule/internal/diskio"
 	"github.com/agustinustheo/packmule/internal/github"
 	"github.com/agustinustheo/packmule/internal/guest"
 	"github.com/agustinustheo/packmule/internal/hostload"
@@ -67,6 +68,8 @@ type Manager struct {
 	baseLocks      map[string]*sync.Mutex
 	repoChecks     map[string]repoCheck
 	lastNotes      map[string]string
+	// diskErr is the last disk limit error logged per VM, so it is logged once.
+	diskErr        map[string]string
 	nextStandalone time.Time
 	lastPrune      map[string]time.Time
 	versionAt      time.Time
@@ -114,6 +117,7 @@ func (m *Manager) init() {
 	m.baseLocks = map[string]*sync.Mutex{}
 	m.repoChecks = map[string]repoCheck{}
 	m.lastNotes = map[string]string{}
+	m.diskErr = map[string]string{}
 	m.lastPrune = map[string]time.Time{}
 	m.updating = map[string]bool{}
 	m.vmBusy = map[string]bool{}
@@ -306,6 +310,7 @@ func (m *Manager) observeAndMaintain(ctx context.Context, pool *config.Pool, ins
 		return "", nil, "", err
 	}
 	views = m.observe(ctx, pool, insts, spec, verdict, true)
+	m.applyDiskIO(pool, views)
 	if pool.Kind == config.KindRunner {
 		block = m.runnerBlock(ctx, pool)
 		if block == "" {
@@ -343,6 +348,38 @@ func (m *Manager) passPool(ctx context.Context, pool *config.Pool, pinned bool, 
 		queued = m.queued(ctx, pool)
 	}
 	return m.planAndApply(ctx, pool, pinned, views, queued, verdict, block), nil
+}
+
+// applyDiskIO gives each running VM of the pool the pool's disk caps and
+// disk priority. QEMU forgets the caps when the VM stops, so every pass
+// applies them again; a VM that already has them is left alone. This also
+// covers VMs that ran before the caps were set: they need no restart.
+func (m *Manager) applyDiskIO(pool *config.Pool, views []VMView) {
+	d := m.Cfg.PoolDiskIO(pool)
+	lim := diskio.Limits{
+		ReadBps: int64(d.ReadBandwidth), WriteBps: int64(d.WriteBandwidth),
+		ReadIOPS: int64(d.ReadIOPS), WriteIOPS: int64(d.WriteIOPS),
+	}
+	for _, v := range views {
+		if v.Status != lima.StatusRunning || v.InFlight {
+			continue
+		}
+		changed, err := m.Lima.SetDiskIO(v.Name, lim, d.Priority)
+		msg := ""
+		if err != nil {
+			msg = err.Error()
+		}
+		m.mu.Lock()
+		same := m.diskErr[v.Name] == msg
+		m.diskErr[v.Name] = msg
+		m.mu.Unlock()
+		if err != nil && !same {
+			m.Log.Printf("pool %s: %s: disk limits: %v", pool.Name, v.Name, err)
+		}
+		if len(changed) > 0 {
+			m.Log.Printf("pool %s: %s: set %s", pool.Name, v.Name, strings.Join(changed, ", "))
+		}
+	}
 }
 
 func (m *Manager) logNotes(pool string, notes []string) {
