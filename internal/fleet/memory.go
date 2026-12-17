@@ -18,8 +18,11 @@ type memBudget struct {
 	left int64
 	// why names the limit that left comes from, for the planner's note.
 	why string
-	// live is why with the numbers of this pass, for the coordinator.
-	live string
+	// The numbers of this pass, for the coordinator's reason: maxVM is
+	// host.max_vm_memory when it is the limit, else 0; avail is what is
+	// available; taken is what packmule VMs have (maxVM) or will still take
+	// (reserve), new starts and creates of this pass included.
+	maxVM, avail, taken int64
 }
 
 // vmMemory returns the memory of the packmule VMs whose QEMU or VM process
@@ -119,19 +122,16 @@ func (m *Manager) newMemBudget(load hostload.Load, loadOK bool, insts []lima.Ins
 	// them once, not on every pass; packmule status shows the numbers.
 	if loadOK {
 		b = memBudget{limited: true,
-			left: load.MemAvailable - unused - starting - int64(m.Cfg.Host.ReserveMemory),
-			why:  fmt.Sprintf("host.reserve_memory (%s) would not stay available once the VMs use their memory", m.Cfg.Host.ReserveMemory),
-			live: fmt.Sprintf("host.reserve_memory %s, %s available", m.Cfg.Host.ReserveMemory, config.Size(load.MemAvailable))}
-		if promised := unused + starting; promised > 0 {
-			b.live += fmt.Sprintf(", of which packmule VMs will still take %s", config.Size(promised))
-		}
+			left:  load.MemAvailable - unused - starting - int64(m.Cfg.Host.ReserveMemory),
+			why:   fmt.Sprintf("host.reserve_memory (%s) would not stay available once the VMs use their memory", m.Cfg.Host.ReserveMemory),
+			avail: load.MemAvailable, taken: unused + starting}
 	}
 	if max := int64(m.Cfg.Host.MaxVMMemory); max > 0 {
 		left := max - running - starting
 		if !b.limited || left < b.left {
 			b = memBudget{limited: true, left: left,
-				why:  fmt.Sprintf("packmule VMs would have more than host.max_vm_memory (%s)", config.Size(max)),
-				live: fmt.Sprintf("host.max_vm_memory %s, packmule VMs have %s", config.Size(max), config.Size(running+starting))}
+				why:   fmt.Sprintf("packmule VMs would have more than host.max_vm_memory (%s)", config.Size(max)),
+				maxVM: max, taken: running + starting}
 		}
 	}
 	return b
@@ -154,8 +154,15 @@ func (m *Manager) memRoom(pool *config.Pool) (room int, limited bool, why string
 // coordinator, which shows it once per heartbeat instead of logging it.
 func (m *Manager) memReason(pool *config.Pool) string {
 	m.mu.Lock()
-	live := m.mem.live
+	b := m.mem
 	m.mu.Unlock()
+	if b.maxVM > 0 {
+		return fmt.Sprintf("not enough memory for another %s VM: host.max_vm_memory %s, packmule VMs have %s", pool.Memory, config.Size(b.maxVM), config.Size(b.taken))
+	}
+	live := fmt.Sprintf("host.reserve_memory %s, %s available", m.Cfg.Host.ReserveMemory, config.Size(b.avail))
+	if b.taken > 0 {
+		live += fmt.Sprintf(", of which packmule VMs will still take %s", config.Size(b.taken))
+	}
 	return fmt.Sprintf("not enough memory for another %s VM: %s", pool.Memory, live)
 }
 
@@ -163,5 +170,6 @@ func (m *Manager) memReason(pool *config.Pool) string {
 func (m *Manager) takeMem(n int, pool *config.Pool) {
 	m.mu.Lock()
 	m.mem.left -= int64(n) * int64(pool.Memory)
+	m.mem.taken += int64(n) * int64(pool.Memory)
 	m.mu.Unlock()
 }

@@ -125,23 +125,29 @@ host:
   `packmule doctor` checks this and prints the commands that switch the disk
   to BFQ.
 
-  The priority only orders the processes inside one cgroup. BFQ first shares
-  the disk between cgroups by their weight (`io.bfq.weight`, `io.weight`;
-  default 100), and only then by priority inside each. QEMU runs in the
-  agent's cgroup: the systemd user unit `packmule-agent.service`, under
-  `user@UID.service`. systemd does not give the io controller to user
-  managers by default, so for the disk the whole `user@UID.service` is one
-  cgroup. `priority: low` puts the VMs behind the agent and the other
-  programs of that user's systemd units, not behind system services such as
-  another app's system unit: those compete with `user@UID.service` by its
-  weight. The user unit cannot change this itself: a weight inside
-  `user@UID.service` would compete only with the rest of that user's units.
-  When the priority is `low` or `idle`, the disk uses BFQ and the weight of
-  `user@UID.service` (or of the agent's system service) is 100 or more,
-  `packmule doctor` says so and prints the fix, `sudo systemctl set-property
-  user@UID.service IOWeight=10`. That lowers the disk weight of every program
-  of that user, so use it on a host where that user only runs packmule. On
-  other hosts, rely on the caps.
+  The priority only orders the processes inside one cgroup. BFQ shares the
+  disk between sibling cgroups by their weight (`io.bfq.weight`,
+  `io.weight`; default 100) at each level of the cgroup tree, and only below
+  that by priority. QEMU runs in the agent's cgroup, the systemd user unit
+  `packmule-agent.service` under `user@UID.service`. Which weight counts
+  depends on where the program you want to protect runs: compare `cat
+  /proc/PID/cgroup` of that program and of QEMU, and find the first level
+  where they differ.
+
+  - A system service (under `system.slice`) competes with `user.slice`, so
+    `priority` does not help against it. `sudo systemctl set-property
+    user.slice IOWeight=10` does, but it lowers every logged-in user's
+    programs, a desktop session too.
+  - Another user unit of the same user, such as an app that runs as a
+    `systemctl --user` service, competes with `packmule-agent.service` as a
+    sibling only if systemd gives the io controller to the user manager
+    (`Delegate=io` for `user@.service`; it does not by default). Then
+    `systemctl --user set-property packmule-agent.service IOWeight=10`
+    lowers the VMs against it. Without the io controller there, all units
+    of the user share one weight, and `priority` puts the VMs behind them.
+
+  The `disk_io` caps work whatever the cgroups are, so they are what
+  protects other programs on every host.
 
 A pool's `disk_io` replaces each value it sets, also with `0`: `read_iops: 0`
 in a pool removes the host's read IOPS cap for that pool.

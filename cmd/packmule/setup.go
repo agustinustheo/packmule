@@ -221,6 +221,9 @@ func (a *app) cmdDoctor(ctx context.Context, args []string) (int, error) {
 
 	insts, err := lc.List(ctx)
 	add(err == nil, "Lima home %s: %s", lc.Home, errText(err, "ready"))
+	if err != nil {
+		sshFailed()
+	}
 	running := map[string]bool{}
 	for _, in := range insts {
 		running[in.Name] = in.Status == lima.StatusRunning
@@ -304,13 +307,14 @@ func sshHint(goos string, getenv func(string) string, cfg *config.Config) string
 	if goos != "darwin" || (getenv("SSH_CONNECTION") == "" && getenv("SSH_TTY") == "") {
 		return ""
 	}
-	tokenCmd := "gh auth token"
-	if cfg != nil && len(cfg.GitHub.TokenCommand) > 0 {
-		tokenCmd = strings.Join(cfg.GitHub.TokenCommand, " ")
+	// A custom command can hold a secret in its arguments: name it only.
+	tokenCmd := "`gh auth token`"
+	if cfg != nil && len(cfg.GitHub.TokenCommand) > 0 && strings.Join(cfg.GitHub.TokenCommand, " ") != "gh auth token" {
+		tokenCmd = "github.token_command"
 	}
 	return "this is an SSH session: its PATH and locked login keychain differ from the agent's. " +
 		"The agent uses the PATH from its launchd job (~/Library/LaunchAgents/run.packmule.agent.plist) " +
-		"and runs `" + tokenCmd + "` in the login session, where the keychain is unlocked. " +
+		"and runs " + tokenCmd + " in the login session, where the keychain is unlocked. " +
 		"Run doctor in a login session on the Mac, or run `security unlock-keychain` and set PATH as in that plist first"
 }
 

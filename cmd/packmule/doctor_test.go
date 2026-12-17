@@ -31,6 +31,12 @@ func TestSSHHint(t *testing.T) {
 			t.Errorf("hint lacks %q: %q", want, h)
 		}
 	}
+	// A custom command may carry a secret in its arguments: the hint names
+	// the field only.
+	cfg.GitHub.TokenCommand = []string{"op", "read", "op://vault/SECRET-ITEM"}
+	if h := sshHint("darwin", getenv, cfg); strings.Contains(h, "SECRET-ITEM") || !strings.Contains(h, "runs github.token_command in the login session") {
+		t.Errorf("hint must name github.token_command, not its arguments: %q", h)
+	}
 	delete(env, "SSH_CONNECTION")
 	env["SSH_TTY"] = "/dev/ttys001"
 	if sshHint("darwin", getenv, nil) == "" {

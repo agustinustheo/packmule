@@ -141,6 +141,19 @@ func TestCoordinatedReportSaysWhyMemoryMakesSlotsUnavailable(t *testing.T) {
 	if r, _ = m.buildPoolReport(cs, false); r.UnavailableSlots != 0 || r.Reason != "" {
 		t.Fatalf("the second VM fits: want no unavailable slot and no reason, got %+v", r)
 	}
+
+	// A VM the planner started in this pass counts in the numbers too.
+	mem = m.newMemBudget(hostload.Load{MemAvailable: int64(64 * config.GiB)}, true, nil)
+	m.mu.Lock()
+	m.mem = mem
+	m.mu.Unlock()
+	m.takeMem(1, &pool)
+	cs.views = nil
+	r, _ = m.buildPoolReport(cs, false)
+	want = "not enough memory for another 10GiB VM: host.max_vm_memory 15GiB, packmule VMs have 10GiB"
+	if r.Reason != want {
+		t.Fatalf("after a start in this pass: want reason %q, got %q", want, r.Reason)
+	}
 }
 
 func TestStoppedVMsAboveMaxAreNotColdCapacity(t *testing.T) {
