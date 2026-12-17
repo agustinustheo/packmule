@@ -5,6 +5,8 @@ import (
 	"context"
 	"log"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -668,12 +670,25 @@ func TestCoordinatedSlotCleanAfterJob(t *testing.T) {
 	fl.mu.Lock()
 	fl.vms["packmule-ci-1"].slots[2] = &fakeSlot{listener: true, worker: true, runnerID: 99}
 	fl.mu.Unlock()
+	// Even while the base image is in backoff, the reservation waits for
+	// the slot instead of failing.
+	m.mu.Lock()
+	m.baseFail["ci"] = m.Now()
+	m.mu.Unlock()
+	bases := filepath.Join(m.Store.Dir, "bases")
+	os.Rename(bases, bases+".off") // the base is not ready
+	m.Cfg.Pools[0].VMs.Max = 1     // and no other VM can take the job
 	reserve("run-3-job-c")
 	fl.calls = nil
 	pass(t, m)
 	if slices.ContainsFunc(fl.calls, func(c string) bool { return strings.HasPrefix(c, "slot-start") }) {
 		t.Fatalf("no slot is free but the one being cleaned: want no slot-start, calls=%v", fl.calls)
 	}
+	m.mu.Lock()
+	delete(m.baseFail, "ci")
+	m.mu.Unlock()
+	os.Rename(bases+".off", bases)
+	m.Cfg.Pools[0].VMs.Max = 2
 	m.mu.Lock()
 	delete(m.cleaning, "packmule-ci-1")
 	m.mu.Unlock()
@@ -686,7 +701,7 @@ func TestCoordinatedSlotCleanAfterJob(t *testing.T) {
 	fl.mu.Lock()
 	fl.vms["packmule-ci-1"].slots[1] = &fakeSlot{used: true}
 	fl.mu.Unlock()
-	reserve("run-2-job-b")
+	// The reservation that waited takes it: it did not fail.
 	fl.calls = nil
 	pass(t, m)
 	if !slices.Contains(fl.calls, "slot-start packmule-ci-1 2") {

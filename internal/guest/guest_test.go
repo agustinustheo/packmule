@@ -2,6 +2,7 @@ package guest
 
 import (
 	"bytes"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -167,7 +168,7 @@ func TestRunnerEnv(t *testing.T) {
 
 func TestSlotCleanStamp(t *testing.T) {
 	dir := t.TempDir()
-	for _, d := range []string{"etc", "lib", "dist"} {
+	for _, d := range []string{"etc", "lib", "dist", "home"} {
 		os.Mkdir(filepath.Join(dir, d), 0o700)
 	}
 	os.WriteFile(filepath.Join(dir, "etc", "kind"), []byte("runner\n"), 0o600)
@@ -175,7 +176,7 @@ func TestSlotCleanStamp(t *testing.T) {
 	os.WriteFile(filepath.Join(dir, "dist", "version"), []byte("2.330.0\n"), 0o600)
 	os.WriteFile(filepath.Join(dir, "dist", "runner.tar.gz"), nil, 0o600)
 	s := GuestScript()
-	for old, dst := range map[string]string{"etc=/etc/packmule": "etc", "lib=/var/lib/packmule": "lib", "dist=/opt/actions-runner-dist": "dist"} {
+	for old, dst := range map[string]string{"etc=/etc/packmule": "etc", "lib=/var/lib/packmule": "lib", "dist=/opt/actions-runner-dist": "dist", "homes=/home": "home"} {
 		s = strings.ReplaceAll(s, old, strings.SplitN(old, "=", 2)[0]+"="+filepath.Join(dir, dst))
 	}
 	script := filepath.Join(dir, "packmule-guest")
@@ -186,7 +187,7 @@ func TestSlotCleanStamp(t *testing.T) {
 		out, err := exec.Command("bash", "-c", `eval "$(sed '/^case \${1:-} in/,$d' "$1")"
 lock_slot() { :; }
 has_proc() { return 1; }
-prepare_slot() { printf 'prepared %s\n' "$1"; }
+prepare_slot() { rm -rf "${homes:?}/$1"; mkdir -p "$homes/$1/actions-runner"; printf 'prepared %s\n' "$1"; }
 `+cmd, "_", script).CombinedOutput()
 		if err != nil {
 			t.Fatalf("%s: %v\n%s", cmd, err, out)
@@ -208,8 +209,17 @@ prepare_slot() { printf 'prepared %s\n' "$1"; }
 	if got := run("cmd_slot_clean 1"); got != "cleaned\n" {
 		t.Fatalf("slot-clean of a clean slot: %q", got)
 	}
-	// A runner started since, also by an older guest that keeps the stamp,
-	// marks the slot used.
+	// A wipe by an older guest, whose slot-start and slot-stop keep the
+	// stamp, deletes the runner folder with the token.
+	if fi, err := os.Stat(filepath.Join(dir, "lib", "slot-1.clean")); err != nil || fi.Mode().Perm() != 0o600 {
+		t.Fatalf("the stamp must be readable by root only: %v %v", fi, err)
+	}
+	run(`rm -rf "$homes/runner1"; mkdir -p "$homes/runner1/actions-runner"`)
+	if got := clean(); got != "slot=1 clean=0, slot=2 clean=0, " {
+		t.Fatalf("after a wipe by an older guest: %s", got)
+	}
+	run("cmd_slot_clean 1")
+	// A runner started since, also by an older guest, marks the slot used.
 	used := filepath.Join(dir, "lib", "slot-1.used")
 	os.WriteFile(used, nil, 0o600)
 	if got := clean(); got != "slot=1 clean=0, slot=2 clean=0, " {
@@ -220,7 +230,7 @@ prepare_slot() { printf 'prepared %s\n' "$1"; }
 		t.Fatalf("after slot-stop: %s", got)
 	}
 	// A runner update during the wipe leaves the slot unclean.
-	if got := run(`prepare_slot() { echo 2.331.0 > "$dist/version"; }; cmd_slot_clean 1`); got != "cleaned\n" {
+	if got := run(`prepare_slot() { mkdir -p "$homes/$1/actions-runner"; echo 2.331.0 > "$dist/version"; }; cmd_slot_clean 1`); got != "cleaned\n" {
 		t.Fatalf("slot-clean during a runner update: %q", got)
 	}
 	if got := clean(); got != "slot=1 clean=0, slot=2 clean=0, " {
@@ -255,5 +265,62 @@ func TestSlotUserCommandsCloseTheSlotLock(t *testing.T) {
 	}
 	if n == 0 {
 		t.Fatal("no runuser in the guest script")
+	}
+}
+
+func TestSlotCleanKeepsTheLastLogForRootOnly(t *testing.T) {
+	dir := t.TempDir()
+	for _, d := range []string{"etc", "lib", "dist", "home/runner1"} {
+		os.MkdirAll(filepath.Join(dir, d), 0o755)
+	}
+	os.WriteFile(filepath.Join(dir, "dist", "runner.tar.gz"), nil, 0o600)
+	os.WriteFile(filepath.Join(dir, "home", "runner1", "runner.log"), []byte("Running job: build\n"), 0o644)
+	s := GuestScript()
+	for old, dst := range map[string]string{"etc=/etc/packmule": "etc", "lib=/var/lib/packmule": "lib", "dist=/opt/actions-runner-dist": "dist", "homes=/home": "home"} {
+		s = strings.ReplaceAll(s, old, strings.SplitN(old, "=", 2)[0]+"="+filepath.Join(dir, dst))
+	}
+	script := filepath.Join(dir, "packmule-guest")
+	os.WriteFile(script, []byte(s), 0o700)
+	out, err := exec.Command("bash", "-c", `eval "$(sed '/^case \${1:-} in/,$d' "$1")"
+lock_slot() { :; }
+has_proc() { return 1; }
+pkill() { :; }
+prepare_slot() { rm -rf "${homes:?}/$1"; mkdir -p "$homes/$1/actions-runner"; }
+cmd_slot_clean 1 && cmd_slot_log 1`, "_", script).CombinedOutput()
+	if err != nil || !strings.Contains(string(out), "Running job: build") {
+		t.Fatalf("slot-log after slot-clean: %v\n%s", err, out)
+	}
+	fi, err := os.Stat(filepath.Join(dir, "lib", "slot-1.last.log"))
+	if err != nil || fi.Mode().Perm() != 0o600 {
+		t.Fatalf("the kept log must be readable by its owner only: %v %v", fi, err)
+	}
+}
+
+func TestLockSlot(t *testing.T) {
+	if _, err := exec.LookPath("flock"); err != nil {
+		t.Skip("no flock here (it is in every guest)")
+	}
+	dir := t.TempDir()
+	script := filepath.Join(dir, "packmule-guest")
+	os.WriteFile(script, []byte(strings.ReplaceAll(GuestScript(), "lib=/var/lib/packmule", "lib="+dir)), 0o700)
+	lock := func(hold string) *exec.Cmd {
+		return exec.Command("bash", "-c", `eval "$(sed '/^case \${1:-} in/,$d' "$1")"; lock_slot 1 1 && `+hold, "_", script)
+	}
+	holder := lock("echo held && sleep 5")
+	out, _ := holder.StdoutPipe()
+	if err := holder.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer holder.Process.Kill()
+	buf := make([]byte, 5)
+	if _, err := io.ReadFull(out, buf); err != nil || string(buf) != "held\n" {
+		t.Fatalf("first lock: %q %v", buf, err)
+	}
+	if got, err := lock("echo second").CombinedOutput(); err == nil || !strings.Contains(string(got), "still locked") {
+		t.Fatalf("a second lock of the slot must give up: %v\n%s", err, got)
+	}
+	fi, err := os.Stat(filepath.Join(dir, "locks"))
+	if err != nil || fi.Mode().Perm() != 0o700 {
+		t.Fatalf("the lock folder must be root's only: %v %v", fi, err)
 	}
 }

@@ -7,6 +7,7 @@ export LC_ALL=C
 etc=/etc/packmule
 lib=/var/lib/packmule
 dist=/opt/actions-runner-dist
+homes=/home
 
 die() {
   printf 'packmule-guest: %s\n' "$*" >&2
@@ -172,20 +173,24 @@ clean_stamp() {
 }
 
 # slot_clean says whether slot $1 is clean for stamp $2: slot-clean prepared it
-# and no runner started in it since. Every slot-start, also one of an older
-# guest, marks the slot used, and only slot-clean removes that mark.
+# and no runner started in it since. slot-clean puts a random token, readable
+# by root only, in the runner folder it unpacks, and every wipe, also one of an
+# older guest, deletes that folder.
 slot_clean() {
-  [[ ! -e $lib/slot-$1.used && $(cat "$lib/slot-$1.clean" 2>/dev/null) == "$2" ]]
+  local token
+  [[ ! -e $lib/slot-$1.used ]] || return 1
+  token=$(cat "$homes/runner$1/actions-runner/.packmule-clean" 2>/dev/null) || return 1
+  [[ -n $token && $(cat "$lib/slot-$1.clean" 2>/dev/null) == "$2 token=$token" ]]
 }
 
-# lock_slot holds the lock of slot $1 on fd 9 until the command ends, so a
-# clean and a start of the same slot do not overlap. Commands that run as the
-# slot user close fd 9 (9>&-): a job process must never hold the lock.
+# lock_slot holds the lock of slot $1 on fd 9 until the command ends, waiting
+# at most $2 seconds for it, so a clean and a start of the same slot do not
+# overlap. The lock lives in a folder of root only, and commands that run as
+# the slot user close fd 9 (9>&-): no job process may hold the lock.
 lock_slot() {
-  install -d -m 755 "$lib"
-  exec 9> "$lib/slot-$1.lock"
-  # A clean of a slow disk can take minutes.
-  flock -w 900 9 || die "slot $1 is still locked by another command"
+  install -d -m 700 "$lib/locks"
+  exec 9> "$lib/locks/slot-$1"
+  flock -w "$2" 9 || die "slot $1 is still locked by another command"
 }
 
 # prepare_slot wipes the user of a slot and unpacks a new runner for it.
@@ -206,7 +211,8 @@ cmd_slot_clean() {
   local slot=${1:-} user stamp
   valid_slot "$slot"
   [[ -f $dist/runner.tar.gz ]] || die "the GitHub runner is not installed in this VM"
-  lock_slot "$slot"
+  # A clean of a slow disk can take minutes.
+  lock_slot "$slot" 900
   user=runner$slot
   if has_proc "$user" 'Runner.Listener' || has_proc "$user" 'Runner.Worker'; then
     die "the runner of slot $slot still runs"
@@ -217,14 +223,19 @@ cmd_slot_clean() {
     return 0
   fi
   rm -f "$lib/slot-$slot.clean" "$lib/slot-$slot.used" "$lib/slot-$slot.started" "$lib/slot-$slot.runner-id"
-  # Keep the log of the last job for slot-log.
-  if [[ -f /home/$user/runner.log && ! -L /home/$user/runner.log ]]; then
-    mv -f "/home/$user/runner.log" "$lib/slot-$slot.last.log"
+  # Keep the log of the last job for slot-log, readable by root only. No
+  # process of the user may swap it meanwhile.
+  pkill -KILL -u "$user" 2>/dev/null || true
+  if [[ -f $homes/$user/runner.log && ! -L $homes/$user/runner.log ]]; then
+    (umask 077 && cat "$homes/$user/runner.log" > "$lib/slot-$slot.last.log") || true
   fi
   prepare_slot "$user"
   # A runner update or new settings during the wipe make it stale.
   if [[ $(clean_stamp) == "$stamp" ]]; then
-    printf '%s\n' "$stamp" > "$lib/slot-$slot.clean"
+    local token
+    token=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
+    (umask 077 && printf '%s\n' "$token" > "$homes/$user/actions-runner/.packmule-clean" \
+      && printf '%s token=%s\n' "$stamp" "$token" > "$lib/slot-$slot.clean")
   fi
   printf 'cleaned\n'
 }
@@ -238,14 +249,16 @@ cmd_slot_start() {
   [[ $jit =~ ^[A-Za-z0-9+/=]+$ ]] || die "the runner registration on standard input is not valid"
   user=runner$slot
   home=/home/$user
-  lock_slot "$slot"
+  # The host starts a runner inside its pass and sends no heartbeat meanwhile:
+  # do not wait long for a clean, which the host normally waits for itself.
+  lock_slot "$slot" 30
   if slot_clean "$slot" "$(clean_stamp)" && [[ -x $home/actions-runner/run.sh ]]; then
     # slot-clean already wiped the slot and unpacked the runner.
     user_access "$user"
   else
     prepare_slot "$user"
   fi
-  rm -f "$lib/slot-$slot.clean"
+  rm -f "$lib/slot-$slot.clean" "$home/actions-runner/.packmule-clean"
   runner_env "$home" > "$home/actions-runner/.env"
   chown "$user:$user" "$home/actions-runner/.env"
   chmod 600 "$home/actions-runner/.env"

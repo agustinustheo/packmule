@@ -86,7 +86,7 @@ type Manager struct {
 	latestVer      string
 	updating       map[string]bool
 	// cleaning holds the slot that slot-clean wipes now in each VM, cleanRetry
-	// when a VM whose clean failed may clean again.
+	// when a slot whose clean failed may be cleaned again.
 	cleaning    map[string]int
 	cleanRetry  map[string]time.Time
 	wg          sync.WaitGroup
@@ -1490,9 +1490,9 @@ func (m *Manager) forgetGone(insts []lima.Instance) {
 			delete(m.portClosedAt, name)
 		}
 	}
-	for name := range m.cleanRetry {
-		if !have[name] {
-			delete(m.cleanRetry, name)
+	for key := range m.cleanRetry {
+		if vm, _, _ := strings.Cut(key, "/"); !have[vm] {
+			delete(m.cleanRetry, key)
 		}
 	}
 	for name := range m.diskSet {
