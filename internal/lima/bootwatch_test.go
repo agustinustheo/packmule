@@ -104,6 +104,21 @@ func TestWatchBootSeesARewrittenLog(t *testing.T) {
 	if line := watchBoot(ctx, dir, offs); line != "(initramfs)" {
 		t.Fatalf("a log written again to the same size: want the marker, got %q", line)
 	}
+	// The same failure again, with the same banner at the end: only an
+	// earlier timestamp differs.
+	banner := "\nBusyBox v1.36.1 (Ubuntu 1:1.36.1-6ubuntu3) built-in shell (ash)\nEnter 'help' for a list of built-in commands.\n\n(initramfs) "
+	if err := os.WriteFile(serial, []byte("[    1.000003] boot"+banner), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	offs = logOffsets(dir)
+	if err := os.WriteFile(serial, []byte("[    1.000004] boot"+banner), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ctx3, cancel3 := context.WithTimeout(t.Context(), time.Second)
+	defer cancel3()
+	if line := watchBoot(ctx3, dir, offs); line != "(initramfs)" {
+		t.Fatalf("the same failure written again: want the marker, got %q", line)
+	}
 	// Nothing new: the old marker does not count.
 	if line := watch(); line != "" {
 		t.Fatalf("an unchanged log: want no marker, got %q", line)

@@ -56,6 +56,10 @@ type logPos struct {
 	carry []byte
 }
 
+// idWindow is how many bytes before the end of a log identify it: enough to
+// hold the kernel's timestamps, which differ from boot to boot.
+const idWindow = 4096
+
 // maxMarker is the length of the longest boot marker.
 var maxMarker = func() int {
 	n := 0
@@ -71,7 +75,7 @@ func logOffsets(dir string) map[string]logPos {
 	offs := map[string]logPos{}
 	for _, f := range serialLogs(dir) {
 		if fi, err := os.Stat(f); err == nil {
-			tail, _ := readFrom(f, max(0, fi.Size()-int64(maxMarker)), fi.Size())
+			tail, _ := readFrom(f, max(0, fi.Size()-idWindow), fi.Size())
 			offs[f] = logPos{off: fi.Size(), fi: fi, tail: tail}
 		}
 	}
@@ -85,6 +89,10 @@ func rewritten(f string, fi os.FileInfo, p logPos) bool {
 		return false
 	}
 	if !os.SameFile(fi, p.fi) || fi.Size() < p.off {
+		return true
+	}
+	// Written again to the same size: an append would have grown it.
+	if fi.Size() == p.off && !fi.ModTime().Equal(p.fi.ModTime()) {
 		return true
 	}
 	if len(p.tail) == 0 {
@@ -125,7 +133,7 @@ func watchBoot(ctx context.Context, dir string, offs map[string]logPos) string {
 			}
 			end := buf[max(0, len(buf)-maxMarker):]
 			tail := append(append([]byte(nil), p.tail...), data...)
-			tail = tail[max(0, len(tail)-maxMarker):]
+			tail = tail[max(0, len(tail)-idWindow):]
 			offs[f] = logPos{off: p.off + int64(len(data)), fi: fi, tail: tail, carry: append([]byte(nil), end...)}
 		}
 		select {
