@@ -111,6 +111,10 @@ func (l *Limactl) logw() io.Writer {
 	return l.Log
 }
 
+// waitDelay is how long run waits for limactl's output after limactl ends.
+// Tests lower it.
+var waitDelay = 5 * time.Second
+
 func (l *Limactl) run(ctx context.Context, what string, args ...string) error {
 	c := l.cmd(ctx, args...)
 	var tail tailBuffer
@@ -118,7 +122,7 @@ func (l *Limactl) run(ctx context.Context, what string, args ...string) error {
 	c.Stdout, c.Stderr = w, w
 	// A child of limactl that keeps its output open must not hold up the
 	// end of a command that was stopped, as a start that a boot marker ends.
-	c.WaitDelay = 5 * time.Second
+	c.WaitDelay = waitDelay
 	// ErrWaitDelay alone means limactl itself ended well.
 	if err := c.Run(); err != nil && !errors.Is(err, exec.ErrWaitDelay) {
 		return fmt.Errorf("%s failed: %v%s", what, err, tail.Summary())
