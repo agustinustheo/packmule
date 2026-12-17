@@ -113,7 +113,12 @@ type Slot struct {
 	Worker   bool
 	Used     bool
 	// Ran is set once the runner of the slot has taken a job.
-	Ran      bool
+	Ran bool
+	// Clean is set once slot-clean has prepared the slot for the next
+	// runner. A guest older than slot-clean never sets it.
+	Clean bool
+	// Locked is set while a command such as slot-clean holds the slot.
+	Locked   bool
 	RunnerID int64
 	Started  int64
 }
@@ -200,6 +205,8 @@ func ParseStatus(out []byte) (Status, error) {
 				Worker:   kv["worker"] == "1",
 				Used:     kv["used"] == "1",
 				Ran:      kv["ran"] == "1",
+				Clean:    kv["clean"] == "1",
+				Locked:   kv["locked"] == "1",
 				RunnerID: id,
 				Started:  started,
 			})

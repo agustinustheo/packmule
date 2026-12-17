@@ -5,6 +5,8 @@ import (
 	"context"
 	"log"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -613,5 +615,113 @@ func TestCoordinatedBrokenVMDuringBaseBackoff(t *testing.T) {
 	cs.views = []VMView{mute}
 	if r, _ = m.buildPoolReport(cs, false); r.UnavailableSlots != 0 {
 		t.Fatalf("a bound slot of an unreachable VM: want 0 unavailable, got %+v", r)
+	}
+}
+
+func TestCoordinatedSlotCleanAfterJob(t *testing.T) {
+	h := newCoordHarness(t)
+	m, fl, gh, logs := newCoordinatedManager(t, h, coordinatedYAML(h.agent.BaseURL))
+	ctx := context.Background()
+	reserve := func(key string) {
+		t.Helper()
+		if _, _, err := h.router.Reserve(ctx, coordinator.ReserveRequest{IdempotencyKey: key, Repo: "acme/app", Labels: []string{"self-hosted", "packmule"}, TTLSeconds: 180}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pass(t, m) // reports the pool to the coordinator
+	reserve("run-1-job-a")
+	pass(t, m) // creates and starts VM 1
+	fl.calls = nil
+	pass(t, m)
+	// Slot 1 takes the reservation; the unused slot 2 is prepared for the next one.
+	if !slices.Contains(fl.calls, "slot-start packmule-ci-1 1") || !slices.Contains(fl.calls, "slot-clean packmule-ci-1 2") || slices.Contains(fl.calls, "slot-clean packmule-ci-1 1") {
+		t.Fatalf("want slot 1 started and only slot 2 cleaned, calls=%v\nlogs:\n%s", fl.calls, logs)
+	}
+
+	// The runner exits before the reservation is settled: no clean, so the
+	// agent can still read whether it ran a job.
+	gh.mu.Lock()
+	gh.runners = []github.Runner{{ID: 1, Name: gh.jits[0], Status: "online"}}
+	gh.mu.Unlock()
+	fl.mu.Lock()
+	fl.vms["packmule-ci-1"].slots[1].worker = true
+	fl.mu.Unlock()
+	fl.calls = nil
+	pass(t, m)
+	if slices.Contains(fl.calls, "slot-clean packmule-ci-1 1") {
+		t.Fatalf("a slot that runs a job must not be cleaned, calls=%v", fl.calls)
+	}
+
+	// The job ends: the agent cleans the slot in the same pass.
+	fl.mu.Lock()
+	*fl.vms["packmule-ci-1"].slots[1] = fakeSlot{used: true, ran: true, runnerID: 1}
+	fl.mu.Unlock()
+	fl.calls = nil
+	pass(t, m)
+	if !slices.Contains(fl.calls, "slot-clean packmule-ci-1 1") {
+		t.Fatalf("want slot 1 cleaned after its job, calls=%v\nlogs:\n%s", fl.calls, logs)
+	}
+
+	// A reservation does not take a slot that slot-clean wipes now: its
+	// slot-start would block the pass, and with it the heartbeat.
+	m.mu.Lock()
+	m.cleaning["packmule-ci-1"] = 1
+	m.mu.Unlock()
+	fl.mu.Lock()
+	fl.vms["packmule-ci-1"].slots[2] = &fakeSlot{listener: true, worker: true, runnerID: 99}
+	fl.mu.Unlock()
+	// Even while the base image is in backoff, the reservation waits for
+	// the slot instead of failing.
+	m.mu.Lock()
+	m.baseFail["ci"] = m.Now()
+	m.mu.Unlock()
+	bases := filepath.Join(m.Store.Dir, "bases")
+	if err := os.Rename(bases, bases+".off"); err != nil { // the base is not ready
+		t.Fatal(err)
+	}
+	m.Cfg.Pools[0].VMs.Max = 1 // and no other VM can take the job
+	reserve("run-3-job-c")
+	fl.calls = nil
+	pass(t, m)
+	if slices.ContainsFunc(fl.calls, func(c string) bool { return strings.HasPrefix(c, "slot-start") }) {
+		t.Fatalf("no slot is free but the one being cleaned: want no slot-start, calls=%v", fl.calls)
+	}
+	m.mu.Lock()
+	delete(m.baseFail, "ci")
+	m.mu.Unlock()
+	if err := os.Rename(bases+".off", bases); err != nil {
+		t.Fatal(err)
+	}
+	m.Cfg.Pools[0].VMs.Max = 2
+	m.mu.Lock()
+	delete(m.cleaning, "packmule-ci-1")
+	m.mu.Unlock()
+	// A clean that this agent did not start, as after a restart, shows in
+	// the guest status: the slot is neither started nor cleaned again.
+	fl.mu.Lock()
+	fl.vms["packmule-ci-1"].slots[1].locked = true
+	fl.mu.Unlock()
+	fl.calls = nil
+	pass(t, m)
+	if len(fl.calls) != 0 {
+		t.Fatalf("a locked slot: want no slot-start or slot-clean, calls=%v", fl.calls)
+	}
+	fl.mu.Lock()
+	fl.vms["packmule-ci-1"].slots[1].locked = false
+	fl.mu.Unlock()
+	fl.mu.Lock()
+	fl.vms["packmule-ci-1"].slots[2] = &fakeSlot{clean: true}
+	fl.mu.Unlock()
+
+	// A cleaned slot takes the next reservation before one that still needs
+	// a wipe.
+	fl.mu.Lock()
+	fl.vms["packmule-ci-1"].slots[1] = &fakeSlot{used: true}
+	fl.mu.Unlock()
+	// The reservation that waited takes it: it did not fail.
+	fl.calls = nil
+	pass(t, m)
+	if !slices.Contains(fl.calls, "slot-start packmule-ci-1 2") {
+		t.Fatalf("want the clean slot 2 started, calls=%v\nlogs:\n%s", fl.calls, logs)
 	}
 }

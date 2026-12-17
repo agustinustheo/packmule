@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -26,8 +28,8 @@ import (
 )
 
 type fakeSlot struct {
-	listener, worker, used, ran bool
-	runnerID                    int64
+	listener, worker, used, ran, clean, locked bool
+	runnerID                                   int64
 }
 
 type fakeVM struct {
@@ -258,7 +260,7 @@ func (f *fakeLima) Shell(ctx context.Context, name string, stdin io.Reader, args
 				if s == nil {
 					s = &fakeSlot{}
 				}
-				fmt.Fprintf(&b, "slot=%d listener=%s worker=%s used=%s ran=%s runner_id=%d started=0\n", i, b01(s.listener), b01(s.worker), b01(s.used), b01(s.ran), s.runnerID)
+				fmt.Fprintf(&b, "slot=%d listener=%s worker=%s used=%s ran=%s clean=%s locked=%s runner_id=%d started=0\n", i, b01(s.listener), b01(s.worker), b01(s.used), b01(s.ran), b01(s.clean), b01(s.locked), s.runnerID)
 			}
 		}
 		return []byte(b.String()), nil
@@ -275,6 +277,14 @@ func (f *fakeLima) Shell(ctx context.Context, name string, stdin io.Reader, args
 		vm.slots[n] = &fakeSlot{listener: true, used: true, runnerID: id}
 		f.record(fmt.Sprintf("slot-start %s %d", name, n))
 		return []byte("started\n"), nil
+	case strings.HasPrefix(cmd, "sudo "+guest.GuestPath+" slot-clean "):
+		n, _ := strconv.Atoi(args[3])
+		if s := vm.slots[n]; s != nil && (s.listener || s.worker) {
+			return nil, fmt.Errorf("the runner of slot %d still runs", n)
+		}
+		vm.slots[n] = &fakeSlot{clean: true}
+		f.record(fmt.Sprintf("slot-clean %s %d", name, n))
+		return []byte("cleaned\n"), nil
 	case strings.HasPrefix(cmd, "sudo "+guest.GuestPath+" slot-stop "):
 		n, _ := strconv.Atoi(args[3])
 		delete(vm.slots, n)
@@ -497,17 +507,105 @@ func TestManagerBaseFailureWaits(t *testing.T) {
 }
 
 func TestManagerReplacesOutdatedVM(t *testing.T) {
+	m, fl, _, logs := newManager(t, runnerYAML)
+	pass(t, m)
+	m.Cfg.Pools[0].Packages = []string{"jq"}
+	// The agent builds the new base in the background; the old VM keeps its
+	// runners meanwhile.
+	m.Wait = false
+	fl.calls = nil
+	pass(t, m)
+	m.WaitIdle()
+	joined := strings.Join(fl.calls, "|")
+	if !strings.Contains(joined, "delete packmule-ci-base|create packmule-ci-base") || strings.Contains(joined, "delete packmule-ci-1") {
+		t.Fatalf("want the base rebuilt while packmule-ci-1 stays: %v\nlog:\n%s", fl.calls, logs)
+	}
+	fl.calls = nil
+	pass(t, m)
+	m.WaitIdle()
+	joined = strings.Join(fl.calls, "|")
+	for _, want := range []string{"delete packmule-ci-1", "clone packmule-ci-base packmule-ci-"} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("calls lack %q: %v", want, fl.calls)
+		}
+	}
+	if strings.Contains(joined, "create packmule-ci-base") {
+		t.Fatalf("the base must be built once: %v", fl.calls)
+	}
+}
+
+func TestUpReplacesOutdatedVMInOnePass(t *testing.T) {
+	// packmule up (Wait) builds the base, then replaces the old VM at once,
+	// so it does not end with the old VM in place.
 	m, fl, _, _ := newManager(t, runnerYAML)
 	pass(t, m)
 	m.Cfg.Pools[0].Packages = []string{"jq"}
 	fl.calls = nil
 	pass(t, m)
+	joined := strings.Join(fl.calls, "|")
+	if !strings.Contains(joined, "create packmule-ci-base|start packmule-ci-base|stop packmule-ci-base|delete packmule-ci-1") {
+		t.Fatalf("want the base built, then the old VM replaced: %v", fl.calls)
+	}
+}
+
+func TestNoBackgroundBaseBuildWhileHostTakesNoWork(t *testing.T) {
+	m, fl, _, logs := newManager(t, runnerYAML)
+	pass(t, m)
+	m.Cfg.Pools[0].Packages = []string{"jq"}
+	m.Sampler = fixedLoad{hostload.Load{CPUPercent: 99, MemAvailable: int64(32 * config.GiB)}}
+	fl.calls = nil
 	pass(t, m)
 	joined := strings.Join(fl.calls, "|")
-	for _, want := range []string{"delete packmule-ci-1", "delete packmule-ci-base", "create packmule-ci-base", "clone packmule-ci-base packmule-ci-"} {
-		if !strings.Contains(joined, want) {
-			t.Fatalf("calls lack %q: %v", want, fl.calls)
-		}
+	if strings.Contains(joined, "create packmule-ci-base") || strings.Contains(joined, "delete packmule-ci-1") {
+		t.Fatalf("a busy host builds no base and keeps the old VM: %v\nlog:\n%s", fl.calls, logs)
+	}
+}
+
+func TestBaseBuildDropsTheMarkerOfAnEarlierBuild(t *testing.T) {
+	// A -> B -> A: the marker of the first A base must not make the new A
+	// base look ready while it builds.
+	m, fl, _, _ := newManager(t, runnerYAML)
+	m.init()
+	pool := &m.Cfg.Pools[0]
+	_, spec, err := vmspec.Base(m.Cfg, pool)
+	if err != nil {
+		t.Fatal(err)
+	}
+	marker := m.baseMarker(pool.Name, spec)
+	os.MkdirAll(filepath.Dir(marker), 0o700)
+	os.WriteFile(marker, []byte("old\n"), 0o600)
+	fl.failStart[vmspec.BaseName(pool.Name)] = true
+	if err := m.ensureBase(context.Background(), pool); err == nil {
+		t.Fatal("want the build to fail")
+	}
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Fatalf("the old marker must be gone once a build starts: %v", err)
+	}
+}
+
+func TestManagerReplacesOutdatedVMFirstWithoutMemory(t *testing.T) {
+	// The only VM uses all of host.max_vm_memory: the new base needs its memory.
+	m, fl, _, _ := newManager(t, strings.Replace(runnerYAML, "host: {name: host1}", "host: {name: host1, max_vm_memory: 4GiB}", 1))
+	pass(t, m)
+	m.Cfg.Pools[0].Packages = []string{"jq"}
+	fl.calls = nil
+	pass(t, m)
+	joined := strings.Join(fl.calls, "|")
+	if !strings.HasPrefix(joined, "delete packmule-ci-1") {
+		t.Fatalf("with no memory for the build, the old VM goes first: %v", fl.calls)
+	}
+}
+
+func TestManagerKeepsOutdatedVMWhileBaseFails(t *testing.T) {
+	m, fl, _, logs := newManager(t, runnerYAML)
+	pass(t, m)
+	m.Cfg.Pools[0].Packages = []string{"jq"}
+	fl.failStart["packmule-ci-base"] = true
+	fl.calls = nil
+	pass(t, m)
+	pass(t, m)
+	if strings.Contains(strings.Join(fl.calls, "|"), "delete packmule-ci-1") {
+		t.Fatalf("a VM of the old config must keep taking jobs while the new base fails: %v\nlog:\n%s", fl.calls, logs)
 	}
 }
 

@@ -7,6 +7,7 @@ export LC_ALL=C
 etc=/etc/packmule
 lib=/var/lib/packmule
 dist=/opt/actions-runner-dist
+homes=/home
 
 die() {
   printf 'packmule-guest: %s\n' "$*" >&2
@@ -63,7 +64,7 @@ cmd_status() {
     printf 'jobs=%s\n' "$(builder_jobs)"
     return 0
   fi
-  local slot user listener worker used ran runner_id started puser pargs
+  local slot user listener worker used ran clean locked runner_id started puser pargs stamp
   local -A listeners=() workers=()
   while read -r puser pargs; do
     case $puser in
@@ -73,17 +74,25 @@ cmd_status() {
         ;;
     esac
   done < <(ps -eo user:32=,args= 2>/dev/null || true)
+  stamp=$(clean_stamp)
   for ((slot = 1; slot <= slots; slot++)); do
     user=runner$slot
     listener=${listeners[$user]:-0}
     worker=${workers[$user]:-0}
-    used=0 ran=0
+    used=0 ran=0 clean=0 locked=0
     [[ -f $lib/slot-$slot.used ]] && used=1
+    slot_clean "$slot" "$stamp" && clean=1
+    # A slot-clean that runs now, maybe one that a restarted agent started.
+    # A status that runs at the same time can also show locked=1: the host
+    # then waits one pass for the slot.
+    if [[ -e $lib/locks/slot-$slot ]] && ! flock -n "$lib/locks/slot-$slot" true 2>/dev/null; then
+      locked=1
+    fi
     grep -q 'Running job:' "/home/$user/runner.log" 2>/dev/null && ran=1
     runner_id=$(tr -dc '0-9' < "$lib/slot-$slot.runner-id" 2>/dev/null || true)
     started=$(tr -dc '0-9' < "$lib/slot-$slot.started" 2>/dev/null || true)
-    printf 'slot=%s listener=%s worker=%s used=%s ran=%s runner_id=%s started=%s\n' \
-      "$slot" "$listener" "$worker" "$used" "$ran" "${runner_id:-0}" "${started:-0}"
+    printf 'slot=%s listener=%s worker=%s used=%s ran=%s clean=%s locked=%s runner_id=%s started=%s\n' \
+      "$slot" "$listener" "$worker" "$used" "$ran" "$clean" "$locked" "${runner_id:-0}" "${started:-0}"
   done
 }
 
@@ -129,6 +138,12 @@ wipe_user() {
   # The kept caches already belong to the user; do not walk them.
   find "$home" -mindepth 1 -maxdepth 1 ! -name _work ! -name toolcache ! -name pnpm-store \
     -exec chown -R "$user:$user" {} +
+  user_access "$user"
+}
+
+# user_access gives the slot user the groups and sudo rights of the settings.
+user_access() {
+  local user=$1
   if getent group docker >/dev/null 2>&1; then
     usermod -aG docker "$user"
   fi
@@ -154,6 +169,87 @@ runner_env() {
   fi
 }
 
+# clean_stamp names what a cleaned slot was prepared for: the runner version
+# and the settings that change the wipe. A slot cleaned for other ones is
+# cleaned again.
+clean_stamp() {
+  local keep=0
+  [[ -f $etc/keep_cache ]] && keep=1
+  printf 'runner=%s keep_cache=%s slots=%s\n' "$(cat "$dist/version" 2>/dev/null || printf 'none')" "$keep" "$(slot_count)"
+}
+
+# slot_clean says whether slot $1 is clean for stamp $2: slot-clean prepared it
+# and no runner started in it since. slot-clean puts a random token, readable
+# by root only, in the runner folder it unpacks, and every wipe, also one of an
+# older guest, deletes that folder.
+slot_clean() {
+  local token dir=$homes/runner$1/actions-runner
+  [[ ! -e $lib/slot-$1.used && -f $lib/slot-$1.clean ]] || return 1
+  # The folder belongs to the slot user: read only a small file of root's
+  # there, never a link or a FIFO a job left.
+  [[ ! -L $dir && ! -L $dir/.packmule-clean && -f $dir/.packmule-clean && -O $dir/.packmule-clean ]] || return 1
+  token=$(head -c 64 "$dir/.packmule-clean" 2>/dev/null) || return 1
+  [[ -n $token && $(cat "$lib/slot-$1.clean" 2>/dev/null) == "$2 token=$token" ]]
+}
+
+# lock_slot holds the lock of slot $1 on fd 9 until the command ends, waiting
+# at most $2 seconds for it, so a clean and a start of the same slot do not
+# overlap. The lock lives in a folder of root only, and commands that run as
+# the slot user close fd 9 (9>&-): no job process may hold the lock.
+lock_slot() {
+  install -d -m 700 "$lib/locks"
+  exec 9> "$lib/locks/slot-$1"
+  flock -w "$2" 9 || die "slot $1 is still locked by another command"
+}
+
+# prepare_slot wipes the user of a slot and unpacks a new runner for it.
+prepare_slot() {
+  local user=$1 home=/home/$1
+  wipe_user "$user"
+  install -d -m 750 -o "$user" -g "$user" "$home/actions-runner" "$home/_work" "$home/toolcache" "$home/pnpm-store"
+  runuser -u "$user" -- tar -xzf "$dist/runner.tar.gz" -C "$home/actions-runner" 9>&-
+  # The runner puts its work folder _work next to run.sh; it lives in the home,
+  # so keep_cache keeps it.
+  runuser -u "$user" -- ln -sfn ../_work "$home/actions-runner/_work" 9>&-
+}
+
+# slot-clean wipes a slot whose runner has exited and unpacks the next runner,
+# so that the next slot-start only registers and starts it. The host runs it
+# after a job, while no job waits for the slot.
+cmd_slot_clean() {
+  local slot=${1:-} user stamp
+  valid_slot "$slot"
+  [[ -f $dist/runner.tar.gz ]] || die "the GitHub runner is not installed in this VM"
+  # A clean of a slow disk can take minutes.
+  lock_slot "$slot" 900
+  user=runner$slot
+  if has_proc "$user" 'Runner.Listener' || has_proc "$user" 'Runner.Worker'; then
+    die "the runner of slot $slot still runs"
+  fi
+  stamp=$(clean_stamp)
+  if slot_clean "$slot" "$stamp"; then
+    printf 'cleaned\n'
+    return 0
+  fi
+  rm -f "$lib/slot-$slot.clean" "$lib/slot-$slot.used" "$lib/slot-$slot.started" "$lib/slot-$slot.runner-id"
+  # Keep the log of the last job for slot-log, readable by root only. No
+  # process of the user may swap it meanwhile.
+  pkill -KILL -u "$user" 2>/dev/null || true
+  if [[ -f $homes/$user/runner.log && ! -L $homes/$user/runner.log ]]; then
+    # At most the last MiB: a job controls how large the log is.
+    (umask 077 && tail -c 1048576 "$homes/$user/runner.log" > "$lib/slot-$slot.last.log") || true
+  fi
+  prepare_slot "$user"
+  # A runner update or new settings during the wipe make it stale.
+  if [[ $(clean_stamp) == "$stamp" ]]; then
+    local token
+    token=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
+    (umask 077 && printf '%s\n' "$token" > "$homes/$user/actions-runner/.packmule-clean" \
+      && printf '%s token=%s\n' "$stamp" "$token" > "$lib/slot-$slot.clean")
+  fi
+  printf 'cleaned\n'
+}
+
 cmd_slot_start() {
   local slot=${1:-} runner_id=${2:-0} user home jit
   valid_slot "$slot"
@@ -163,12 +259,18 @@ cmd_slot_start() {
   [[ $jit =~ ^[A-Za-z0-9+/=]+$ ]] || die "the runner registration on standard input is not valid"
   user=runner$slot
   home=/home/$user
-  wipe_user "$user"
-  install -d -m 750 -o "$user" -g "$user" "$home/actions-runner" "$home/_work" "$home/toolcache" "$home/pnpm-store"
-  runuser -u "$user" -- tar -xzf "$dist/runner.tar.gz" -C "$home/actions-runner"
-  # The runner puts its work folder _work next to run.sh; it lives in the home,
-  # so keep_cache keeps it.
-  runuser -u "$user" -- ln -sfn ../_work "$home/actions-runner/_work"
+  # The host starts a runner inside its pass and sends no heartbeat meanwhile:
+  # do not wait long for a clean, which the host normally waits for itself.
+  lock_slot "$slot" 30
+  if slot_clean "$slot" "$(clean_stamp)" && [[ -x $home/actions-runner/run.sh ]]; then
+    # slot-clean already wiped the slot and unpacked the runner. A process
+    # that survived its wipe does not live on into the next job.
+    pkill -KILL -u "$user" 2>/dev/null || true
+    user_access "$user"
+  else
+    prepare_slot "$user"
+  fi
+  rm -f "$lib/slot-$slot.clean" "$home/actions-runner/.packmule-clean"
   runner_env "$home" > "$home/actions-runner/.env"
   chown "$user:$user" "$home/actions-runner/.env"
   chmod 600 "$home/actions-runner/.env"
@@ -179,7 +281,7 @@ cmd_slot_start() {
   printf '%s\n' "$runner_id" > "$lib/slot-$slot.runner-id"
   touch "$lib/slot-$slot.used"
   # setsid detaches the runner from this shell, so `limactl shell` returns.
-  runuser -l "$user" -c 'cd ~/actions-runner && jit=$(cat ~/.jitconfig) && rm -f ~/.jitconfig && exec setsid -f ./run.sh --jitconfig "$jit" < /dev/null > ~/runner.log 2>&1'
+  runuser -l "$user" -c 'cd ~/actions-runner && jit=$(cat ~/.jitconfig) && rm -f ~/.jitconfig && exec setsid -f ./run.sh --jitconfig "$jit" < /dev/null > ~/runner.log 2>&1' 9>&-
   for _ in $(seq 1 20); do
     if has_proc "$user" 'Runner.Listener'; then
       printf 'started\n'
@@ -198,13 +300,15 @@ cmd_slot_stop() {
   if id "$user" >/dev/null 2>&1; then
     pkill -KILL -u "$user" 2>/dev/null || true
   fi
-  rm -f "$lib/slot-$slot.used" "$lib/slot-$slot.started" "$lib/slot-$slot.runner-id"
+  rm -f "$lib/slot-$slot.clean" "$lib/slot-$slot.used" "$lib/slot-$slot.started" "$lib/slot-$slot.runner-id"
 }
 
 cmd_slot_log() {
   local slot=${1:-}
   valid_slot "$slot"
-  tail -n "${2:-200}" "/home/runner$slot/runner.log" 2>/dev/null || die "slot $slot has no runner log"
+  tail -n "${2:-200}" "/home/runner$slot/runner.log" 2>/dev/null \
+    || tail -n "${2:-200}" "$lib/slot-$slot.last.log" 2>/dev/null \
+    || die "slot $slot has no runner log"
 }
 
 cmd_runner_update() {
@@ -296,9 +400,10 @@ case ${1:-} in
   status) cmd_status ;;
   slot-start) shift; cmd_slot_start "$@" ;;
   slot-stop) shift; cmd_slot_stop "$@" ;;
+  slot-clean) shift; cmd_slot_clean "$@" ;;
   slot-log) shift; cmd_slot_log "$@" ;;
   runner-update) shift; cmd_runner_update "$@" ;;
   configure) shift; cmd_configure "$@" ;;
   version) printf '%s\n' '@VERSION@' ;;
-  *) die "usage: packmule-guest status|slot-start|slot-stop|slot-log|runner-update|configure|version" ;;
+  *) die "usage: packmule-guest status|slot-start|slot-stop|slot-clean|slot-log|runner-update|configure|version" ;;
 esac
