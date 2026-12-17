@@ -101,28 +101,6 @@ func TestCoordinatedReportsVMsThatDoNotFitAsUnavailable(t *testing.T) {
 	}
 }
 
-func TestCoordinatedPoolsShareTheMemoryBudget(t *testing.T) {
-	h := newCoordHarness(t)
-	m, _, _, _ := newCoordinatedManager(t, h, coordinatedYAML(h.agent.BaseURL))
-	pass(t, m)
-	pool := func(name string) config.Pool {
-		p := runnerPool(0, 1, 1)
-		p.Name, p.Memory = name, 4*config.GiB
-		return p
-	}
-	a := &coordPoolState{pool: pool("a"), verdict: allow, baseValid: true}
-	b := &coordPoolState{pool: pool("b"), verdict: allow, baseValid: true}
-	m.mu.Lock()
-	m.mem = memBudget{limited: true, left: int64(4 * config.GiB)}
-	m.mu.Unlock()
-	m.shareMem([]*coordPoolState{a, b})
-	ra, _ := m.buildPoolReport(a, false)
-	rb, _ := m.buildPoolReport(b, false)
-	if ra.UnavailableSlots != 0 || rb.UnavailableSlots != 1 {
-		t.Fatalf("4 GiB holds one 4 GiB VM: pool a offers it, pool b not; got a %+v, b %+v", ra, rb)
-	}
-}
-
 func TestStoppedVMsAboveMaxAreNotColdCapacity(t *testing.T) {
 	h := newCoordHarness(t)
 	m, _, _, _ := newCoordinatedManager(t, h, coordinatedYAML(h.agent.BaseURL))
@@ -235,23 +213,35 @@ func TestPendingReservationWaitsForItsOwnCreate(t *testing.T) {
 	}
 }
 
-func TestBlockedPoolLeavesTheMemoryToOthers(t *testing.T) {
+
+// Two idle pools both offer the VM that fits: neither starves the other. If
+// both get a job, the one that cannot start fails at once.
+func TestCoordinatedPoolsOfferWhatFitsOnTheirOwn(t *testing.T) {
 	h := newCoordHarness(t)
 	m, _, _, _ := newCoordinatedManager(t, h, coordinatedYAML(h.agent.BaseURL))
 	pass(t, m)
 	pool := func(name string) config.Pool {
-		p := runnerPool(0, 1, 1)
+		p := runnerPool(0, 2, 1)
 		p.Name, p.Memory = name, 4*config.GiB
 		return p
 	}
-	a := &coordPoolState{pool: pool("a"), verdict: allow, baseValid: true, runnerBlock: "token cannot register runners"}
-	b := &coordPoolState{pool: pool("b"), verdict: allow, baseValid: true}
 	m.mu.Lock()
 	m.mem = memBudget{limited: true, left: int64(4 * config.GiB)}
 	m.mu.Unlock()
-	m.shareMem([]*coordPoolState{a, b})
-	m.buildPoolReport(a, false)
-	if rb, _ := m.buildPoolReport(b, false); rb.UnavailableSlots != 0 {
-		t.Fatalf("pool a takes no work, so pool b gets the memory: got %+v", rb)
+	for _, name := range []string{"a", "b"} {
+		cs := &coordPoolState{pool: pool(name), verdict: allow, baseValid: true}
+		if r, _ := m.buildPoolReport(cs, false); r.UnavailableSlots != 1 {
+			t.Fatalf("pool %s: one of its 2 VMs fits, want 1 unavailable slot, got %+v", name, r)
+		}
+	}
+}
+
+func TestBootingVZVMCountsAsStarting(t *testing.T) {
+	m, _, _, _ := newManager(t, memYAML)
+	m.init()
+	m.inflight = map[string]string{"packmule-build-1": "start"}
+	vm := lima.Instance{Name: "packmule-build-1", Status: lima.StatusBroken, VMType: "vz", DriverPID: 99, Memory: int64(4 * config.GiB)}
+	if _, starting, _ := m.vmMemory([]lima.Instance{vm}); starting != int64(4*config.GiB) {
+		t.Fatalf("a vz VM that boots has a process but unknown memory use: want it starting, got %d", starting)
 	}
 }

@@ -31,19 +31,6 @@ type coordPoolState struct {
 	baseValid   bool
 	// verdict is the host verdict for this pool (see poolVerdict).
 	verdict hostload.Verdict
-	// memLeft, when set, is the memory budget that the reports of one
-	// heartbeat share, so two pools do not both offer the same memory.
-	memLeft *int64
-}
-
-// shareMem gives the pools of one round of reports one memory budget.
-func (m *Manager) shareMem(states []*coordPoolState) {
-	m.mu.Lock()
-	left := m.mem.left
-	m.mu.Unlock()
-	for _, cs := range states {
-		cs.memLeft = &left
-	}
 }
 
 type localReservation struct {
@@ -538,18 +525,12 @@ func (m *Manager) buildPoolReport(cs *coordPoolState, includeUpdates bool) (coor
 		cold = max(0, cold-creatable)
 	}
 	// Cold VMs need memory to start: the slots of those that do not fit now
-	// are unavailable, so the coordinator sends the job elsewhere.
+	// are unavailable, so the coordinator sends the job elsewhere. Each pool
+	// offers what fits on its own; when jobs for two pools need the same
+	// memory, the second one's reservation fails at once and the coordinator
+	// sends it to another host.
 	if room, limited, _ := m.memRoom(&pool); limited {
-		if cs.memLeft != nil {
-			room = int(max(0, *cs.memLeft) / int64(pool.Memory))
-		}
-		fit := min(cold, room)
-		unavailableSlots += (cold - fit) * limit
-		// A pool that takes no work offers nothing: it leaves the memory to
-		// the next pools.
-		if cs.memLeft != nil && verdict.Allow && cs.runnerBlock == "" {
-			*cs.memLeft -= int64(fit) * int64(pool.Memory)
-		}
+		unavailableSlots += (cold - min(cold, room)) * limit
 	}
 
 	accepting := verdict.Allow && cs.runnerBlock == "" && pool.VMs.Max > 0
@@ -583,7 +564,6 @@ func (m *Manager) buildPoolReport(cs *coordPoolState, includeUpdates bool) (coor
 }
 
 func (m *Manager) sendHeartbeat(ctx context.Context, states []*coordPoolState) (*coordinator.HeartbeatResponse, error) {
-	m.shareMem(states)
 	reports := make([]coordinator.PoolReport, 0, len(states))
 	var allSent []string
 	for _, cs := range states {
@@ -614,7 +594,6 @@ func (m *Manager) sendHeartbeat(ctx context.Context, states []*coordPoolState) (
 }
 
 func (m *Manager) cachePoolReports(states []*coordPoolState) {
-	m.shareMem(states)
 	reports := map[string]coordinator.PoolReport{}
 	for _, cs := range states {
 		rep, _ := m.buildPoolReport(cs, false)
