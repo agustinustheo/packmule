@@ -1,0 +1,32 @@
+---
+title: Troubleshooting
+---
+
+# Troubleshooting
+
+```sh
+packmule status                           # pools, VMs, slots, memory, disk caps/pressure
+packmule doctor                           # check Lima, keys, ports, GitHub, memory, disk_io
+packmule logs VM [SLOT]                   # last 300 lines of runner slot log
+packmule shell VM                         # inspect VM (`sudo journalctl -b`)
+journalctl --user -u packmule-agent -f    # agent logs (Linux)
+tail -f ~/Library/Logs/packmule-agent.log # agent logs (macOS)
+```
+
+## Common problems
+
+- **KVM not usable:** run `sudo usermod -aG kvm $USER`, then log out and back in.
+- **macOS `doctor` fails over SSH, but the agent works:** non-login SSH shells miss `/opt/homebrew/bin` in `PATH` and have a locked login keychain. Run in a local login session, or run `security unlock-keychain` and copy `PATH` from `~/Library/LaunchAgents/run.packmule.agent.plist`.
+- **Chromium / Electron / Puppeteer `No usable sandbox!`:** Ubuntu 24.04 restricts unprivileged user namespaces. Pass `--no-sandbox`, or set `echo 'kernel.apparmor_restrict_unprivileged_userns = 0' > /etc/sysctl.d/70-userns.conf` in `provision` if you accept weaker slot isolation.
+- **Base image build fails:** check the log tail in the error and fix `packages` or `provision`. The agent retries after 10m; `packmule up` retries immediately.
+- **"running, not answering":** check `sudo journalctl -b` via `packmule shell VM`. packmule never kills an unresponsive VM automatically in case a job is running.
+- **"running, port closed":** an interrupted `limactl start` left the SSH forward closed. After 3m of connection refused with no running job, the agent restarts the VM (or stops/deletes it if unneeded or busy).
+- **Guest "stopped booting":** the agent watches `serial*.log` during boot for `(initramfs)`, `RUN fsck MANUALLY`, `Kernel panic - not syncing`, and emergency mode. It aborts the start immediately, archives logs to `<state_dir>/broken/`, and replaces the VM if it fails again.
+- **VM "is broken in Lima":** the agent rechecks after 1m and stops the VM so its next boot reuses its disk (`up`/`scale` act immediately). If it breaks again before working, the agent saves `ha.stderr.log` and `serial*.log` in `<state_dir>/broken/` (last 5 kept; see `packmule doctor`), then replaces the VM.
+- **Host disk stalls during builds:** set `host.disk_io` caps and Linux `priority: low` ([When the host is busy](busy-host.md)), then apply fixes printed by `packmule doctor`.
+- **Host low on memory / `"not enough memory for another VM"`:** set `host.max_vm_memory` and check `packmule doctor` for external VMs ([When the host is busy](busy-host.md)).
+- **`no caps (not QEMU)` in `status`:** `vz` and `krunkit` cannot cap disk I/O; set `lima.vm_type: qemu`.
+- **Runner slot keeps restarting:** run `packmule logs VM SLOT`. Usually the token lacks rights for the runner group or labels.
+- **`packmule run` says `"no build box is free"`:** check the `build boxes:` line before it: `all N slots busy` (scale with `packmule scale build=2` or `build=1x4`), `host takes no new work: CAUSE` (host paused), or `cannot connect (connection refused)` (check `packmule status` on that host for `"running, port closed"`).
+- **Cannot reach remote target:** check server `buildbox.listen`, firewalls, and `buildbox.authorized_keys` against the client's `packmule key`.
+- **Leftover VMs from an old pool name:** get the VM name from `packmule status` and Lima home from `packmule doctor`, then run `LIMA_HOME=/path/to/home limactl delete NAME`.
