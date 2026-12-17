@@ -53,10 +53,13 @@ type fakeLima struct {
 	diskCalls int
 	// closedPorts holds the forwarded ports that refuse connections.
 	closedPorts map[string]bool
+	// bootFail makes the start of a VM fail as a guest that stops in the
+	// initramfs does.
+	bootFail map[string]bool
 }
 
 func newFakeLima() *fakeLima {
-	return &fakeLima{vms: map[string]*fakeVM{}, failStart: map[string]bool{}, closedPorts: map[string]bool{}}
+	return &fakeLima{vms: map[string]*fakeVM{}, failStart: map[string]bool{}, closedPorts: map[string]bool{}, bootFail: map[string]bool{}}
 }
 
 func (f *fakeLima) dialPort(ctx context.Context, addr string) error {
@@ -120,6 +123,10 @@ func (f *fakeLima) Start(ctx context.Context, name string) error {
 		return fmt.Errorf("boom")
 	}
 	f.vms[name].inst.Status = lima.StatusRunning
+	if f.bootFail[name] {
+		// Lima still shows the VM as Running: QEMU runs the initramfs shell.
+		return &lima.BootError{VM: name, Line: "(initramfs) "}
+	}
 	return nil
 }
 
@@ -1112,5 +1119,41 @@ pools:
 	}
 	if v := rep.Pools[0].VMs[0]; v.PortClosed {
 		t.Fatalf("the port is open again: %+v", v.VMView)
+	}
+}
+
+// A guest that stops in the initramfs is handled as a Broken VM: its logs are
+// saved and it is stopped; when it stops booting again before it has worked,
+// it is deleted and replaced.
+func TestManagerBootFailureIsBroken(t *testing.T) {
+	m, fl, _, logs := newManager(t, `
+host: {name: host1}
+pools:
+  - name: build
+    kind: buildbox
+    vms: {min: 1, max: 1}
+`)
+	name := "packmule-build-1"
+	pass(t, m)
+	fl.calls = nil
+	fl.vms[name].inst.Status = lima.StatusStopped
+	fl.bootFail[name] = true
+	pass(t, m)
+	if got := strings.Join(fl.calls, ","); !strings.Contains(got, "start "+name+",savelogs "+name+",forcestop "+name) || strings.Contains(got, "delete") {
+		t.Fatalf("first boot failure: save the logs and stop it, got %v\n%s", got, logs)
+	}
+	if st := fl.vms[name].inst.Status; st != lima.StatusStopped {
+		t.Fatalf("after a boot failure the VM must be stopped, is %s", st)
+	}
+	fl.calls = nil
+	pass(t, m)
+	if got := strings.Join(fl.calls, ","); !strings.Contains(got, "start "+name+",savelogs "+name+",forcestop "+name+",delete "+name) {
+		t.Fatalf("second boot failure before it worked: delete it, got %v\n%s", got, logs)
+	}
+	delete(fl.bootFail, name)
+	fl.calls = nil
+	pass(t, m)
+	if got := strings.Join(fl.calls, ","); !strings.Contains(got, "clone packmule-build-base "+name) {
+		t.Fatalf("the deleted VM is replaced, got %v\n%s", got, logs)
 	}
 }

@@ -461,10 +461,60 @@ func (m *Manager) setDiskIO(pool, name string, lim diskio.Limits, prio string, c
 // diskPoll is how often startVM tries to give a booting VM its disk limits.
 var diskPoll = 2 * time.Second
 
-// startVM runs limactl start. With disk_io set, it gives the VM its disk
-// limits as soon as QEMU runs, so the boot and the provisioning, the busiest
-// time of the disk, are capped too.
+// startVM runs limactl start. A guest that stops booting is handled as a
+// Broken VM.
 func (m *Manager) startVM(ctx context.Context, pool *config.Pool, name string) error {
+	err := m.startWithDiskIO(ctx, pool, name)
+	var be *lima.BootError
+	if errors.As(err, &be) {
+		m.bootFailed(ctx, name, be)
+	}
+	return err
+}
+
+// bootFailed handles a VM whose guest stopped booting, as in the initramfs
+// shell or at a manual fsck, the way the agent handles a Broken VM: it saves
+// the Lima logs and stops the VM, so the next start boots it from its own
+// disk. A VM that stops booting again before it has worked is deleted, so the
+// next pass replaces it.
+func (m *Manager) bootFailed(ctx context.Context, name string, be *lima.BootError) {
+	m.Log.Printf("%s: the guest stopped booting (its serial log shows %q); handling it as Broken", name, be.Line)
+	m.saveLogs(name)
+	if err := m.Lima.ForceStop(ctx, name); err != nil {
+		m.Log.Printf("%s: cannot stop it: %v", name, err)
+		return
+	}
+	m.mu.Lock()
+	again := m.brokenStopped[name]
+	m.brokenStopped[name] = true
+	m.mu.Unlock()
+	// ensureBase deletes a base image that does not boot itself.
+	if _, _, pooled := vmspec.ParseVMName(name); !again || !pooled {
+		return
+	}
+	m.Log.Printf("%s: it stopped booting again before it worked; deleting it", name)
+	m.clearPinnedKey(name)
+	m.mu.Lock()
+	delete(m.brokenStopped, name)
+	m.mu.Unlock()
+	if err := m.Lima.Delete(ctx, name); err != nil {
+		m.Log.Printf("%s: cannot delete it: %v", name, err)
+	}
+}
+
+// saveLogs keeps Lima's logs of a VM in the broken folder.
+func (m *Manager) saveLogs(name string) {
+	if dir, err := m.Lima.SaveLogs(name); err != nil {
+		m.Log.Printf("%s: cannot save its Lima logs: %v", name, err)
+	} else if dir != "" {
+		m.Log.Printf("%s: saved its Lima logs in %s", name, dir)
+	}
+}
+
+// startWithDiskIO runs limactl start. With disk_io set, it gives the VM its
+// disk limits as soon as QEMU runs, so the boot and the provisioning, the
+// busiest time of the disk, are capped too.
+func (m *Manager) startWithDiskIO(ctx context.Context, pool *config.Pool, name string) error {
 	lim, prio, configured := m.poolLimits(pool)
 	if !configured {
 		return m.Lima.Start(ctx, name)
@@ -971,11 +1021,7 @@ func (m *Manager) apply(ctx context.Context, pool *config.Pool, plan Plan, views
 			}
 			if v.Status == lima.StatusBroken {
 				// Keep Lima's logs: the delete removes them.
-				if dir, err := m.Lima.SaveLogs(name); err != nil {
-					m.Log.Printf("%s: cannot save its Lima logs: %v", name, err)
-				} else if dir != "" {
-					m.Log.Printf("%s: saved its Lima logs in %s", name, dir)
-				}
+				m.saveLogs(name)
 			}
 			m.Log.Printf("%s: deleting", name)
 			m.clearPinnedKey(name)

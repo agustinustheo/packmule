@@ -260,7 +260,27 @@ func (l *Limactl) Start(ctx context.Context, name string) error {
 	wctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	go l.watchProbes(wctx, name)
-	return l.run(ctx, "starting VM "+name, append(args, name)...)
+	// The guest writes this boot's console output after the current end of
+	// each serial log.
+	dir := filepath.Join(l.Home, name)
+	offs := logOffsets(dir)
+	sctx, stop := context.WithCancel(ctx)
+	defer stop()
+	boot := make(chan string, 1)
+	go func() {
+		line := watchBoot(wctx, dir, offs)
+		if line != "" {
+			stop()
+		}
+		boot <- line
+	}()
+	err := l.run(sctx, "starting VM "+name, append(args, name)...)
+	cancel()
+	// A start that ended well wins over a marker seen at the same time.
+	if line := <-boot; line != "" && err != nil {
+		return &BootError{VM: name, Line: line}
+	}
+	return err
 }
 
 // StartLock is the name of the state lock that Start holds.
