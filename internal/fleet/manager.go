@@ -387,7 +387,8 @@ func (m *Manager) observe(ctx context.Context, pool *config.Pool, insts []lima.I
 		in := vms[n]
 		v := VMView{Name: in.Name, N: n, Status: in.Status, Outdated: in.Params()[vmspec.ParamSpec] != spec}
 		m.mu.Lock()
-		_, v.InFlight = m.inflight[in.Name]
+		action, inFlight := m.inflight[in.Name]
+		v.InFlight, v.Leaving = inFlight, action == "stop" || action == "delete"
 		if mutate && in.Status != lima.StatusRunning {
 			m.vmBusy[in.Name] = false
 		}

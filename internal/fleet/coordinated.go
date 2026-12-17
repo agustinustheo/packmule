@@ -442,17 +442,24 @@ func (m *Manager) buildPoolReport(cs *coordPoolState, includeUpdates bool) (coor
 
 	for _, vm := range cs.views {
 		switch {
+		case vm.Status == lima.StatusBroken:
+			// Also while its stop or delete runs: it takes no jobs.
+			unavailableSlots += limit
+			brokenVMs++
 		case vm.InFlight:
 			inFlightVMs++
 			existingUsableVMs++
-		case vm.Status == lima.StatusBroken:
-			unavailableSlots += limit
-			brokenVMs++
 		case vm.Status == lima.StatusRunning:
 			runningVMs++
 			existingUsableVMs++
 			if vm.Guest == nil {
-				unavailableSlots += limit
+				// The coordinator already holds the slots bound to a
+				// reservation.
+				for slot := 1; slot <= limit; slot++ {
+					if !boundSlot[slotKey(vm.Name, slot)] {
+						unavailableSlots++
+					}
+				}
 				continue
 			}
 			if !vm.Guest.Ready {

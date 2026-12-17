@@ -308,6 +308,13 @@ func TestBrokenVMIsCheckedStoppedThenDeleted(t *testing.T) {
 		if plan := Decide(Input{Pool: coord, Verdict: allow, VMs: []VMView{runnerVM(1, "used"), used}}); len(plan.Delete) != 1 || len(plan.Recycle) != 1 {
 			t.Fatalf("recycle: vm with one VM above vms.min: delete one, recycle one, got %+v", plan)
 		}
+		// On the next pass the first VM's delete still runs: it no longer
+		// counts, so the second VM is recycled, not deleted too.
+		leaving := runnerVM(1)
+		leaving.InFlight, leaving.Leaving = true, true
+		if plan := Decide(Input{Pool: coord, Verdict: allow, VMs: []VMView{leaving, used}}); !reflect.DeepEqual(plan.Recycle, []string{used.Name}) || len(plan.Delete) != 0 {
+			t.Fatalf("a VM that is being deleted must not count: recycle the other, got %+v", plan)
+		}
 	}
 	// A busy host with recycle: vm deletes idle VMs, but still gives a Broken
 	// VM its stop first.
@@ -318,6 +325,20 @@ func TestBrokenVMIsCheckedStoppedThenDeleted(t *testing.T) {
 		VMs: []VMView{vm, runnerVM(2, "empty")}})
 	if !reflect.DeepEqual(plan.Stop, []string{"packmule-ci-1"}) || !reflect.DeepEqual(plan.Delete, []string{"packmule-ci-2"}) {
 		t.Fatalf("busy host with recycle: vm: stop the Broken VM, delete the idle one; got %+v", plan)
+	}
+}
+
+// The guest sees the listener and the worker apart: a slot whose job still
+// runs without its listener is neither refilled nor recycled.
+func TestWorkerWithoutListenerIsLeftAlone(t *testing.T) {
+	vm := runnerVM(1, "used")
+	vm.Guest.SlotStates[0].Worker = true
+	for _, recycle := range []string{config.RecycleSlot, config.RecycleVM} {
+		pool := runnerPool(1, 1, 1)
+		pool.Runner.Recycle = recycle
+		if plan := Decide(Input{Pool: pool, Verdict: allow, VMs: []VMView{vm}}); len(plan.Fill)+len(plan.Recycle)+len(plan.Delete) != 0 {
+			t.Fatalf("recycle %s: a running job must be left alone, got %+v", recycle, plan)
+		}
 	}
 }
 

@@ -20,6 +20,9 @@ type VMView struct {
 	Outdated bool
 	// InFlight is set while a create, start, stop or delete of the VM runs.
 	InFlight bool
+	// Leaving is set while a stop or delete of the VM runs: it takes no
+	// more jobs.
+	Leaving bool
 	// Guest is nil when the VM is not running or did not answer.
 	Guest *guest.Status
 	// IdleFor is the time since the VM last ran a job.
@@ -108,10 +111,13 @@ func Decide(in Input) Plan {
 		exists[vm.N] = true
 		switch {
 		case vm.InFlight:
-			capacity++
-			if vm.Status == lima.StatusBroken {
+			switch {
+			case vm.Status == lima.StatusBroken:
 				// Its stop or delete is still running: it does no work yet.
+				capacity++
 				recovering++
+			case !vm.Leaving:
+				capacity++
 			}
 		case vm.Status == lima.StatusBroken:
 			acted[vm.Name] = true
@@ -284,7 +290,7 @@ func Decide(in Input) Plan {
 			if slot > limit && !coordinated && s.Listener && !s.Worker && s.RunnerID != 0 {
 				plan.Drain = append(plan.Drain, SlotRef{VM: vm.Name, Slot: slot})
 			}
-			if s.Listener {
+			if s.Listener || s.Worker {
 				continue
 			}
 			if recycleVM && s.Used {
