@@ -2,8 +2,10 @@ package fleet
 
 import (
 	"context"
+	"errors"
 	"net"
 	"strconv"
+	"syscall"
 	"time"
 
 	"github.com/agustinustheo/packmule/internal/config"
@@ -36,9 +38,14 @@ func buildboxAddr(pool *config.Pool, vm string) string {
 
 // checkPort connects to the forwarded port of a running build box and sets
 // PortClosed and PortClosedFor in its view. With mutate it remembers since
-// when the port is closed.
+// when the port is closed. Only a refused connection counts: a timeout or an
+// address that is down says nothing about the forward, and a restart would
+// not fix it.
 func (m *Manager) checkPort(ctx context.Context, pool *config.Pool, v *VMView, now time.Time, mutate bool) {
 	err := m.DialPort(ctx, buildboxAddr(pool, v.Name))
+	if err != nil && !errors.Is(err, syscall.ECONNREFUSED) {
+		return
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if err == nil {

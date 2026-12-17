@@ -116,6 +116,9 @@ func (l *Limactl) run(ctx context.Context, what string, args ...string) error {
 	var tail tailBuffer
 	w := io.MultiWriter(l.logw(), &tail)
 	c.Stdout, c.Stderr = w, w
+	// A child of limactl that keeps its output open must not hold up the
+	// end of a command that was stopped, as a start that a boot marker ends.
+	c.WaitDelay = 5 * time.Second
 	if err := c.Run(); err != nil {
 		return fmt.Errorf("%s failed: %v%s", what, err, tail.Summary())
 	}

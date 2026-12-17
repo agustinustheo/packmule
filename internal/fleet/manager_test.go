@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -68,7 +69,7 @@ func (f *fakeLima) dialPort(ctx context.Context, addr string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.closedPorts[addr] {
-		return fmt.Errorf("dial tcp %s: connect: connection refused", addr)
+		return fmt.Errorf("dial tcp %s: connect: %w", addr, syscall.ECONNREFUSED)
 	}
 	return nil
 }
@@ -1163,5 +1164,34 @@ pools:
 	pass(t, m)
 	if got := strings.Join(fl.calls, ","); !strings.Contains(got, "clone packmule-build-base "+name) {
 		t.Fatalf("the deleted VM is replaced, got %v\n%s", got, logs)
+	}
+}
+
+// Only a refused connection means a closed forward. A timeout, as when the
+// listen address is down, says nothing about it.
+func TestCheckPortCountsOnlyARefusedConnection(t *testing.T) {
+	m, _, _, _ := newManager(t, `
+host: {name: host1}
+pools:
+  - name: build
+    kind: buildbox
+    vms: {min: 1, max: 1}
+    slots: 1
+`)
+	m.init()
+	pool := &m.Cfg.Pools[0]
+	now := time.Now()
+	m.DialPort = func(context.Context, string) error { return context.DeadlineExceeded }
+	v := VMView{Name: "packmule-build-1"}
+	m.checkPort(t.Context(), pool, &v, now, true)
+	if v.PortClosed || len(m.portClosedAt) != 0 {
+		t.Fatalf("a timeout counted as a closed port: %+v", v)
+	}
+	m.DialPort = func(_ context.Context, addr string) error {
+		return fmt.Errorf("dial tcp %s: connect: %w", addr, syscall.ECONNREFUSED)
+	}
+	m.checkPort(t.Context(), pool, &v, now, true)
+	if !v.PortClosed {
+		t.Fatalf("a refused connection must count as a closed port: %+v", v)
 	}
 }
