@@ -14,7 +14,7 @@ packmule pauses new work when the host is busy, so your machine stays usable.
 
 ## Follow the steps
 
-1. [Install packmule](install.md): install Lima, build the binary, and verify the install.
+1. [Install packmule](install.md): install Lima, install the binary, and verify the install.
 2. [Run your first build box](first-build-box.md): create one VM and run a command with `packmule run`.
 3. [Add GitHub runners](github-runners.md): run CI jobs on your own machine.
 4. [Share build boxes between machines](share-build-boxes.md): send builds from your laptop to another host.

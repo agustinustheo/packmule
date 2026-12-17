@@ -1,11 +1,11 @@
-// Builds the two static sites:
-//   site/public/docs  -> docs.packmule.run (from docs/pages/*.md)
-//   site/public/home  -> packmule.run      (from site/home)
-//   site/public/redirect -> packmule.sh    (from site/redirect)
+// Builds the static sites:
+//   site/public/docs     -> docs.packmule.run (from docs/pages/*.md and docs/versions/*/*.md)
+//   site/public/home     -> packmule.run      (from site/home)
+//   site/public/redirect -> packmule.sh       (from site/redirect)
 // Every docs page is also published as Markdown for agents, with
 // llms.txt as the index and llms-full.txt as all pages in one file.
-import { cpSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { marked } from "marked";
 
@@ -19,11 +19,52 @@ const DOCS_URL = "https://docs.packmule.run";
 const NAV = [
   ["Start", ["index"]],
   ["Steps", ["install", "first-build-box", "github-runners", "share-build-boxes", "coordinator"]],
-  ["Reference", ["commands", "config", "busy-host", "security", "troubleshooting", "faq", "development"]],
+  ["Reference", ["commands", "config", "busy-host", "security", "troubleshooting", "faq", "development", "changelog"]],
 ];
 
-function readPage(slug) {
-  const raw = readFileSync(join(root, "docs/pages", `${slug}.md`), "utf8");
+function parseVersionParts(name) {
+  return name
+    .replace(/^v/, "")
+    .split(".")
+    .map((part) => Number.parseInt(part, 10) || 0);
+}
+
+function compareVersionsDesc(a, b) {
+  const pa = parseVersionParts(a);
+  const pb = parseVersionParts(b);
+  const len = Math.max(pa.length, pb.length);
+  for (let i = 0; i < len; i++) {
+    const diff = (pb[i] ?? 0) - (pa[i] ?? 0);
+    if (diff !== 0) return diff;
+  }
+  return b.localeCompare(a);
+}
+
+function discoverVersions() {
+  const versions = [
+    { id: "latest", label: "Latest", prefix: "", dir: join(root, "docs/pages"), outDir: docsOut, isLatest: true },
+  ];
+  const versionsDir = join(root, "docs/versions");
+  if (existsSync(versionsDir)) {
+    const names = readdirSync(versionsDir)
+      .filter((name) => statSync(join(versionsDir, name)).isDirectory())
+      .sort(compareVersionsDesc);
+    for (const name of names) {
+      versions.push({
+        id: name,
+        label: name,
+        prefix: `/${name}`,
+        dir: join(versionsDir, name),
+        outDir: join(docsOut, name),
+        isLatest: false,
+      });
+    }
+  }
+  return versions;
+}
+
+function readPage(dir, slug) {
+  const raw = readFileSync(join(dir, `${slug}.md`), "utf8");
   const match = raw.match(/^---\n([\s\S]*?)\n---\n\n?/);
   const meta = Object.fromEntries(
     match[1].split("\n").map((line) => {
@@ -34,69 +75,164 @@ function readPage(slug) {
   return { slug, ...meta, body: raw.slice(match[0].length) };
 }
 
-const order = NAV.flatMap(([, slugs]) => slugs);
-const pages = order.map(readPage);
-const bySlug = Object.fromEntries(pages.map((p) => [p.slug, p]));
-const href = (slug) => (slug === "index" ? "/" : `/${slug}`);
-const shortTitle = (p) => p.title.replace(/^Step \d+: /, "");
-const escape = (s) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+function loadVersion(v) {
+  const navGroups = NAV.map(([group, slugs]) => [
+    group,
+    slugs.filter((slug) => existsSync(join(v.dir, `${slug}.md`))),
+  ]).filter(([, slugs]) => slugs.length > 0);
+  const order = navGroups.flatMap(([, slugs]) => slugs);
+  const pages = order.map((slug) => readPage(v.dir, slug));
+  const bySlug = Object.fromEntries(pages.map((p) => [p.slug, p]));
+  const range = bySlug.index?.range || "";
+  return { ...v, navGroups, pages, bySlug, range };
+}
 
-function renderBody(md) {
+const href = (prefix, slug) => (slug === "index" ? (prefix ? `${prefix}/` : "/") : `${prefix}/${slug}`);
+const shortTitle = (p) => p.title.replace(/^Step \d+: /, "");
+const escape = (s) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+
+function renderBody(md, prefix) {
   // Links between pages are written as x.md so they work on GitHub and for agents.
   const html = marked.parse(md, { gfm: true });
-  return html.replace(/href="([a-z0-9-]+)\.md(#[^"]*)?"/g, (_, slug, hash = "") => `href="${href(slug)}${hash}"`);
+  return html.replace(/href="([a-z0-9-]+)\.md(#[^"]*)?"/g, (_, slug, hash = "") => `href="${href(prefix, slug)}${hash}"`);
 }
 
-function nav(current) {
-  return NAV.map(
-    ([group, slugs]) =>
-      `<p class="group">${group}</p><ol${group === "Steps" ? "" : ' class="plain"'}>` +
-      slugs
-        .map((slug) => {
-          const p = bySlug[slug];
-          const label = slug === "index" ? "Overview" : shortTitle(p);
-          const cur = slug === current ? ' aria-current="page"' : "";
-          return `<li><a href="${href(slug)}"${cur}>${escape(label)}</a></li>`;
-        })
-        .join("") +
-      "</ol>",
-  ).join("");
+function renderNav(v, current) {
+  return v.navGroups
+    .map(
+      ([group, slugs]) =>
+        `<p class="group">${group}</p><ol${group === "Steps" ? "" : ' class="plain"'}>` +
+        slugs
+          .map((slug) => {
+            const p = v.bySlug[slug];
+            const label = slug === "index" ? "Overview" : shortTitle(p);
+            const cur = slug === current ? ' aria-current="page"' : "";
+            return `<li><a href="${href(v.prefix, slug)}"${cur}>${escape(label)}</a></li>`;
+          })
+          .join("") +
+        "</ol>",
+    )
+    .join("");
 }
 
-function pager(i) {
-  const prev = pages[i - 1];
-  const next = pages[i + 1];
+function renderPager(v, i) {
+  const prev = v.pages[i - 1];
+  const next = v.pages[i + 1];
   const link = (p, dir) =>
-    p ? `<a class="${dir}" href="${href(p.slug)}"><small>${dir === "prev" ? "← Previous" : "Next →"}</small>${escape(p.slug === "index" ? "Overview" : p.title)}</a>` : "<span></span>";
+    p
+      ? `<a class="${dir}" href="${href(v.prefix, p.slug)}"><small>${dir === "prev" ? "← Previous" : "Next →"}</small>${escape(p.slug === "index" ? "Overview" : p.title)}</a>`
+      : "<span></span>";
   return `<nav class="pager">${link(prev, "prev")}${link(next, "next")}</nav>`;
 }
 
+function renderVersionSelect(versions, currentVersion, slug) {
+  const options = versions
+    .map((v) => {
+      const targetSlug = v.bySlug[slug] ? slug : "index";
+      const url = href(v.prefix, targetSlug);
+      const selected = v.id === currentVersion.id ? " selected" : "";
+      return `<option value="${escape(url)}"${selected}>${escape(v.label)}</option>`;
+    })
+    .join("");
+  return `<select class="version-select" aria-label="Docs version" onchange="if (this.value) location.href = this.value">${options}</select>`;
+}
+
+function renderBanner(latestVersion, currentVersion, slug) {
+  if (currentVersion.isLatest) return "";
+  const latestSlug = latestVersion.bySlug[slug] ? slug : "index";
+  const latestHref = href(latestVersion.prefix, latestSlug);
+  const rangePart = currentVersion.range ? ` (${escape(currentVersion.range)})` : "";
+  return `<p class="version-banner">These docs are for packmule ${escape(currentVersion.label)}${rangePart}. <a href="${escape(latestHref)}">See the latest docs.</a></p>`;
+}
+
+function collectHtmlFiles(dir) {
+  const files = [];
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const full = join(dir, entry.name);
+    if (entry.isDirectory()) {
+      files.push(...collectHtmlFiles(full));
+    } else if (entry.name.endsWith(".html")) {
+      files.push(full);
+    }
+  }
+  return files;
+}
+
+function internalLinkResolves(baseDir, rawTarget) {
+  const clean = rawTarget.split("#")[0].split("?")[0];
+  if (!clean || clean === "/") return existsSync(join(baseDir, "index.html"));
+  const rel = clean.replace(/^\/+/, "");
+  if (clean.endsWith("/")) return existsSync(join(baseDir, rel, "index.html"));
+  return (
+    existsSync(join(baseDir, rel)) ||
+    existsSync(join(baseDir, `${rel}.html`)) ||
+    existsSync(join(baseDir, rel, "index.html"))
+  );
+}
+
+function checkInternalLinks(baseDir) {
+  const htmlFiles = collectHtmlFiles(baseDir);
+  const broken = [];
+  let checked = 0;
+  const attrRe = /(?:href|src|value)="(\/[^"]*)"/g;
+  for (const file of htmlFiles) {
+    const content = readFileSync(file, "utf8");
+    for (const match of content.matchAll(attrRe)) {
+      const target = match[1];
+      if (target.startsWith("//")) continue;
+      checked++;
+      if (!internalLinkResolves(baseDir, target)) {
+        broken.push(`${relative(baseDir, file)} -> ${target}`);
+      }
+    }
+  }
+  if (broken.length > 0) {
+    console.error(`broken internal links (${broken.length}):\n  ${broken.join("\n  ")}`);
+    process.exit(1);
+  }
+  console.log(`verified ${checked} internal links across ${htmlFiles.length} HTML files (0 broken)`);
+}
+
 const template = readFileSync(join(root, "site/docs-template.html"), "utf8");
+const versions = discoverVersions().map(loadVersion);
+const latest = versions[0];
 
 rmSync(out, { recursive: true, force: true });
 mkdirSync(docsOut, { recursive: true });
 cpSync(join(root, "assets"), join(docsOut, "assets"), { recursive: true });
 
-pages.forEach((p, i) => {
-  const html = template
-    .replaceAll("{{title}}", escape(p.slug === "index" ? "packmule docs" : `${p.title} · packmule docs`))
-    .replaceAll("{{md}}", `/${p.slug}.md`)
-    .replace("{{nav}}", nav(p.slug))
-    .replace("{{body}}", renderBody(p.body))
-    .replace("{{pager}}", pager(i));
-  writeFileSync(join(docsOut, `${p.slug}.html`), html);
-  writeFileSync(join(docsOut, `${p.slug}.md`), p.body.replace(/\]\(([a-z0-9-]+)\.md/g, `](${DOCS_URL}/$1.md`));
-});
+let totalPages = 0;
+for (const v of versions) {
+  mkdirSync(v.outDir, { recursive: true });
+  v.pages.forEach((p, i) => {
+    const titleSuffix = v.isLatest ? "packmule docs" : `packmule ${v.label} docs`;
+    const html = template
+      .replaceAll("{{title}}", escape(p.slug === "index" ? titleSuffix : `${p.title} · ${titleSuffix}`))
+      .replaceAll("{{md}}", `${v.prefix}/${p.slug}.md`)
+      .replaceAll("{{homeHref}}", href(v.prefix, "index"))
+      .replace("{{versionSelect}}", renderVersionSelect(versions, v, p.slug))
+      .replace("{{banner}}", renderBanner(latest, v, p.slug))
+      .replace("{{nav}}", renderNav(v, p.slug))
+      .replace("{{body}}", renderBody(p.body, v.prefix))
+      .replace("{{pager}}", renderPager(v, i));
+    writeFileSync(join(v.outDir, `${p.slug}.html`), html);
+    writeFileSync(
+      join(v.outDir, `${p.slug}.md`),
+      p.body.replace(/\]\(([a-z0-9-]+)\.md/g, `](${DOCS_URL}${v.prefix}/$1.md`),
+    );
+    totalPages++;
+  });
+}
 
-const full = pages
+const full = latest.pages
   .map((p) => `<!-- ${DOCS_URL}/${p.slug}.md -->\n\n${p.body.replace(/\]\(([a-z0-9-]+)\.md/g, `](${DOCS_URL}/$1.md`)}`)
   .join("\n\n");
 writeFileSync(join(docsOut, "llms-full.txt"), full);
 
-const list = (slugs) => slugs.map((s) => `- [${bySlug[s].title}](${DOCS_URL}/${s}.md)`).join("\n");
+const list = (slugs) => slugs.map((s) => `- [${latest.bySlug[s].title}](${DOCS_URL}/${s}.md)`).join("\n");
 const llms = readFileSync(join(root, "docs/llms.txt"), "utf8")
-  .replace("{{steps}}", list(NAV[1][1]))
-  .replace("{{reference}}", list(NAV[2][1]));
+  .replace("{{steps}}", list(latest.navGroups[1][1]))
+  .replace("{{reference}}", list(latest.navGroups[2][1]));
 writeFileSync(join(docsOut, "llms.txt"), llms);
 cpSync(join(root, "docs/_headers"), join(docsOut, "_headers"));
 cpSync(join(root, "site/404.html"), join(docsOut, "404.html"));
@@ -110,4 +246,7 @@ cpSync(join(root, "site/404.html"), join(homeOut, "404.html"));
 cpSync(join(root, "site/redirect"), join(out, "redirect"), { recursive: true });
 cpSync(join(root, "assets/dragging-boss.png"), join(out, "redirect/dragging-boss.png"));
 
-console.log(`built ${pages.length} docs pages and the home page into site/public`);
+checkInternalLinks(docsOut);
+console.log(
+  `built ${totalPages} docs pages (${versions.map((v) => `${v.label}: ${v.pages.length}`).join(", ")}) and the home page into site/public`,
+);

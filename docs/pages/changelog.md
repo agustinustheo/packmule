@@ -1,0 +1,57 @@
+---
+title: Changelog
+---
+
+# Changelog
+
+User-visible changes in each packmule release, newest first.
+
+## Unreleased (main)
+
+- **macOS display-awake activity.** When `host.idle_seconds` is set on macOS, an app that keeps the display awake (such as a video or a call) now counts as owner activity. The host takes no new work while it is active, and the idle timer starts again when it stops.
+
+## v0.3.1
+
+- **`packmule run --target` accepts host names.** Pass a host name from `remote.targets[].host` (or this host's `host.name`) to run on any free build box of that machine. `packmule targets` now prints a `host:` field for each entry.
+- **Booting VMs in `packmule status`.** Show a VM that is still booting as `starting` instead of `broken`.
+- **Active-slot pool capacity.** Count the slots a build box actually takes while the owner is active (`slots_when_active`) in the pool's capacity in `packmule status`.
+
+## v0.3.0
+
+- **`pools[].slots_when_active`.** Let a build box pool keep taking jobs on fewer slots per VM while the owner uses the host (`host.idle_seconds`), instead of pausing completely.
+- **`host.awdl_off_while_busy`.** On macOS, turn AirDrop (`awdl0`) off while any job runs on the host and on again afterwards, using a passwordless sudoers rule for `/sbin/ifconfig awdl0 down` and `up`.
+
+## v0.2.5
+
+- **Pre-commit hooks with submodules.** Keep repository environment variables that Git sets for hooks (such as a relative `GIT_INDEX_FILE`) out of the Git commands packmule runs in submodules, and snapshot the index file named by a pre-commit hook.
+
+## v0.2.4
+
+- **Lima readiness timeout.** Stop a Lima readiness check that hangs after the VM is set up, so `limactl start` retries instead of waiting 30 minutes.
+
+## v0.2.3
+
+- **Build box restart host key.** Make Lima pin the build box SSH host key once the VM holds it, so a build box that restarts is not refused by Lima's host key check.
+
+## v0.2.2
+
+- **Lima 2.3+ host key compatibility.** Add the build box SSH host key to Lima's `known_hosts`, so Lima 2.3 and later can still reach a build box after packmule installs its pinned host key.
+
+## v0.2.1
+
+- **Build box Git identity.** Set a default Git identity (`packmule` / `packmule@localhost`) in build box worktrees unless the build box already has one.
+- **Corepack prompts.** Set `COREPACK_ENABLE_DOWNLOAD_PROMPT=0` so Corepack does not stall waiting for confirmation.
+- **`.nvmrc` support.** When the build box has `nvm` and the checkout has `.nvmrc`, install that Node version during setup and use it for the job.
+
+## v0.2.0
+
+- **Dependency setup before each run.** Install dependencies automatically from the checkout's lock file (`pnpm-lock.yaml`, `package-lock.json`, `yarn.lock`, `bun.lock`, `bun.lockb`) or from `setup` in `.packmule.yaml`. Skip it for one run with `packmule run --no-setup`. Failed setup exits with code 79.
+- **`packmule run --staged`.** Send only the staged changes (the Git index) and each submodule's staged commit, for use in pre-commit hooks.
+- **Keep untracked secret files local.** Never send untracked secret files (`.env`, `.env.*` except `.env.example`, `*.pem`, `*.key`, `*.p12`, `*.pfx`, `id_rsa`, `id_ed25519`, `.npmrc`, `.netrc`) by default. Add or override globs with `remote.keep_local`.
+- **Default branch tracking refs.** Send `origin/main` or `origin/master` when `origin/HEAD` is unset, so tools comparing against the default branch work in the build box.
+- **Worktree pruning.** Keep the most recently used build box worktrees (at least 6 and one more than the slot count) and delete older idle ones.
+- **Git hooks in jobs.** Stop the worker's `core.hooksPath=/dev/null` override from leaking into the setup step or the user's job.
+
+## v0.1.0
+
+- **Initial release.** Pools of Lima VMs for single-use (JIT) GitHub Actions runners and SSH build boxes (`packmule run`), host load and macOS idle limits, optional HTTP coordinator with cloud overflow (`route/action.yml`), and macOS/Linux release binaries plus `go install` support.
