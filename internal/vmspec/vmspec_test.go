@@ -134,7 +134,20 @@ func TestProvisionScript(t *testing.T) {
 	if strings.Count(noDocker, "hidepid=invisible") != 2 {
 		t.Error("a runner pool without Docker must hide the processes of other slots, in fstab and on each boot")
 	}
-	for name, script := range map[string]string{"build": build, "runner": runner, "runner-nodocker": noDocker} {
+	if strings.Contains(runner, "PARAM_PackmuleCacheDisk") {
+		t.Error("runner pool without cache_disk must not include cache-disk boot steps (keeps existing spec hash on upgrade)")
+	}
+	cached := cfg.Pools[1]
+	rc := *cached.Runner
+	rc.CacheDisk = 40 * config.GiB
+	cached.Runner = &rc
+	cachedScript, _ := ProvisionScript(&cached)
+	for _, want := range []string{"PARAM_PackmuleCacheDisk", "ConditionPathIsMountPoint=", "RequiresMountsFor=", "buildx_buildkit_"} {
+		if !strings.Contains(cachedScript, want) {
+			t.Errorf("cache_disk runner script lacks %q", want)
+		}
+	}
+	for name, script := range map[string]string{"build": build, "runner": runner, "runner-nodocker": noDocker, "runner-cached": cachedScript} {
 		f := filepath.Join(t.TempDir(), name+".sh")
 		os.WriteFile(f, []byte(script), 0o600)
 		if out, err := exec.Command("bash", "-n", f).CombinedOutput(); err != nil {

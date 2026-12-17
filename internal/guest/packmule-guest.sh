@@ -88,7 +88,7 @@ cmd_status() {
     if [[ -e $lib/locks/slot-$slot ]] && ! flock -n "$lib/locks/slot-$slot" true 2>/dev/null; then
       locked=1
     fi
-    grep -q 'Running job:' "/home/$user/runner.log" 2>/dev/null && ran=1
+    grep -q 'Running job:' "$homes/$user/runner.log" 2>/dev/null && ran=1
     runner_id=$(tr -dc '0-9' < "$lib/slot-$slot.runner-id" 2>/dev/null || true)
     started=$(tr -dc '0-9' < "$lib/slot-$slot.started" 2>/dev/null || true)
     printf 'slot=%s listener=%s worker=%s used=%s ran=%s clean=%s locked=%s runner_id=%s started=%s\n' \
@@ -122,6 +122,24 @@ ensure_slot_mount() {
   fi
 }
 
+prune_cache_disk() {
+  local cache_mnt use_pct
+  [[ -f $etc/cache_disk ]] || return 0
+  command -v docker >/dev/null 2>&1 || return 0
+  IFS= read -r cache_mnt < "$etc/cache_disk" || true
+  [[ -n $cache_mnt ]] && mountpoint -q "$cache_mnt" 2>/dev/null || return 0
+  use_pct=$(df --output=pcent "$cache_mnt" 2>/dev/null | awk 'NR==2 {gsub(/[^0-9]/,""); print}')
+  if [[ ${use_pct:-0} -ge 85 ]]; then
+    docker builder prune -f --filter until=168h >/dev/null 2>&1 || true
+    docker image prune -af --filter until=168h >/dev/null 2>&1 || true
+    use_pct=$(df --output=pcent "$cache_mnt" 2>/dev/null | awk 'NR==2 {gsub(/[^0-9]/,""); print}')
+    if [[ ${use_pct:-0} -ge 92 && $(slot_count) == 1 ]]; then
+      docker builder prune -af >/dev/null 2>&1 || true
+      docker image prune -af >/dev/null 2>&1 || true
+    fi
+  fi
+}
+
 wipe_user() {
   local user=$1 home=$homes/$1
   if id "$user" >/dev/null 2>&1; then
@@ -135,10 +153,11 @@ wipe_user() {
     # own a container, so the containers, volumes and networks of the last job
     # go. Images stay as a cache.
     if [[ $(slot_count) == 1 ]] && command -v docker >/dev/null 2>&1; then
-      docker ps -aq | xargs -r docker rm -f >/dev/null 2>&1 || true
-      docker volume prune -af >/dev/null 2>&1 || true
+      docker ps -a --format '{{.ID}} {{.Names}}' 2>/dev/null | awk '$2 !~ /^buildx_buildkit_/ {print $1}' | xargs -r docker rm -f >/dev/null 2>&1 || true
+      docker volume prune -f >/dev/null 2>&1 || true
       docker network prune -f >/dev/null 2>&1 || true
     fi
+    prune_cache_disk
   else
     create_slot_user "$user"
   fi
@@ -291,7 +310,7 @@ cmd_slot_start() {
   IFS= read -r jit || true
   [[ $jit =~ ^[A-Za-z0-9+/=]+$ ]] || die "the runner registration on standard input is not valid"
   user=runner$slot
-  home=/home/$user
+  home=$homes/$user
   # The host starts a runner inside its pass and sends no heartbeat meanwhile:
   # do not wait long for a clean, which the host normally waits for itself.
   lock_slot "$slot" 30
@@ -339,7 +358,7 @@ cmd_slot_stop() {
 cmd_slot_log() {
   local slot=${1:-}
   valid_slot "$slot"
-  tail -n "${2:-200}" "/home/runner$slot/runner.log" 2>/dev/null \
+  tail -n "${2:-200}" "$homes/runner$slot/runner.log" 2>/dev/null \
     || tail -n "${2:-200}" "$lib/slot-$slot.last.log" 2>/dev/null \
     || die "slot $slot has no runner log"
 }

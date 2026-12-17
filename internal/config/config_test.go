@@ -307,8 +307,21 @@ pools:
   - name: unused
     kind: runner
     runner: {repo: acme/app, cache_disk: 10GiB}
+  - name: vmrec
+    kind: runner
+    docker: true
+    runner: {repo: acme/app, recycle: vm, cache_disk: 10GiB}
+  - name: pub
+    kind: runner
+    docker: true
+    runner: {repo: acme/app, allow_public_repos: true, cache_disk: 10GiB}
 `))
-	for _, want := range []string{"runner.cache_disk must be at least 1GiB", "runner.cache_disk needs runner.keep_cache or docker"} {
+	for _, want := range []string{
+		"runner.cache_disk must be at least 1GiB",
+		"runner.cache_disk needs runner.keep_cache or docker",
+		"cannot be used with runner.recycle vm",
+		"cannot be used with runner.allow_public_repos",
+	} {
 		if err == nil || !strings.Contains(err.Error(), want) {
 			t.Errorf("error lacks %q: %v", want, err)
 		}

@@ -220,4 +220,23 @@ if [ "$1" = disk ] && [ "$2" = list ] && [ -f "$LIMA_HOME/disks" ]; then cat "$L
 	if strings.Contains(string(calls), "other-1") {
 		t.Fatalf("destroy must not touch another pool's cache disk:\n%s", calls)
 	}
+
+	// If deleting a stopped VM fails (d.Instance is ""), destroy must keep its cache disk.
+	os.WriteFile(logPath, nil, 0o600)
+	write(filepath.Join(dir, "limactl"), `#!/bin/sh
+echo "$*" >> "$CALLS"
+if [ "$1" = list ] && [ -f "$LIMA_HOME/list" ]; then cat "$LIMA_HOME/list"; fi
+if [ "$1" = disk ] && [ "$2" = list ] && [ -f "$LIMA_HOME/disks" ]; then cat "$LIMA_HOME/disks"; fi
+if [ "$1" = delete ]; then exit 1; fi
+`)
+	write(filepath.Join(cfg.Lima.Home, "list"), fmt.Sprintf(`{"name":"packmule-ci-1","status":"Stopped","param":{"PackmuleOwner":%q,"PackmuleCacheDisk":"ci-1"}}`+"\n", cfg.Lima.Owner))
+	out.Reset()
+	code, err = run([]string{"--config", cfgPath, "destroy", "--yes", "ci"}, &out, io.Discard)
+	if err == nil || code == 0 {
+		t.Fatalf("expected destroy failure when VM delete fails: %d %v", code, err)
+	}
+	calls, _ = os.ReadFile(logPath)
+	if strings.Contains(string(calls), "disk delete") || strings.Contains(string(calls), "disk unlock") {
+		t.Fatalf("destroy must keep cache disk when its stopped VM still exists:\n%s", calls)
+	}
 }

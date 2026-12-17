@@ -72,6 +72,7 @@ type Manager struct {
 	lastBusy       map[string]time.Time
 	backoff        map[string]time.Time
 	baseFail       map[string]time.Time
+	vmCreateFail   map[string]time.Time
 	baseLocks      map[string]*sync.Mutex
 	repoChecks     map[string]repoCheck
 	lastNotes      map[string]string
@@ -133,6 +134,7 @@ func (m *Manager) init() {
 	m.lastBusy = map[string]time.Time{}
 	m.backoff = map[string]time.Time{}
 	m.baseFail = map[string]time.Time{}
+	m.vmCreateFail = map[string]time.Time{}
 	m.baseLocks = map[string]*sync.Mutex{}
 	m.repoChecks = map[string]repoCheck{}
 	m.lastNotes = map[string]string{}
@@ -1092,7 +1094,7 @@ func (m *Manager) apply(ctx context.Context, pool *config.Pool, plan Plan, views
 			m.mu.Lock()
 			delete(m.brokenStopped, name)
 			m.mu.Unlock()
-			return m.deleteVM(ctx, name, v.Status, v.CacheDisk != "")
+			return m.deleteVM(ctx, name, v.Status, v.CacheDisk != "" && v.Guest != nil)
 		})
 	}
 	for _, ref := range plan.Drain {
@@ -1163,6 +1165,9 @@ func (m *Manager) apply(ctx context.Context, pool *config.Pool, plan Plan, views
 	}
 	for _, n := range plan.Create {
 		name := vmspec.VMName(pool.Name, n)
+		if !m.Foreground && m.vmCreateInBackoff(name) {
+			continue
+		}
 		n := n
 		m.long(ctx, name, "create", func(ctx context.Context) error {
 			return m.create(ctx, pool, n, verdict)
@@ -1174,7 +1179,7 @@ func (m *Manager) apply(ctx context.Context, pool *config.Pool, plan Plan, views
 		m.long(ctx, name, "recycle", func(ctx context.Context) error {
 			m.Log.Printf("%s: its job finished; replacing the VM with a fresh one", name)
 			m.clearPinnedKey(name)
-			if err := m.deleteVM(ctx, name, v.Status, v.CacheDisk != ""); err != nil {
+			if err := m.deleteVM(ctx, name, v.Status, v.CacheDisk != "" && v.Guest != nil); err != nil {
 				return err
 			}
 			return m.create(ctx, pool, n, verdict)
@@ -1272,41 +1277,30 @@ func (m *Manager) removeIdleRunners(ctx context.Context, pool *config.Pool, v VM
 // non-nil, it is used instead of calling Lima.List again.
 func (m *Manager) RemoveVM(ctx context.Context, name string, insts []lima.Instance) error {
 	m.init()
-	var vmStatus string
-	var hasCacheDisk bool
-	if insts != nil {
-		for _, in := range insts {
-			if in.Name == name {
-				vmStatus = in.Status
-				hasCacheDisk = in.Params()[vmspec.ParamCacheDisk] != ""
-				break
-			}
+	if insts == nil {
+		var err error
+		insts, err = m.Lima.List(ctx)
+		if err != nil {
+			return err
 		}
 	}
+	var vmStatus string
+	var hasCacheDisk bool
+	for _, in := range insts {
+		if in.Name == name {
+			vmStatus = in.Status
+			hasCacheDisk = in.Params()[vmspec.ParamCacheDisk] != ""
+			break
+		}
+	}
+	responsive := true
 	if poolName, _, ok := vmspec.ParseVMName(name); ok {
-		if pool, ok := m.Cfg.Pool(poolName); ok && pool.Kind == config.KindRunner {
-			if insts == nil {
-				var err error
-				insts, err = m.Lima.List(ctx)
-				if err != nil {
-					return err
-				}
-			}
-			for _, in := range insts {
-				if in.Name != name {
-					continue
-				}
-				vmStatus = in.Status
-				hasCacheDisk = in.Params()[vmspec.ParamCacheDisk] != ""
-				if in.Status != lima.StatusRunning {
-					continue
-				}
-				st, err := m.guestStatus(ctx, name)
-				if err == nil {
-					if err := m.removeIdleRunners(ctx, pool, VMView{Name: name, Guest: &st}); err != nil {
-						return err
-					}
-				}
+		if pool, ok := m.Cfg.Pool(poolName); ok && pool.Kind == config.KindRunner && vmStatus == lima.StatusRunning {
+			st, err := m.guestStatus(ctx, name)
+			if err != nil {
+				responsive = false
+			} else if err := m.removeIdleRunners(ctx, pool, VMView{Name: name, Guest: &st}); err != nil {
+				return err
 			}
 		}
 	}
@@ -1318,14 +1312,14 @@ func (m *Manager) RemoveVM(ctx context.Context, name string, insts []lima.Instan
 		}
 	}
 	m.clearPinnedKey(name)
-	return m.deleteVM(ctx, name, vmStatus, hasCacheDisk)
+	return m.deleteVM(ctx, name, vmStatus, hasCacheDisk && responsive)
 }
 
-// deleteVM removes a VM. When a running VM has a persistent cache disk, it
-// stops the VM gracefully first so the guest flushes and unmounts the cache
-// filesystem instead of taking a SIGKILL from limactl delete --force.
-func (m *Manager) deleteVM(ctx context.Context, name, status string, hasCacheDisk bool) error {
-	if hasCacheDisk && status == lima.StatusRunning {
+// deleteVM removes a VM. When a running, responsive VM has a persistent cache
+// disk, it stops the VM gracefully first so the guest flushes and unmounts the
+// cache filesystem instead of taking a SIGKILL from limactl delete --force.
+func (m *Manager) deleteVM(ctx context.Context, name, status string, graceful bool) error {
+	if graceful && status == lima.StatusRunning {
 		if err := m.Lima.Stop(ctx, name); err != nil {
 			m.Log.Printf("%s: graceful stop before delete failed (%v); deleting with --force", name, err)
 		}
@@ -1371,13 +1365,39 @@ func (m *Manager) ensureCacheDisk(ctx context.Context, pool *config.Pool, n int)
 			return err
 		}
 	}
-	if found.Size < int64(pool.Runner.CacheDisk) {
+	// CreateDisk and ResizeDisk pass whole MiB, so compare on the same boundary.
+	wantBytes := pool.Runner.CacheDisk.MiB() * int64(config.MiB)
+	if found.Size < wantBytes {
 		m.Log.Printf("%s: growing cache disk %s from %s to %s", vmName, diskName, config.Size(found.Size), pool.Runner.CacheDisk)
 		if err := m.Lima.ResizeDisk(ctx, diskName, pool.Runner.CacheDisk); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+const vmCreateBackoff = 2 * time.Minute
+
+func (m *Manager) vmCreateInBackoff(name string) bool {
+	m.mu.Lock()
+	failedAt, ok := m.vmCreateFail[name]
+	m.mu.Unlock()
+	if !ok {
+		return false
+	}
+	if m.Now().Sub(failedAt) >= vmCreateBackoff {
+		m.mu.Lock()
+		delete(m.vmCreateFail, name)
+		m.mu.Unlock()
+		return false
+	}
+	return true
+}
+
+func (m *Manager) markVMCreateFailed(name string) {
+	m.mu.Lock()
+	m.vmCreateFail[name] = m.Now()
+	m.mu.Unlock()
 }
 
 func (m *Manager) baseLock(pool string) *sync.Mutex {
@@ -1517,11 +1537,27 @@ func (m *Manager) create(ctx context.Context, pool *config.Pool, n int, verdict 
 	}
 	m.Log.Printf("%s: starting", name)
 	if err := m.startVM(ctx, pool, name); err != nil {
+		var be *lima.BootError
+		if !errors.As(err, &be) {
+			// A provisioning failure (for example a cache disk that did not
+			// mount or Docker failing to start) leaves the VM Running with
+			// ready=0, which would wedge the pool if kept. Delete it and back
+			// off before trying again.
+			detail := m.provisionError(ctx, name)
+			m.saveLogs(name)
+			m.markVMCreateFailed(name)
+			_ = m.Lima.Delete(ctx, name)
+			return fmt.Errorf("%v%s", err, detail)
+		}
+		m.markVMCreateFailed(name)
 		return err
 	}
 	if err := m.syncGuest(ctx, pool, name, verdict, ""); err != nil {
 		return err
 	}
+	m.mu.Lock()
+	delete(m.vmCreateFail, name)
+	m.mu.Unlock()
 	m.Log.Printf("%s: ready", name)
 	return nil
 }

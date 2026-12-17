@@ -131,7 +131,7 @@ systemctl restart ssh.service
 {{- if and .Runner (not .Docker)}}
 mount -o remount,hidepid=invisible,gid=0 /proc || true
 {{- end}}
-{{- if .Runner}}
+{{- if .CacheDisk}}
 cache_disk="${PARAM_PackmuleCacheDisk:-}"
 if [ -n "$cache_disk" ]; then
   case $cache_disk in
@@ -158,20 +158,32 @@ if [ -n "$cache_disk" ]; then
   cat > /etc/systemd/system/docker.service.d/60-packmule-cache.conf <<EOF
 [Unit]
 ConditionPathIsMountPoint=$cache_mnt
+RequiresMountsFor=$cache_mnt
 EOF
   systemctl daemon-reload
   systemctl start docker.service
-  # Clean containers, networks and volumes left by a replaced or crashed VM,
-  # while keeping images and build cache warm on the cache disk.
-  docker ps -aq | xargs -r docker rm -f >/dev/null 2>&1 || true
-  docker volume prune -af >/dev/null 2>&1 || true
+  # Clean job containers, anonymous volumes and unused networks left by a
+  # replaced or crashed VM, while keeping images, BuildKit cache and any
+  # docker-container buildx builders warm on the cache disk.
+  docker ps -a --format '{{`{{.ID}} {{.Names}}`}}' 2>/dev/null | awk '$2 !~ /^buildx_buildkit_/ {print $1}' | xargs -r docker rm -f >/dev/null 2>&1 || true
+  docker volume prune -f >/dev/null 2>&1 || true
   docker network prune -f >/dev/null 2>&1 || true
+  use_pct=$(df --output=pcent "$cache_mnt" 2>/dev/null | awk 'NR==2 {gsub(/[^0-9]/,""); print}')
+  if [ "${use_pct:-0}" -ge 80 ]; then
+    docker builder prune -f --filter until=168h >/dev/null 2>&1 || true
+    docker image prune -af --filter until=168h >/dev/null 2>&1 || true
+    use_pct=$(df --output=pcent "$cache_mnt" 2>/dev/null | awk 'NR==2 {gsub(/[^0-9]/,""); print}')
+    if [ "${use_pct:-0}" -ge 90 ]; then
+      docker builder prune -af >/dev/null 2>&1 || true
+      docker image prune -af >/dev/null 2>&1 || true
+    fi
+  fi
 {{- end}}
   for d in "$cache_mnt"/slots/runner[0-9]*; do
     [ -d "$d" ] || continue
     u=${d##*/}
     if id "$u" >/dev/null 2>&1; then
-      install -d -m 750 -o "$u" -g "$u" "/home/$u"
+      install -d -m 750 -o "$u" -g "$u" "$d" "/home/$u"
       mountpoint -q "/home/$u" || mount --bind "$d" "/home/$u"
     fi
   done

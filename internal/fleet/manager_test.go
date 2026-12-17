@@ -1488,11 +1488,23 @@ pools:
 	if fl.disks["ci-1"].Size != int64(60*config.GiB) {
 		t.Fatalf("disk size = %d, want 60GiB", fl.disks["ci-1"].Size)
 	}
+
+	// Non-MiB-aligned sizes compare on MiB boundaries so resize does not repeat.
+	fl.calls = nil
+	frac, _ := config.ParseSize("60.3GiB")
+	m.Cfg.Pools[0].Runner.CacheDisk = frac
+	fl.disks["ci-1"].Size = frac.MiB() * int64(config.MiB)
+	fl.vms["packmule-ci-1"].inst.Status = lima.StatusStopped
+	pass(t, m)
+	if strings.Contains(strings.Join(fl.calls, "|"), "disk-resize") {
+		t.Fatalf("MiB-aligned disk must not trigger redundant resize: %v", fl.calls)
+	}
 }
 
-// Adding or removing runner.cache_disk marks existing VMs outdated without
-// needing a base rebuild, and a disk still held by a running VM is never unlocked.
-func TestManagerCacheDiskToggleAndActiveLockSafety(t *testing.T) {
+// Toggling cache_disk replaces the pool cleanly once idle, active disk locks
+// are never unlocked, provisioning failures delete the wedged VM and back off,
+// and status reports stray cache disks.
+func TestManagerCacheDiskSafetyRecoveryAndStrays(t *testing.T) {
 	m, fl, _, logs := newManager(t, `
 host: {name: host1}
 pools:
@@ -1502,15 +1514,14 @@ pools:
     docker: true
     runner: {repo: acme/app, labels: [packmule], keep_cache: true}
 `)
+	now := time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC)
+	m.Now = func() time.Time { return now }
 	pass(t, m)
 	fl.calls = nil
 	m.Cfg.Pools[0].Runner.CacheDisk = 20 * config.GiB
-	pass(t, m) // replaces outdated VM without rebuilding base
+	pass(t, m) // builds cache-enabled base and deletes outdated VM
 	pass(t, m) // creates new VM with cache disk
 	joined := strings.Join(fl.calls, "|")
-	if strings.Contains(joined, "create packmule-ci-base") {
-		t.Fatalf("toggling cache_disk must not rebuild a valid base image:\n%s\n%s", joined, logs)
-	}
 	if !strings.Contains(joined, "disk-create ci-1 20GiB") || fl.vms["packmule-ci-1"].inst.Params()[vmspec.ParamCacheDisk] != "ci-1" {
 		t.Fatalf("replacement VM must create and attach cache disk:\n%s\n%s", joined, logs)
 	}
@@ -1520,5 +1531,41 @@ pools:
 	fl.disks["ci-1"].Instance = "other-running"
 	if err := m.ensureCacheDisk(context.Background(), &m.Cfg.Pools[0], 1); err == nil || !strings.Contains(err.Error(), "still attached") {
 		t.Fatalf("must refuse to unlock disk held by running VM, got %v", err)
+	}
+	delete(fl.vms, "other-running")
+	fl.disks["ci-1"].Instance = "packmule-ci-1"
+
+	// Status reports orphaned cache disks, not disks belonging to active pools.
+	fl.disks["oldpool-1"] = &lima.Disk{Name: "oldpool-1", Size: int64(10 * config.GiB)}
+	rep, err := m.Status(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(rep.StrayDisks, ",") != "oldpool-1" {
+		t.Fatalf("StrayDisks = %v, want [oldpool-1]", rep.StrayDisks)
+	}
+	delete(fl.disks, "oldpool-1")
+
+	// A failed start during create (such as cache disk mount or Docker start
+	// failure) must delete the wedged VM and back off instead of looping.
+	delete(fl.vms, "packmule-ci-1")
+	fl.disks["ci-1"].Instance = ""
+	fl.failStart["packmule-ci-1"] = true
+	fl.calls = nil
+	pass(t, m)
+	if _, exists := fl.vms["packmule-ci-1"]; exists {
+		t.Fatalf("failed create must delete wedged VM, calls: %v", fl.calls)
+	}
+	fl.calls = nil
+	pass(t, m)
+	if strings.Contains(strings.Join(fl.calls, "|"), "clone packmule-ci-base packmule-ci-1") {
+		t.Fatalf("create backoff must stop immediate retry loop, calls: %v", fl.calls)
+	}
+	// After backoff elapses and the issue clears, creation succeeds.
+	delete(fl.failStart, "packmule-ci-1")
+	now = now.Add(3 * time.Minute)
+	pass(t, m)
+	if vm := fl.vms["packmule-ci-1"]; vm == nil || vm.inst.Status != lima.StatusRunning {
+		t.Fatalf("VM should recover after backoff: %+v", vm)
 	}
 }

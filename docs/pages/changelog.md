@@ -8,7 +8,7 @@ User-visible changes in each packmule release, newest first.
 
 ## Unreleased (main)
 
-- **Persistent cache disks for runner pools (`runner.cache_disk`).** Runner pools can attach one persistent Lima disk per VM number (requires `runner.keep_cache` or `docker`, at least `1GiB`). The disk holds Docker's data root and bind-mounts each slot's home. Images, build cache, `_work`, tool cache, and `pnpm-store` stay warm across base-image updates, `recycle: vm`, and `scale_down: delete`. On boot, Docker clears stopped containers, unused networks, and unused volumes. packmule stops a running VM cleanly before deleting it, unlocks stale disk locks, grows disks when `cache_disk` increases, and removes them on `packmule destroy`.
+- **Persistent cache disks for runner pools (`runner.cache_disk`).** Runner pools with `recycle: slot` on private repositories can attach one sparse raw Lima disk per VM number (requires `runner.keep_cache` or `docker`, at least `1GiB`). The disk holds Docker's data root and bind-mounts each slot's home. Images, build cache, `_work`, tool cache, and `pnpm-store` stay warm across base-image updates and `scale_down: delete`. Boot cleanup keeps `buildx_buildkit_*` builders and named volumes, and Docker prunes old cache and images when disk usage passes 80–85%. packmule stops a running responsive VM cleanly before deleting it, unlocks stale disk locks, and grows disks on the next start when `cache_disk` increases. `packmule status` flags orphaned disks, `packmule destroy` removes pool disks, and pools without `cache_disk` do not rebuild their base image on upgrade.
 
 ## v0.6.2
 

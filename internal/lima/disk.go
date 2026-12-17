@@ -60,9 +60,11 @@ func ParseDiskList(out []byte) ([]Disk, error) {
 	return list, sc.Err()
 }
 
-// CreateDisk creates a Lima persistent disk with the requested size.
+// CreateDisk creates a sparse raw Lima persistent disk with the requested size.
+// Raw avoids qcow2 write amplification on slow SSDs and avoids Lima's qcow2-to-raw
+// conversion on macOS vz.
 func (l *Limactl) CreateDisk(ctx context.Context, name string, size config.Size) error {
-	return l.run(ctx, "creating cache disk "+name, "disk", "create", "--tty=false", "--size", fmt.Sprintf("%dMiB", size.MiB()), name)
+	return l.run(ctx, "creating cache disk "+name, "disk", "create", "--tty=false", "--format", "raw", "--size", fmt.Sprintf("%dMiB", size.MiB()), name)
 }
 
 // ResizeDisk grows an existing Lima persistent disk to the requested size.

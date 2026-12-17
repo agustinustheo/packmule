@@ -47,17 +47,7 @@ func VMName(pool string, n int) string { return Prefix + pool + "-" + strconv.It
 // most 11 characters so Lima 2.0-2.2's ext4 filesystem label ("lima-" + name,
 // 16-byte limit) never truncates and never reformats the disk on reboot.
 func CacheDiskName(pool string, n int) string {
-	return cacheDiskPrefix(pool) + strconv.Itoa(n)
-}
-
-func cacheDiskPrefix(pool string) string {
-	if len(pool) <= 8 {
-		return pool + "-"
-	}
-	sum := sha256.Sum256([]byte(pool))
-	// Pool names contain no dashes, so "d-<6hex>-" (two dashes) cannot collide
-	// with "<pool>-" (one dash). With n <= 50, total length is at most 11.
-	return fmt.Sprintf("d-%x-", sum[:3])
+	return config.CacheDiskPrefix(pool) + strconv.Itoa(n)
 }
 
 // CacheDiskFor returns the cache disk name for VM n of pool, or "" when the
@@ -71,7 +61,7 @@ func CacheDiskFor(p *config.Pool, n int) string {
 
 // CacheDiskBelongsToPool reports whether diskName is a packmule cache disk of pool.
 func CacheDiskBelongsToPool(diskName, pool string) bool {
-	prefix := cacheDiskPrefix(pool)
+	prefix := config.CacheDiskPrefix(pool)
 	if len(diskName) <= len(prefix) || diskName[:len(prefix)] != prefix {
 		return false
 	}
@@ -98,6 +88,7 @@ type provisionData struct {
 	Packages      []string
 	Docker        bool
 	Runner        bool
+	CacheDisk     bool
 	RunnerVersion string
 	Buildbox      bool
 	LockEgress    bool
@@ -110,6 +101,7 @@ func ProvisionScript(p *config.Pool) (string, error) {
 		Packages:   p.Packages,
 		Docker:     p.Docker,
 		Runner:     p.Kind == config.KindRunner,
+		CacheDisk:  p.Kind == config.KindRunner && p.Runner != nil && p.Runner.CacheDisk > 0,
 		Buildbox:   p.Kind == config.KindBuildbox,
 		LockEgress: p.Egress == config.EgressInternet,
 	}

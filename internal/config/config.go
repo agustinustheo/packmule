@@ -610,6 +610,7 @@ func (c *Config) Validate() error {
 	}
 
 	seen := map[string]bool{}
+	cachePrefixes := map[string]string{}
 	ports := map[string]string{}
 	for i, p := range c.Pools {
 		where := fmt.Sprintf("pools[%d]", i)
@@ -734,6 +735,19 @@ func (c *Config) Validate() error {
 				}
 				if !r.KeepCache && !p.Docker {
 					add("%s: runner.cache_disk needs runner.keep_cache or docker", where)
+				}
+				if r.Recycle == RecycleVM {
+					add("%s: runner.cache_disk keeps caches across VM replacements and cannot be used with runner.recycle vm", where)
+				}
+				if r.AllowPublicRepos {
+					add("%s: runner.cache_disk keeps caches across jobs and cannot be used with runner.allow_public_repos", where)
+				}
+				if p.Name != "" {
+					pfx := CacheDiskPrefix(p.Name)
+					if other, dup := cachePrefixes[pfx]; dup && other != p.Name {
+						add("%s: cache disk prefix %q collides with pool %q", where, pfx, other)
+					}
+					cachePrefixes[pfx] = p.Name
 				}
 			}
 		case KindBuildbox:
@@ -870,3 +884,15 @@ func ValidRepoName(s string) bool { return repoName.MatchString(s) }
 
 // ValidLabelName reports whether s is a valid GitHub runner label.
 func ValidLabelName(s string) bool { return labelName.MatchString(s) }
+
+// CacheDiskPrefix returns the Lima disk name prefix for a pool's cache disks.
+// Keeping prefixes at most 9 characters ensures "<prefix><n>" (n <= 50) stays
+// within 11 characters so Lima 2.0-2.2's 16-byte ext4 label ("lima-" + name)
+// never truncates and never reformats on reboot.
+func CacheDiskPrefix(pool string) string {
+	if len(pool) <= 8 {
+		return pool + "-"
+	}
+	sum := sha256.Sum256([]byte(pool))
+	return fmt.Sprintf("d-%x-", sum[:3])
+}
