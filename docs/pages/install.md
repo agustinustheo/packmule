@@ -51,4 +51,12 @@ This step checks the requirements, installs the `packmule` binary, and checks th
 
 `packmule version` prints the version string and exits with code 0.
 
+## Upgrade
+
+Install the new binary the same way. If the agent runs as a service, run
+`packmule service install` again, because it writes the service file for the
+new version. On Linux, then restart the agent with
+`systemctl --user restart packmule-agent`. On macOS, `packmule service install`
+restarts it. The VMs keep running while the agent restarts.
+
 Next, [run your first build box](first-build-box.md).

@@ -8,6 +8,8 @@ User-visible changes in each packmule release, newest first.
 
 ## Unreleased (main)
 
+- **Agent restarts on Linux leave the VMs running.** The systemd unit that `packmule service install` writes now sets `KillMode=process`. Before, stopping or restarting the agent also killed the QEMU processes of its VMs, which could corrupt a guest's disk. After you upgrade, run `packmule service install` once, then restart the agent.
+
 ## v0.4.1
 
 - **Coordinated `recycle: vm` keeps `vms.min`.** When several used VMs wait for a recycle, the agent deletes only as many as the pool has above `vms.min` and recycles the rest. Before, it could delete them all, and the pool had no VM until it built a new one.

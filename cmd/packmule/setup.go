@@ -314,6 +314,10 @@ ExecStart={{.Exe}} --config {{.Config}} agent
 Restart=on-failure
 RestartSec=10
 TimeoutStopSec=15min
+# The Lima host agents and QEMU of the VMs run in this unit's cgroup. Stop
+# only the agent, so a restart or an upgrade leaves the VMs running: killing
+# QEMU can corrupt a guest's disk.
+KillMode=process
 Environment=PATH={{.Path}}
 
 [Install]
