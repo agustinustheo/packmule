@@ -255,11 +255,24 @@ func TestOutdatedIdleVMIsReplaced(t *testing.T) {
 	}
 }
 
-func TestBrokenVMIsDeleted(t *testing.T) {
-	plan := Decide(Input{Pool: buildPool(0, 1, 1), Verdict: allow,
-		VMs: []VMView{{Name: "packmule-build-1", N: 1, Status: lima.StatusBroken}}})
-	if !reflect.DeepEqual(plan.Delete, []string{"packmule-build-1"}) {
-		t.Fatalf("delete = %v", plan.Delete)
+// Lima can report a live VM as Broken for a moment under memory pressure. The
+// agent waits a minute, stops the VM once, and deletes it only when it is
+// still Broken after that.
+func TestBrokenVMIsCheckedStoppedThenDeleted(t *testing.T) {
+	broken := VMView{Name: "packmule-build-1", N: 1, Status: lima.StatusBroken}
+	decide := func(vm VMView) Plan {
+		return Decide(Input{Pool: buildPool(0, 1, 1), Verdict: allow, VMs: []VMView{vm}})
+	}
+	if plan := decide(broken); len(plan.Delete)+len(plan.Stop)+len(plan.Create) != 0 {
+		t.Fatalf("just seen Broken: wait, got %+v", plan)
+	}
+	broken.BrokenFor = brokenAfter
+	if plan := decide(broken); len(plan.Delete) != 0 || !reflect.DeepEqual(plan.Stop, []string{"packmule-build-1"}) {
+		t.Fatalf("Broken for a minute: stop it, got %+v", plan)
+	}
+	broken.BrokenStopped = true
+	if plan := decide(broken); !reflect.DeepEqual(plan.Delete, []string{"packmule-build-1"}) {
+		t.Fatalf("still Broken after a stop: delete it, got %+v", plan)
 	}
 }
 

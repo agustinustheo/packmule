@@ -530,6 +530,10 @@ func (a *app) cmdDestroy(ctx context.Context, args []string) (int, error) {
 			fmt.Fprintln(a.stdout, "Nothing was deleted.")
 			return 1, nil
 		}
+		// A VM may have started while the prompt waited: check it again.
+		if insts, err = lc.List(ctx); err != nil {
+			return 1, err
+		}
 	}
 	m := a.manager(cfg, st, a.logger(), io.Discard)
 	failed := 0

@@ -15,7 +15,7 @@ While the host refuses new work:
 - No VM starts and no new runner registers.
 - Build boxes pause, and `packmule run` moves on to the next build box.
 - Running jobs finish normally.
-- With `host.stop_vms_when_busy: true`, VMs with no running jobs stop (or are deleted with `recycle: vm`), so the host gets its memory back. Low memory or high CPU stop them at once. When only the owner uses the host, they stop after 5 minutes of use, so a short visit does not stop them.
+- With `host.stop_vms_when_busy: true`, VMs with no running jobs stop (or are deleted with `recycle: vm`), so the host gets its memory back. Low memory or high CPU stop them at once. When only the owner uses the host, they stop after 5 minutes of use: the first and the last activity that packmule sees must be 5 minutes apart. A short visit, such as one key press, does not stop them.
 
 ## Smaller build boxes while the owner works
 

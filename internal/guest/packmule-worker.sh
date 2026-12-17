@@ -134,7 +134,12 @@ cleanup() {
     git -C "$mirrors/${sub_mirrors[$i]}.git" update-ref -d "${sub_refs[$i]}" 2>/dev/null || true
   done
   if [[ -n $lane ]]; then
-    git -C "$mirrors/$repo.git" gc --auto --quiet > /dev/null 2>&1 || true
+    # git gc --auto may go on in the background: it must not hold the slot
+    # and worktree locks or the ssh output.
+    (
+      exec {slot_fd}>&- {wfd}>&- 3>&-
+      git -C "$mirrors/$repo.git" gc --auto --quiet
+    ) < /dev/null > /dev/null 2>&1 || true
     prune > /dev/null 2>&1 || true
   fi
 }
@@ -148,6 +153,8 @@ slots=$(tr -dc '0-9' 2>/dev/null < /etc/packmule/slots || true)
 slot_fd=
 deadline=$((SECONDS + wait))
 while :; do
+  # The host may pause the build box while this job waits for a slot.
+  [[ -f /etc/packmule/paused ]] && fail 77 "this build box takes no new jobs now (its host is busy)."
   for ((slot = 1; slot <= slots; slot++)); do
     exec {fd}>"$state/locks/slot-$slot.lock"
     if flock -n "$fd"; then
@@ -180,35 +187,38 @@ worktree=$worktrees/$lane
 sync_repo() {
   local dir=$1 mirror=$2 r=$3 snap=$4 b=$5 tracking=${6:-}
   local fresh=0
+  # setup runs in `if !`, where set -e does not apply: return on each error.
   if [[ ! -e $dir/.git ]]; then
     rm -rf "$dir"
     [[ -z $tracking ]] || rm -rf "$state/setup/$lane"
-    git clone --quiet --no-checkout "$mirror" "$dir"
+    git clone --quiet --no-checkout "$mirror" "$dir" || return
     fresh=1
   fi
+  git -C "$dir" fetch --quiet --force "$mirror" "$r" || return
   if [[ -n $tracking ]]; then
-    git -C "$dir" fetch --quiet --force --prune "$mirror" "$r" "$tracking"
-  else
-    git -C "$dir" fetch --quiet --force "$mirror" "$r"
+    # The tracking refs only help tools that compare branches.
+    git -C "$dir" fetch --quiet --force --prune "$mirror" "$tracking" || true
   fi
-  ((fresh)) || git -C "$dir" clean -fdq
-  git -C "$dir" checkout --quiet --force --detach "$snap"
+  if ((!fresh)); then
+    git -C "$dir" clean -fdq || return
+  fi
+  git -C "$dir" checkout --quiet --force --detach "$snap" || return
   if [[ $b != - ]]; then
-    git -C "$dir" reset --quiet --soft "$b"
+    git -C "$dir" reset --quiet --soft "$b" || return
   fi
 }
 
 setup() {
-  sync_repo "$worktree" "$mirrors/$repo.git" "$ref" "$snapshot" "$base" "+refs/tracking/$checkout/*:refs/remotes/*"
+  sync_repo "$worktree" "$mirrors/$repo.git" "$ref" "$snapshot" "$base" "+refs/tracking/$checkout/*:refs/remotes/*" || return
   # Tools that make commits in the job, such as a snapshot with commit-tree,
   # need an identity. Keep one the build box already has.
   local ident
   ident=$(git -C "$worktree" config --get-regexp '^user\.(name|email)$' 2>/dev/null || true)
-  [[ $ident == *user.name* ]] || git -C "$worktree" config user.name packmule
-  [[ $ident == *user.email* ]] || git -C "$worktree" config user.email packmule@localhost
+  [[ $ident == *user.name* ]] || git -C "$worktree" config user.name packmule || return
+  [[ $ident == *user.email* ]] || git -C "$worktree" config user.email packmule@localhost || return
   local i
   for i in "${!sub_paths[@]}"; do
-    sync_repo "$worktree/${sub_paths[$i]}" "$mirrors/${sub_mirrors[$i]}.git" "${sub_refs[$i]}" "${sub_shas[$i]}" "${sub_bases[$i]}"
+    sync_repo "$worktree/${sub_paths[$i]}" "$mirrors/${sub_mirrors[$i]}.git" "${sub_refs[$i]}" "${sub_shas[$i]}" "${sub_bases[$i]}" || return
   done
 }
 if ! setup; then
@@ -276,20 +286,19 @@ child=$!
 # ssh would wait for it, and must not hold the slot or worktree lock FDs.
 {
   exec {slot_fd}>&- {wfd}>&-
-  bg=''
-  trap '[[ -n $bg ]] && kill "$bg" 2>/dev/null; pkill -P "$BASHPID" 2>/dev/null; exit 0' TERM
+  trap 'kill "$bg" 2>/dev/null; exit 0' TERM
   cat <&4 > /dev/null 2>&1 &
   bg=$!
   wait "$bg"
-  bg=''
+  # The client went away. Stop every process of the job, also after its
+  # first process ended, before the worker lets the locks go.
+  trap '' TERM
   kill -TERM -- "-$child" 2>/dev/null
-  if kill -0 "$child" 2>/dev/null; then
-    sleep 10 &
-    bg=$!
-    wait "$bg"
-    bg=''
-    kill -KILL -- "-$child" 2>/dev/null
-  fi
+  for _ in {1..20}; do
+    kill -0 -- "-$child" 2>/dev/null || exit 0
+    sleep 0.5
+  done
+  kill -KILL -- "-$child" 2>/dev/null
 } 4<&0 < /dev/null > /dev/null 2>&1 &
 watcher=$!
 wait "$child"

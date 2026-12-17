@@ -4,6 +4,7 @@ package hostload
 
 import (
 	"context"
+	"os"
 	"testing"
 	"time"
 )
@@ -33,5 +34,17 @@ func TestSystemReusesRecentSnapshotOnLinux(t *testing.T) {
 	}
 	if l.MemAvailable <= 0 {
 		t.Fatalf("MemAvailable = %d, want > 0", l.MemAvailable)
+	}
+	// A VM started since the snapshot: its CPU before then is unknown, so
+	// Sample measures again.
+	s.mu.Lock()
+	s.prevAt = time.Now().Add(-15 * time.Second)
+	s.mu.Unlock()
+	t2 := time.Now()
+	if _, err := s.Sample(context.Background(), []int{os.Getpid()}); err != nil {
+		t.Fatal(err)
+	}
+	if d := time.Since(t2); d < 900*time.Millisecond {
+		t.Fatalf("Sample with a new VM took %s, expected a fresh ~1s measurement", d)
 	}
 }

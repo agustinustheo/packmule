@@ -12,8 +12,8 @@ import (
 )
 
 // System samples the real host. Reusing one System across passes lets Linux
-// compute CPU from the previous snapshot when it is 1-30 s old, avoiding a 1 s
-// sleep on every pass.
+// compute CPU from the previous snapshot when it is 1-30 s old and the same VMs
+// run, avoiding a 1 s sleep on every pass.
 type System struct {
 	mu     sync.Mutex
 	prevAt time.Time
@@ -58,7 +58,8 @@ func memAvailable() (int64, error) {
 }
 
 // Sample measures CPU and available memory. When called again within 1-30 s on
-// the same System, it computes CPU from the previous snapshot without sleeping.
+// the same System with the same VMs, it computes CPU from the previous snapshot
+// without sleeping.
 func (s *System) Sample(ctx context.Context, vmPIDs []int) (Load, error) {
 	now := time.Now()
 	s.mu.Lock()
@@ -67,6 +68,16 @@ func (s *System) Sample(ctx context.Context, vmPIDs []int) (Load, error) {
 	a := s.prev
 	prevVM := s.prevVM
 	s.mu.Unlock()
+	// A VM that started or stopped since the snapshot used CPU that the
+	// snapshot cannot count, which would look like CPU outside the VMs.
+	if len(prevVM) != len(vmPIDs) {
+		havePrev = false
+	}
+	for _, p := range vmPIDs {
+		if _, ok := prevVM[p]; !ok {
+			havePrev = false
+		}
+	}
 
 	if !havePrev {
 		var err error

@@ -38,6 +38,6 @@ each latest page as Markdown, along with `llms.txt` and `llms-full.txt` for AI
 agents. The homepage at [packmule.run](https://packmule.run) is
 `site/home/index.html`, and the `packmule.sh` redirect page is
 `site/redirect/index.html`. All three deploy as static Cloudflare Workers. To
-deploy, log in with `cf auth login`, then run `npm install` and `npm run deploy`
+deploy, log in with `cf auth login`, then run `npm ci` and `npm run deploy`
 in `site/`.
 

@@ -68,15 +68,20 @@ type Manager struct {
 	wg             sync.WaitGroup
 	lastVerdict    *hostload.Verdict
 	displayAwakeAt time.Time
-	// userActiveSince is when the host started to refuse work only because
-	// the owner uses it. Zero when it does not.
-	userActiveSince time.Time
+	// While the host refuses work only because the owner uses it,
+	// ownerFirstAt and ownerLastAt are the first and the last owner activity
+	// seen. Both are zero when it does not.
+	ownerFirstAt, ownerLastAt time.Time
 	// lastJobAt is the last pass that saw a job run in a VM of this host.
 	lastJobAt  time.Time
 	vmBusy     map[string]bool
 	pinnedKeys map[string]bool
-	awdlDown   bool
-	awdlFailed bool
+	// brokenAt is when a VM was first seen Broken in a row; brokenStopped
+	// holds the VMs the agent stopped because they were Broken.
+	brokenAt      map[string]time.Time
+	brokenStopped map[string]bool
+	awdlDown      bool
+	awdlFailed    bool
 	// AWDL turns the awdl0 interface off (up false) or on. Tests replace it.
 	AWDL         func(ctx context.Context, up bool) error
 	reservations map[string]*localReservation
@@ -106,6 +111,8 @@ func (m *Manager) init() {
 	m.updating = map[string]bool{}
 	m.vmBusy = map[string]bool{}
 	m.pinnedKeys = map[string]bool{}
+	m.brokenAt = map[string]time.Time{}
+	m.brokenStopped = map[string]bool{}
 	m.reservations = map[string]*localReservation{}
 	m.lastReports = map[string]coordinator.PoolReport{}
 	m.wakeCh = make(chan struct{}, 1)
@@ -162,6 +169,7 @@ func (m *Manager) Pass(ctx context.Context) (*PassResult, error) {
 		return nil, err
 	}
 	verdict := m.verdict(ctx, insts)
+	m.forgetGone(insts)
 	res := &PassResult{Verdict: verdict, Plans: map[string]Plan{}}
 	// Coordinated provisioning wakes the agent more often than host.interval.
 	// Keep standalone GitHub queue polling on the configured cadence.
@@ -209,6 +217,7 @@ func (m *Manager) sampleLoad(ctx context.Context, insts []lima.Instance) (hostlo
 func (m *Manager) verdict(ctx context.Context, insts []lima.Instance) hostload.Verdict {
 	load, err := m.sampleLoad(ctx, insts)
 	var v hostload.Verdict
+	now := m.Now()
 	if err != nil {
 		v = hostload.Verdict{Reason: "cannot measure the host load: " + err.Error()}
 	} else {
@@ -216,20 +225,27 @@ func (m *Manager) verdict(ctx context.Context, insts []lima.Instance) hostload.V
 		// The idle time starts again when an app stops keeping the display
 		// awake, as it does after keyboard or mouse input.
 		if load.DisplayAwake {
-			m.displayAwakeAt = m.Now()
+			m.displayAwakeAt = now
 		} else if !m.displayAwakeAt.IsZero() && load.IdleKnown {
-			load.UserIdle = min(load.UserIdle, m.Now().Sub(m.displayAwakeAt))
+			load.UserIdle = min(load.UserIdle, now.Sub(m.displayAwakeAt))
 		}
 		m.mu.Unlock()
 		v = hostload.Decide(load, m.Cfg.Host)
 	}
 	m.mu.Lock()
 	if !v.Allow && v.UserActive {
-		if m.userActiveSince.IsZero() {
-			m.userActiveSince = m.Now()
+		active := now
+		if !load.DisplayAwake {
+			active = now.Add(-load.UserIdle)
+		}
+		if m.ownerFirstAt.IsZero() {
+			m.ownerFirstAt = active
+		}
+		if active.After(m.ownerLastAt) {
+			m.ownerLastAt = active
 		}
 	} else {
-		m.userActiveSince = time.Time{}
+		m.ownerFirstAt, m.ownerLastAt = time.Time{}, time.Time{}
 	}
 	changed := m.lastVerdict == nil || m.lastVerdict.Allow != v.Allow
 	m.lastVerdict = &v
@@ -249,7 +265,9 @@ func (m *Manager) verdict(ctx context.Context, insts []lima.Instance) hostload.V
 const stopIdleAfter = 5 * time.Minute
 
 // stopWhenBusy says whether idle VMs stop now. Low memory or high CPU stop
-// them at once; owner activity only after stopIdleAfter.
+// them at once. Owner activity stops them only when the first and the last
+// activity seen while the host refuses work are stopIdleAfter apart: one key
+// press followed by the idle_seconds cooldown does not.
 func (m *Manager) stopWhenBusy(v hostload.Verdict) bool {
 	if !m.Cfg.Host.StopVMsWhenBusy {
 		return false
@@ -259,7 +277,7 @@ func (m *Manager) stopWhenBusy(v hostload.Verdict) bool {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return !m.userActiveSince.IsZero() && m.Now().Sub(m.userActiveSince) >= stopIdleAfter
+	return !m.ownerFirstAt.IsZero() && m.ownerLastAt.Sub(m.ownerFirstAt) >= stopIdleAfter
 }
 
 // poolVerdict lets a buildbox pool with slots_when_active keep taking jobs
@@ -370,6 +388,22 @@ func (m *Manager) observe(ctx context.Context, pool *config.Pool, insts []lima.I
 		_, v.InFlight = m.inflight[in.Name]
 		if mutate && in.Status != lima.StatusRunning {
 			m.vmBusy[in.Name] = false
+		}
+		if in.Status == lima.StatusBroken && !v.InFlight {
+			at, ok := m.brokenAt[in.Name]
+			if !ok && mutate {
+				at = now
+				m.brokenAt[in.Name] = at
+			}
+			if ok {
+				v.BrokenFor = now.Sub(at)
+			}
+			v.BrokenStopped = m.brokenStopped[in.Name]
+		} else if mutate {
+			delete(m.brokenAt, in.Name)
+			if in.Status == lima.StatusRunning {
+				delete(m.brokenStopped, in.Name)
+			}
 		}
 		m.mu.Unlock()
 		views[i] = v
@@ -766,8 +800,19 @@ func (m *Manager) apply(ctx context.Context, pool *config.Pool, plan Plan, views
 			if err := m.removeIdleRunners(ctx, pool, v); err != nil {
 				return err
 			}
+			if v.Status == lima.StatusBroken {
+				// Keep Lima's logs: the delete removes them.
+				if dir, err := m.Lima.SaveLogs(name); err != nil {
+					m.Log.Printf("%s: cannot save its Lima logs: %v", name, err)
+				} else if dir != "" {
+					m.Log.Printf("%s: saved its Lima logs in %s", name, dir)
+				}
+			}
 			m.Log.Printf("%s: deleting", name)
 			m.clearPinnedKey(name)
+			m.mu.Lock()
+			delete(m.brokenStopped, name)
+			m.mu.Unlock()
 			return m.Lima.Delete(ctx, name)
 		})
 	}
@@ -776,6 +821,11 @@ func (m *Manager) apply(ctx context.Context, pool *config.Pool, plan Plan, views
 		m.long(ctx, name, "stop", func(ctx context.Context) error {
 			if err := m.removeIdleRunners(ctx, pool, v); err != nil {
 				return err
+			}
+			if v.Status == lima.StatusBroken {
+				m.mu.Lock()
+				m.brokenStopped[name] = true
+				m.mu.Unlock()
 			}
 			m.Log.Printf("%s: stopping", name)
 			return m.Lima.Stop(ctx, name)
@@ -1098,6 +1148,32 @@ func (m *Manager) startRunnerWithLabels(ctx context.Context, pool *config.Pool, 
 	return jit.Runner.ID, name, nil
 }
 
+// forgetGone drops the state of VMs that no longer exist, for example after
+// a pool was removed from the config.
+func (m *Manager) forgetGone(insts []lima.Instance) {
+	have := make(map[string]bool, len(insts))
+	for _, in := range insts {
+		have[in.Name] = true
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for name := range m.vmBusy {
+		if !have[name] {
+			delete(m.vmBusy, name)
+		}
+	}
+	for name := range m.brokenAt {
+		if !have[name] {
+			delete(m.brokenAt, name)
+		}
+	}
+	for name := range m.brokenStopped {
+		if !have[name] {
+			delete(m.brokenStopped, name)
+		}
+	}
+}
+
 // awdlOnAfter is how long no job must run before awdl0 goes on again.
 const awdlOnAfter = 2 * time.Minute
 
@@ -1106,6 +1182,8 @@ const awdlOnAfter = 2 * time.Minute
 // interface on only if it turned it off.
 func (m *Manager) syncAWDL(ctx context.Context) {
 	if !m.Cfg.Host.AWDLOffWhileBusy || runtime.GOOS != "darwin" && m.AWDL == nil {
+		// The option may have been turned off while awdl0 was off.
+		m.RestoreAWDL(ctx)
 		return
 	}
 	m.mu.Lock()
@@ -1159,7 +1237,7 @@ func (m *Manager) RestoreAWDL(ctx context.Context) {
 	m.mu.Lock()
 	m.awdlDown = false
 	m.mu.Unlock()
-	m.Log.Printf("agent stopping: turned AirDrop (awdl0) on again")
+	m.Log.Printf("turned AirDrop (awdl0) on again")
 }
 
 func (m *Manager) setAWDL(ctx context.Context, up bool) error {

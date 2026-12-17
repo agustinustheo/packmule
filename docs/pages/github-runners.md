@@ -56,7 +56,8 @@ connects a workflow to it.
 
 - `packmule doctor` confirms GitHub API access for your repository or organization.
 - When a matching workflow job queues, the agent starts a VM, registers a single-use JIT runner, and `packmule status` shows the running job.
-- After the job finishes, the runner exits and packmule wipes the slot user before registering a fresh runner.
+- After the job finishes, the runner exits and packmule wipes the slot user before registering a fresh runner. With [`runner.keep_cache: true`](config.md), the slot keeps its `_work` folder, tool cache and pnpm store.
+- When Lima reports a VM as Broken for a minute, packmule stops it and starts it again. If it is still Broken, packmule saves its Lima logs in `<state_dir>/broken/` and deletes it.
 
 ## How runner scaling works
 

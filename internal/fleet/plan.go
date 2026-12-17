@@ -27,7 +27,17 @@ type VMView struct {
 	// Reserved includes active reservations until guest cleanup, even when
 	// the guest snapshot has not yet caught up with GitHub.
 	Reserved int
+	// BrokenFor is how long Lima has reported the VM as Broken.
+	BrokenFor time.Duration
+	// BrokenStopped is set when the agent stopped the VM because it was
+	// Broken, and the VM has not run since.
+	BrokenStopped bool
 }
+
+// brokenAfter is how long Lima must report a VM as Broken before the agent
+// acts. Under heavy memory pressure Lima can report a live VM as Broken for a
+// moment.
+const brokenAfter = time.Minute
 
 func (v VMView) activeWork() bool {
 	return (v.Guest != nil && v.Guest.Busy() > 0) || v.Reserved > 0
@@ -91,9 +101,19 @@ func Decide(in Input) Plan {
 		case vm.InFlight:
 			capacity++
 		case vm.Status == lima.StatusBroken:
-			plan.Delete = append(plan.Delete, vm.Name)
 			acted[vm.Name] = true
-			plan.note("%s is broken in Lima; deleting it", vm.Name)
+			switch {
+			case vm.BrokenFor < brokenAfter:
+				plan.note("%s is broken in Lima; checking it again in a minute", vm.Name)
+			case !vm.BrokenStopped:
+				// A stopped VM starts again from its own disk, which is
+				// faster than a new clone.
+				plan.Stop = append(plan.Stop, vm.Name)
+				plan.note("%s is still broken in Lima; stopping it", vm.Name)
+			default:
+				plan.Delete = append(plan.Delete, vm.Name)
+				plan.note("%s is still broken in Lima after a stop; deleting it", vm.Name)
+			}
 		case vm.Status == lima.StatusRunning:
 			if vm.Outdated && vm.Guest != nil && !vm.activeWork() {
 				plan.Delete = append(plan.Delete, vm.Name)
