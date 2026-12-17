@@ -130,6 +130,12 @@ downstream job. The lease timer restarts at readiness so a slow boot still
 leaves time for dispatch. The agent removes idle registrations after
 cancellation or expiry while protecting running jobs.
 
+When a job ends, the agent wipes its slot and unpacks the next runner right
+away, in the background. The next reservation then only registers and starts
+a runner, instead of waiting for the wipe of the last job's files, which takes
+longest with `runner.keep_cache` on a slow disk. A reservation goes to a slot
+that is already clean first.
+
 ## Routing policies
 
 The `policy` input controls fallback and retry behavior. Unknown values fail

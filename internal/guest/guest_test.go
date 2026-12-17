@@ -12,7 +12,7 @@ import (
 func TestParseRunnerStatus(t *testing.T) {
 	out := []byte(`kind=runner slots=2 paused=0 ready=1 runner_version=2.330.0 version=abc settings=def
 slot=1 listener=1 worker=1 used=1 ran=1 runner_id=42 started=1700000000
-slot=2 listener=0 worker=0 used=0 ran=0 runner_id=0 started=0
+slot=2 listener=0 worker=0 used=0 ran=0 clean=1 runner_id=0 started=0
 `)
 	st, err := ParseStatus(out)
 	if err != nil {
@@ -21,7 +21,7 @@ slot=2 listener=0 worker=0 used=0 ran=0 runner_id=0 started=0
 	if st.Kind != "runner" || st.Slots != 2 || !st.Ready || st.Paused || st.RunnerVersion != "2.330.0" || st.Version != "abc" || st.Settings != "def" {
 		t.Fatalf("header: %+v", st)
 	}
-	if len(st.SlotStates) != 2 || st.SlotStates[0].RunnerID != 42 || !st.SlotStates[0].Worker || !st.SlotStates[0].Ran || st.SlotStates[1].Listener {
+	if len(st.SlotStates) != 2 || st.SlotStates[0].RunnerID != 42 || !st.SlotStates[0].Worker || !st.SlotStates[0].Ran || st.SlotStates[0].Clean || st.SlotStates[1].Listener || !st.SlotStates[1].Clean {
 		t.Fatalf("slots: %+v", st.SlotStates)
 	}
 	if st.Busy() != 1 {
@@ -162,5 +162,56 @@ func TestRunnerEnv(t *testing.T) {
 		"npm_config_side_effects_cache=false\npnpm_config_side_effects_cache=false\n"
 	if got := env(); got != want {
 		t.Fatalf("with keep_cache: %q, want %q", got, want)
+	}
+}
+
+func TestSlotCleanStamp(t *testing.T) {
+	dir := t.TempDir()
+	for _, d := range []string{"etc", "lib", "dist"} {
+		os.Mkdir(filepath.Join(dir, d), 0o700)
+	}
+	os.WriteFile(filepath.Join(dir, "etc", "kind"), []byte("runner\n"), 0o600)
+	os.WriteFile(filepath.Join(dir, "etc", "slots"), []byte("2\n"), 0o600)
+	os.WriteFile(filepath.Join(dir, "dist", "version"), []byte("2.330.0\n"), 0o600)
+	os.WriteFile(filepath.Join(dir, "dist", "runner.tar.gz"), nil, 0o600)
+	s := GuestScript()
+	for old, dst := range map[string]string{"etc=/etc/packmule": "etc", "lib=/var/lib/packmule": "lib", "dist=/opt/actions-runner-dist": "dist"} {
+		s = strings.ReplaceAll(s, old, strings.SplitN(old, "=", 2)[0]+"="+filepath.Join(dir, dst))
+	}
+	script := filepath.Join(dir, "packmule-guest")
+	os.WriteFile(script, []byte(s), 0o700)
+	// The stubs stand in for the parts that need root and a Linux guest.
+	run := func(cmd string) string {
+		t.Helper()
+		out, err := exec.Command("bash", "-c", `eval "$(sed '/^case \${1:-} in/,$d' "$1")"
+lock_slot() { :; }
+has_proc() { return 1; }
+prepare_slot() { printf 'prepared %s\n' "$1"; }
+`+cmd, "_", script).CombinedOutput()
+		if err != nil {
+			t.Fatalf("%s: %v\n%s", cmd, err, out)
+		}
+		return string(out)
+	}
+	if got := run("cmd_slot_clean 1"); got != "prepared runner1\ncleaned\n" {
+		t.Fatalf("slot-clean: %q", got)
+	}
+	// status and slot-start make the same test; status itself needs bash 4.
+	clean := func() string {
+		t.Helper()
+		return run(`for n in 1 2; do c=0; [[ $(cat "$lib/slot-$n.clean" 2>/dev/null) == "$(clean_stamp)" ]] && c=1; printf 'slot=%s clean=%s, ' "$n" "$c"; done`)
+	}
+	if got := clean(); got != "slot=1 clean=1, slot=2 clean=0, " {
+		t.Fatalf("after slot-clean 1: %s", got)
+	}
+	// A slot cleaned for other settings or another runner is not clean.
+	os.WriteFile(filepath.Join(dir, "etc", "keep_cache"), nil, 0o600)
+	if got := clean(); got != "slot=1 clean=0, slot=2 clean=0, " {
+		t.Fatalf("after keep_cache changed: %s", got)
+	}
+	os.Remove(filepath.Join(dir, "etc", "keep_cache"))
+	os.WriteFile(filepath.Join(dir, "dist", "version"), []byte("2.331.0\n"), 0o600)
+	if got := clean(); got != "slot=1 clean=0, slot=2 clean=0, " {
+		t.Fatalf("after a runner update: %s", got)
 	}
 }

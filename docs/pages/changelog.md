@@ -8,6 +8,9 @@ User-visible changes in each packmule release, newest first.
 
 ## Unreleased (main)
 
+- **Old VMs keep taking jobs while a new base image builds.** When the base changes, for example after an upgrade, the agent builds the new base in the background and replaces idle VMs only once it is ready. Before, it deleted idle VMs at once, so a pool had no VM for the build, the clone and the start (about 15 minutes on a slow host). With no memory for the build next to the old VMs, it still replaces them first. If the new base fails to build, the old VMs keep working.
+- **Coordinated slots are cleaned when their job ends.** The agent wipes a slot and unpacks the next runner in the background after a job, instead of when the next reservation arrives, and gives reservations to clean slots first. A new job no longer waits for the wipe of the last job's files, which took minutes with `runner.keep_cache` on a slow disk.
+
 ## v0.6.0
 
 - **VMs set the kernel settings CI jobs expect.** Every base image sets `vm.overcommit_memory = 1` and the inotify limits of GitHub-hosted runners (`fs.inotify.max_user_watches = 655360`, `fs.inotify.max_user_instances = 1280`). The VMs have far less memory than GitHub-hosted runners and no swap, so without overcommit the kernel refused large reservations: knip and oxlint failed with `RangeError: Array buffer allocation failed` in oxc-parser. With overcommit, a job that uses more memory than the VM has is stopped by the guest's OOM killer instead of getting an allocation error. Remove these lines from your `provision` if you added them. After the upgrade, each pool builds a new base image and replaces its idle VMs.

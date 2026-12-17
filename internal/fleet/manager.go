@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -84,8 +85,10 @@ type Manager struct {
 	versionAt      time.Time
 	latestVer      string
 	updating       map[string]bool
-	wg             sync.WaitGroup
-	lastVerdict    *hostload.Verdict
+	// cleaning holds the slots that slot-clean wipes now.
+	cleaning    map[string]bool
+	wg          sync.WaitGroup
+	lastVerdict *hostload.Verdict
 	// mem is the memory new VMs may still take in this pass.
 	mem            memBudget
 	displayAwakeAt time.Time
@@ -135,6 +138,7 @@ func (m *Manager) init() {
 	m.diskSet = map[string]bool{}
 	m.lastPrune = map[string]time.Time{}
 	m.updating = map[string]bool{}
+	m.cleaning = map[string]bool{}
 	m.vmBusy = map[string]bool{}
 	m.pinnedKeys = map[string]bool{}
 	m.brokenAt = map[string]time.Time{}
@@ -333,6 +337,7 @@ func (m *Manager) observeAndMaintain(ctx context.Context, pool *config.Pool, ins
 		return "", nil, "", err
 	}
 	views = m.observe(ctx, pool, insts, spec, verdict, true)
+	m.serveUntilNewBase(ctx, pool, insts, spec, views)
 	m.applyDiskIO(pool, views, insts)
 	if pool.Kind == config.KindRunner {
 		block = m.runnerBlock(ctx, pool)
@@ -342,6 +347,40 @@ func (m *Manager) observeAndMaintain(ctx context.Context, pool *config.Pool, ins
 		}
 	}
 	return spec, views, block, nil
+}
+
+// serveUntilNewBase keeps the VMs of an older config taking jobs while the
+// base image of the new config is built in the background: the pool is
+// replaced only once that base is ready, instead of having no VM for the
+// build, the clone and the start. With no memory for the build next to the
+// old VMs, they are replaced at once, as the build needs their memory.
+func (m *Manager) serveUntilNewBase(ctx context.Context, pool *config.Pool, insts []lima.Instance, spec string, views []VMView) {
+	_, base := poolInstances(pool.Name, insts)
+	if m.baseValid(pool.Name, spec, base) || !slices.ContainsFunc(views, func(v VMView) bool { return v.Outdated }) {
+		return
+	}
+	name := vmspec.BaseName(pool.Name)
+	m.mu.Lock()
+	_, building := m.inflight[name]
+	m.mu.Unlock()
+	if !building && !m.baseInBackoff(pool.Name) {
+		if room, limited, _ := m.memRoom(pool); limited && room < 1 {
+			return
+		}
+		m.takeMem(1, pool)
+		m.Log.Printf("pool %s: building the base image of the new config; the VMs of the old config take jobs until it is ready", pool.Name)
+		p := *pool
+		// "create" makes the memory budget count the build as a starting VM.
+		m.long(ctx, name, "create", func(ctx context.Context) error {
+			lock := m.baseLock(p.Name)
+			lock.Lock()
+			defer lock.Unlock()
+			return m.ensureBase(ctx, &p)
+		})
+	}
+	for i := range views {
+		views[i].Outdated = false
+	}
 }
 
 func (m *Manager) planAndApply(ctx context.Context, pool *config.Pool, pinned bool, views []VMView, queued int, verdict hostload.Verdict, runnerBlock string) Plan {
