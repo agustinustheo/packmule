@@ -8,6 +8,8 @@ User-visible changes in each packmule release, newest first.
 
 ## Unreleased (main)
 
+## v0.6.2
+
 - **Jobs with `services:` containers run on runner pools with `docker`.** The runner reads `/proc/1/cgroup` before it starts service containers, but runner VMs mounted `/proc` with `hidepid`, so such jobs failed at once with `Could not find a part of the path '/proc/1/cgroup'`. Pools with `docker` no longer hide processes: Docker access is root in the VM, so it hid nothing from a job that wanted to look. Pools without `docker` still hide them. After the upgrade, each Docker pool builds a new base image and replaces its idle VMs.
 
 ## v0.6.1

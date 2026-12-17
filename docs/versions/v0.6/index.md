@@ -1,11 +1,11 @@
 ---
 title: packmule documentation
-range: v0.6.0-v0.6.1
+range: v0.6.0-v0.6.2
 ---
 
 # packmule documentation
 
-> Covers packmule **v0.6.0** through **v0.6.1** (this page describes v0.6.1).
+> Covers packmule **v0.6.0** through **v0.6.2** (this page describes v0.6.2).
 
 packmule is a Go CLI that turns a spare Mac or Linux machine into pools of
 Lima VMs for two jobs:
