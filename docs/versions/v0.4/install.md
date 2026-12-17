@@ -55,7 +55,10 @@ This step checks the requirements, installs the `packmule` binary, and checks th
 
 Install the new binary the same way. If the agent runs as a service, run
 `packmule service install` again, because it writes the service file for the
-new version. On Linux, then restart the agent with
+new version. If you installed it with a config file other than the default,
+name the same file again (`packmule --config FILE service install`): the
+service runs with the config you name here. Once
+the install succeeds, restart the agent on Linux with
 `systemctl --user restart packmule-agent`. On macOS, `packmule service install`
 restarts it. The VMs keep running while the agent restarts.
 
