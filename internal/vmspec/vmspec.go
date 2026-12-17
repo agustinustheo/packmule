@@ -22,10 +22,11 @@ const Prefix = "packmule-"
 
 // Template parameters stored in each Lima instance.
 const (
-	ParamOwner = "PackmuleOwner"
-	ParamPool  = "PackmulePool"
-	ParamKind  = "PackmuleKind"
-	ParamSpec  = "PackmuleSpec"
+	ParamOwner     = "PackmuleOwner"
+	ParamPool      = "PackmulePool"
+	ParamKind      = "PackmuleKind"
+	ParamSpec      = "PackmuleSpec"
+	ParamCacheDisk = "PackmuleCacheDisk"
 )
 
 // BuilderGuestPort is the guest SSH port of build boxes.
@@ -41,6 +42,32 @@ func BaseName(pool string) string { return Prefix + pool + "-base" }
 
 // VMName is the name of VM number n of a pool, counting from 1.
 func VMName(pool string, n int) string { return Prefix + pool + "-" + strconv.Itoa(n) }
+
+// CacheDiskName returns the Lima disk name for VM n of pool. The name is at
+// most 11 characters so Lima 2.0-2.2's ext4 filesystem label ("lima-" + name,
+// 16-byte limit) never truncates and never reformats the disk on reboot.
+func CacheDiskName(pool string, n int) string {
+	return config.CacheDiskPrefix(pool) + strconv.Itoa(n)
+}
+
+// CacheDiskFor returns the cache disk name for VM n of pool, or "" when the
+// pool does not use a persistent cache disk.
+func CacheDiskFor(p *config.Pool, n int) string {
+	if p == nil || p.Kind != config.KindRunner || p.Runner == nil || p.Runner.CacheDisk <= 0 {
+		return ""
+	}
+	return CacheDiskName(p.Name, n)
+}
+
+// CacheDiskBelongsToPool reports whether diskName is a packmule cache disk of pool.
+func CacheDiskBelongsToPool(diskName, pool string) bool {
+	prefix := config.CacheDiskPrefix(pool)
+	if len(diskName) <= len(prefix) || diskName[:len(prefix)] != prefix {
+		return false
+	}
+	n, err := strconv.Atoi(diskName[len(prefix):])
+	return err == nil && n >= 1 && n <= 99 && strconv.Itoa(n) == diskName[len(prefix):]
+}
 
 var vmNameRe = regexp.MustCompile(`^packmule-([a-z][a-z0-9]{0,15})-([1-9][0-9]*)$`)
 
@@ -61,6 +88,7 @@ type provisionData struct {
 	Packages      []string
 	Docker        bool
 	Runner        bool
+	CacheDisk     bool
 	RunnerVersion string
 	Buildbox      bool
 	LockEgress    bool
@@ -73,6 +101,7 @@ func ProvisionScript(p *config.Pool) (string, error) {
 		Packages:   p.Packages,
 		Docker:     p.Docker,
 		Runner:     p.Kind == config.KindRunner,
+		CacheDisk:  p.Kind == config.KindRunner && p.Runner != nil && p.Runner.CacheDisk > 0,
 		Buildbox:   p.Kind == config.KindBuildbox,
 		LockEgress: p.Egress == config.EgressInternet,
 	}
@@ -197,21 +226,40 @@ func Base(cfg *config.Config, p *config.Pool) ([]byte, string, error) {
 	return append(header, out...), hash, nil
 }
 
+type additionalDisk struct {
+	Name   string `json:"name"`
+	Format bool   `json:"format"`
+	FSType string `json:"fsType"`
+}
+
 // CloneSets returns the limactl --set expressions that turn a copy of the base
 // VM into VM number n of the pool.
 func CloneSets(p *config.Pool, n int) ([]string, error) {
-	if p.Kind != config.KindBuildbox {
-		return nil, nil
+	var sets []string
+	if p.Kind == config.KindBuildbox {
+		forwards := []portForward{
+			{GuestPort: BuilderGuestPort, HostIP: p.Buildbox.Listen, HostPort: BuilderPort(p, n)},
+			closedPorts,
+		}
+		js, err := json.Marshal(forwards)
+		if err != nil {
+			return nil, err
+		}
+		sets = append(sets, ".portForwards = "+string(js))
 	}
-	forwards := []portForward{
-		{GuestPort: BuilderGuestPort, HostIP: p.Buildbox.Listen, HostPort: BuilderPort(p, n)},
-		closedPorts,
+	if disk := CacheDiskFor(p, n); disk != "" {
+		disks := []additionalDisk{{Name: disk, Format: true, FSType: "ext4"}}
+		js, err := json.Marshal(disks)
+		if err != nil {
+			return nil, err
+		}
+		nameJS, err := json.Marshal(disk)
+		if err != nil {
+			return nil, err
+		}
+		sets = append(sets, ".additionalDisks = "+string(js), ".param."+ParamCacheDisk+" = "+string(nameJS))
 	}
-	js, err := json.Marshal(forwards)
-	if err != nil {
-		return nil, err
-	}
-	return []string{".portForwards = " + string(js)}, nil
+	return sets, nil
 }
 
 // BuilderPort is the host port of the builder SSH server of VM n.

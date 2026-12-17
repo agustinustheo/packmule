@@ -51,6 +51,7 @@ type fakeVM struct {
 type fakeLima struct {
 	mu        sync.Mutex
 	vms       map[string]*fakeVM
+	disks     map[string]*lima.Disk
 	calls     []string
 	failStart map[string]bool
 	failSlot  bool
@@ -64,7 +65,7 @@ type fakeLima struct {
 }
 
 func newFakeLima() *fakeLima {
-	return &fakeLima{vms: map[string]*fakeVM{}, failStart: map[string]bool{}, closedPorts: map[string]bool{}, bootFail: map[string]bool{}}
+	return &fakeLima{vms: map[string]*fakeVM{}, disks: map[string]*lima.Disk{}, failStart: map[string]bool{}, closedPorts: map[string]bool{}, bootFail: map[string]bool{}}
 }
 
 func (f *fakeLima) dialPort(ctx context.Context, addr string) error {
@@ -116,6 +117,19 @@ func (f *fakeLima) Clone(ctx context.Context, from, to string, sets []string) er
 	}
 	inst := src.inst
 	inst.Name = to
+	params := map[string]string{}
+	for k, v := range src.inst.Params() {
+		params[k] = v
+	}
+	prefix := ".param." + vmspec.ParamCacheDisk + " = "
+	for _, s := range sets {
+		if raw, ok := strings.CutPrefix(s, prefix); ok {
+			if unq, err := strconv.Unquote(raw); err == nil {
+				params[vmspec.ParamCacheDisk] = unq
+			}
+		}
+	}
+	inst.Config.Param = params
 	f.vms[to] = &fakeVM{inst: inst, slots: map[int]*fakeSlot{}}
 	return nil
 }
@@ -127,7 +141,18 @@ func (f *fakeLima) Start(ctx context.Context, name string) error {
 	if f.failStart[name] {
 		return fmt.Errorf("boom")
 	}
-	f.vms[name].inst.Status = lima.StatusRunning
+	vm := f.vms[name]
+	if diskName := vm.inst.Params()[vmspec.ParamCacheDisk]; diskName != "" {
+		d, ok := f.disks[diskName]
+		if !ok {
+			return fmt.Errorf("disk %s does not exist", diskName)
+		}
+		if d.Instance != "" && d.Instance != name {
+			return fmt.Errorf("disk %s is in use by %s", diskName, d.Instance)
+		}
+		d.Instance = name
+	}
+	vm.inst.Status = lima.StatusRunning
 	if f.bootFail[name] {
 		// Lima still shows the VM as Running: QEMU runs the initramfs shell.
 		return &lima.BootError{VM: name, Line: "(initramfs) "}
@@ -147,6 +172,11 @@ func (f *fakeLima) stop(verb, name string) error {
 	f.record(verb + " " + name)
 	vm := f.vms[name]
 	vm.inst.Status = lima.StatusStopped
+	if diskName := vm.inst.Params()[vmspec.ParamCacheDisk]; diskName != "" {
+		if d, ok := f.disks[diskName]; ok && d.Instance == name {
+			d.Instance = ""
+		}
+	}
 	for _, s := range vm.slots {
 		s.listener, s.worker = false, false
 	}
@@ -157,6 +187,13 @@ func (f *fakeLima) Delete(ctx context.Context, name string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.record("delete " + name)
+	if vm, ok := f.vms[name]; ok {
+		if diskName := vm.inst.Params()[vmspec.ParamCacheDisk]; diskName != "" {
+			if d, ok := f.disks[diskName]; ok && d.Instance == name {
+				d.Instance = ""
+			}
+		}
+	}
 	delete(f.vms, name)
 	return nil
 }
@@ -209,6 +246,54 @@ func (f *fakeLima) TrustHostKey(name, pub string, pin bool) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.record(fmt.Sprintf("trust %s %v", name, pin))
+	return nil
+}
+
+func (f *fakeLima) ListDisks(ctx context.Context) ([]lima.Disk, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []lima.Disk
+	for _, d := range f.disks {
+		out = append(out, *d)
+	}
+	return out, nil
+}
+
+func (f *fakeLima) CreateDisk(ctx context.Context, name string, size config.Size) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.record(fmt.Sprintf("disk-create %s %s", name, size))
+	f.disks[name] = &lima.Disk{Name: name, Size: int64(size), Format: "qcow2", MountPoint: "/mnt/lima-" + name}
+	return nil
+}
+
+func (f *fakeLima) ResizeDisk(ctx context.Context, name string, size config.Size) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.record(fmt.Sprintf("disk-resize %s %s", name, size))
+	d, ok := f.disks[name]
+	if !ok {
+		return fmt.Errorf("disk %s does not exist", name)
+	}
+	d.Size = int64(size)
+	return nil
+}
+
+func (f *fakeLima) UnlockDisk(ctx context.Context, name string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.record("disk-unlock " + name)
+	if d, ok := f.disks[name]; ok {
+		d.Instance = ""
+	}
+	return nil
+}
+
+func (f *fakeLima) DeleteDisk(ctx context.Context, name string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.record("disk-delete " + name)
+	delete(f.disks, name)
 	return nil
 }
 
@@ -1335,5 +1420,152 @@ pools:
 	m.checkPort(t.Context(), pool, &v, now.Add(5*time.Minute), true)
 	if !v.PortClosed || v.PortClosedFor != 0 {
 		t.Fatalf("refusals must be in a row: %+v", v)
+	}
+}
+
+// A runner pool with cache_disk creates one persistent Lima disk per VM number,
+// stops the running VM cleanly before deleting it on base-image replacement,
+// and reattaches the same disk to the new VM without recreating it.
+func TestManagerCacheDiskPersistsAcrossBaseUpdate(t *testing.T) {
+	cfg1 := `
+host: {name: host1}
+pools:
+  - name: ci
+    kind: runner
+    vms: {min: 1, max: 1}
+    slots: 2
+    docker: true
+    runner:
+      repo: acme/app
+      labels: [packmule]
+      keep_cache: true
+      cache_disk: 40GiB
+`
+	m, fl, _, logs := newManager(t, cfg1)
+	pass(t, m)
+
+	d, ok := fl.disks["ci-1"]
+	if !ok || d.Size != int64(40*config.GiB) || d.Instance != "packmule-ci-1" {
+		t.Fatalf("cache disk after initial start = %+v (ok=%v)\n%s", d, ok, logs)
+	}
+	if got := fl.vms["packmule-ci-1"].inst.Params()[vmspec.ParamCacheDisk]; got != "ci-1" {
+		t.Fatalf("VM cache disk param = %q, want ci-1", got)
+	}
+	if got := fl.vms["packmule-ci-base"].inst.Params()[vmspec.ParamCacheDisk]; got != "" {
+		t.Fatalf("base VM must not attach a cache disk, got %q", got)
+	}
+
+	// Base image change: rebuild base, stop old VM cleanly before delete, clone
+	// new VM reusing the same cache disk (no second disk-create).
+	fl.calls = nil
+	m.Cfg.Pools[0].Packages = []string{"jq"}
+	pass(t, m) // rebuilds base and deletes outdated idle VM
+	pass(t, m) // creates replacement VM attaching the existing disk
+
+	joined := strings.Join(fl.calls, "|")
+	if strings.Contains(joined, "disk-create") {
+		t.Fatalf("base update must reuse existing cache disk, not recreate it:\n%s\n%s", joined, logs)
+	}
+	stopIdx := strings.Index(joined, "stop packmule-ci-1")
+	delIdx := strings.Index(joined, "delete packmule-ci-1")
+	if stopIdx < 0 || delIdx < 0 || stopIdx > delIdx {
+		t.Fatalf("running VM with cache disk must stop cleanly before delete:\n%s\n%s", joined, logs)
+	}
+	if d := fl.disks["ci-1"]; d == nil || d.Instance != "packmule-ci-1" {
+		t.Fatalf("cache disk must be reattached to replacement VM: %+v", d)
+	}
+
+	// Growing cache_disk resizes the disk when the VM starts again.
+	fl.calls = nil
+	fl.vms["packmule-ci-1"].inst.Status = lima.StatusStopped
+	fl.disks["ci-1"].Instance = "packmule-ci-1" // simulate stale lock after crash
+	m.Cfg.Pools[0].Runner.CacheDisk = 60 * config.GiB
+	pass(t, m)
+	joined = strings.Join(fl.calls, "|")
+	if !strings.Contains(joined, "disk-unlock ci-1") || !strings.Contains(joined, "disk-resize ci-1 60GiB") {
+		t.Fatalf("stale lock must unlock and larger size must resize before start:\n%s\n%s", joined, logs)
+	}
+	if fl.disks["ci-1"].Size != int64(60*config.GiB) {
+		t.Fatalf("disk size = %d, want 60GiB", fl.disks["ci-1"].Size)
+	}
+
+	// Non-MiB-aligned sizes compare on MiB boundaries so resize does not repeat.
+	fl.calls = nil
+	frac, _ := config.ParseSize("60.3GiB")
+	m.Cfg.Pools[0].Runner.CacheDisk = frac
+	fl.disks["ci-1"].Size = frac.MiB() * int64(config.MiB)
+	fl.vms["packmule-ci-1"].inst.Status = lima.StatusStopped
+	pass(t, m)
+	if strings.Contains(strings.Join(fl.calls, "|"), "disk-resize") {
+		t.Fatalf("MiB-aligned disk must not trigger redundant resize: %v", fl.calls)
+	}
+}
+
+// Toggling cache_disk replaces the pool cleanly once idle, active disk locks
+// are never unlocked, provisioning failures delete the wedged VM and back off,
+// and status reports stray cache disks.
+func TestManagerCacheDiskSafetyRecoveryAndStrays(t *testing.T) {
+	m, fl, _, logs := newManager(t, `
+host: {name: host1}
+pools:
+  - name: ci
+    kind: runner
+    vms: {min: 1, max: 1}
+    docker: true
+    runner: {repo: acme/app, labels: [packmule], keep_cache: true}
+`)
+	now := time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC)
+	m.Now = func() time.Time { return now }
+	pass(t, m)
+	fl.calls = nil
+	m.Cfg.Pools[0].Runner.CacheDisk = 20 * config.GiB
+	pass(t, m) // builds cache-enabled base and deletes outdated VM
+	pass(t, m) // creates new VM with cache disk
+	joined := strings.Join(fl.calls, "|")
+	if !strings.Contains(joined, "disk-create ci-1 20GiB") || fl.vms["packmule-ci-1"].inst.Params()[vmspec.ParamCacheDisk] != "ci-1" {
+		t.Fatalf("replacement VM must create and attach cache disk:\n%s\n%s", joined, logs)
+	}
+
+	// Safety: never unlock a disk whose owning VM is still running.
+	fl.vms["other-running"] = &fakeVM{inst: lima.Instance{Name: "other-running", Status: lima.StatusRunning, DriverPID: 1234}}
+	fl.disks["ci-1"].Instance = "other-running"
+	if err := m.ensureCacheDisk(context.Background(), &m.Cfg.Pools[0], 1); err == nil || !strings.Contains(err.Error(), "still attached") {
+		t.Fatalf("must refuse to unlock disk held by running VM, got %v", err)
+	}
+	delete(fl.vms, "other-running")
+	fl.disks["ci-1"].Instance = "packmule-ci-1"
+
+	// Status reports orphaned cache disks, not disks belonging to active pools.
+	fl.disks["oldpool-1"] = &lima.Disk{Name: "oldpool-1", Size: int64(10 * config.GiB)}
+	rep, err := m.Status(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(rep.StrayDisks, ",") != "oldpool-1" {
+		t.Fatalf("StrayDisks = %v, want [oldpool-1]", rep.StrayDisks)
+	}
+	delete(fl.disks, "oldpool-1")
+
+	// A failed start during create (such as cache disk mount or Docker start
+	// failure) must delete the wedged VM and back off instead of looping.
+	delete(fl.vms, "packmule-ci-1")
+	fl.disks["ci-1"].Instance = ""
+	fl.failStart["packmule-ci-1"] = true
+	fl.calls = nil
+	pass(t, m)
+	if _, exists := fl.vms["packmule-ci-1"]; exists {
+		t.Fatalf("failed create must delete wedged VM, calls: %v", fl.calls)
+	}
+	fl.calls = nil
+	pass(t, m)
+	if strings.Contains(strings.Join(fl.calls, "|"), "clone packmule-ci-base packmule-ci-1") {
+		t.Fatalf("create backoff must stop immediate retry loop, calls: %v", fl.calls)
+	}
+	// After backoff elapses and the issue clears, creation succeeds.
+	delete(fl.failStart, "packmule-ci-1")
+	now = now.Add(3 * time.Minute)
+	pass(t, m)
+	if vm := fl.vms["packmule-ci-1"]; vm == nil || vm.inst.Status != lima.StatusRunning {
+		t.Fatalf("VM should recover after backoff: %+v", vm)
 	}
 }

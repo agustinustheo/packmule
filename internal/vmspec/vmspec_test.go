@@ -134,7 +134,20 @@ func TestProvisionScript(t *testing.T) {
 	if strings.Count(noDocker, "hidepid=invisible") != 2 {
 		t.Error("a runner pool without Docker must hide the processes of other slots, in fstab and on each boot")
 	}
-	for name, script := range map[string]string{"build": build, "runner": runner, "runner-nodocker": noDocker} {
+	if strings.Contains(runner, "PARAM_PackmuleCacheDisk") {
+		t.Error("runner pool without cache_disk must not include cache-disk boot steps (keeps existing spec hash on upgrade)")
+	}
+	cached := cfg.Pools[1]
+	rc := *cached.Runner
+	rc.CacheDisk = 40 * config.GiB
+	cached.Runner = &rc
+	cachedScript, _ := ProvisionScript(&cached)
+	for _, want := range []string{"PARAM_PackmuleCacheDisk", "ConditionPathIsMountPoint=", "RequiresMountsFor=", "buildx_buildkit_"} {
+		if !strings.Contains(cachedScript, want) {
+			t.Errorf("cache_disk runner script lacks %q", want)
+		}
+	}
+	for name, script := range map[string]string{"build": build, "runner": runner, "runner-nodocker": noDocker, "runner-cached": cachedScript} {
 		f := filepath.Join(t.TempDir(), name+".sh")
 		os.WriteFile(f, []byte(script), 0o600)
 		if out, err := exec.Command("bash", "-n", f).CombinedOutput(); err != nil {
@@ -164,7 +177,53 @@ func TestCloneSets(t *testing.T) {
 		t.Fatalf("sets = %v", sets)
 	}
 	if sets, _ := CloneSets(&cfg.Pools[1], 1); len(sets) != 0 {
-		t.Fatalf("runner VMs need no port forward, got %v", sets)
+		t.Fatalf("runner VMs without cache_disk need no clone sets, got %v", sets)
+	}
+	withCache := cfg.Pools[1]
+	r := *withCache.Runner
+	r.CacheDisk = 40 * config.GiB
+	withCache.Runner = &r
+	sets, err = CloneSets(&withCache, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantDisk := `.additionalDisks = [{"name":"ci-2","format":true,"fsType":"ext4"}]`
+	wantParam := `.param.PackmuleCacheDisk = "ci-2"`
+	if len(sets) != 2 || sets[0] != wantDisk || sets[1] != wantParam {
+		t.Fatalf("cache disk clone sets = %v", sets)
+	}
+}
+
+func TestCacheDiskNames(t *testing.T) {
+	seen := map[string]string{}
+	pools := []string{"ci", "runner", "abcdefgh", "longpoolname", "longpoolname2", "a123456789012345"}
+	for _, pool := range pools {
+		for _, n := range []int{1, 2, 10, 50} {
+			name := CacheDiskName(pool, n)
+			// Lima 2.0-2.2 formats ext4 with label "lima-" + name (16-byte max).
+			if len(name) > 11 {
+				t.Errorf("CacheDiskName(%q, %d) = %q (%d chars > 11)", pool, n, name, len(name))
+			}
+			key := pool + "#" + string(rune('0'+n))
+			if prev, dup := seen[name]; dup {
+				t.Errorf("collision: %q used by %s and %s", name, prev, key)
+			}
+			seen[name] = key
+			if !CacheDiskBelongsToPool(name, pool) {
+				t.Errorf("CacheDiskBelongsToPool(%q, %q) = false", name, pool)
+			}
+			for _, other := range pools {
+				if other != pool && CacheDiskBelongsToPool(name, other) {
+					t.Errorf("CacheDiskBelongsToPool(%q, %q) = true (belongs to %q)", name, other, pool)
+				}
+			}
+		}
+	}
+	if CacheDiskName("ci", 1) != "ci-1" {
+		t.Fatalf("short pool name = %q, want ci-1", CacheDiskName("ci", 1))
+	}
+	if CacheDiskBelongsToPool("ci-0", "ci") || CacheDiskBelongsToPool("ci-01", "ci") || CacheDiskBelongsToPool("ci-foo", "ci") {
+		t.Error("invalid cache disk suffixes must not match")
 	}
 }
 

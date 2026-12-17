@@ -17,6 +17,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/agustinustheo/packmule/internal/config"
 	"github.com/agustinustheo/packmule/internal/diskio"
 	"github.com/agustinustheo/packmule/internal/state"
 	"github.com/agustinustheo/packmule/internal/vmspec"
@@ -82,6 +83,16 @@ type Driver interface {
 	// public host key pub, next to the key Lima pinned at the first boot.
 	// With pin, pub becomes the key that Lima checks when it starts the VM.
 	TrustHostKey(name, pub string, pin bool) error
+	// ListDisks returns the persistent Lima disks in this fleet's Lima home.
+	ListDisks(ctx context.Context) ([]Disk, error)
+	// CreateDisk creates a persistent Lima disk with the given size.
+	CreateDisk(ctx context.Context, name string, size config.Size) error
+	// ResizeDisk grows an existing persistent Lima disk to size.
+	ResizeDisk(ctx context.Context, name string, size config.Size) error
+	// UnlockDisk clears a stale attachment lock on a Lima disk.
+	UnlockDisk(ctx context.Context, name string) error
+	// DeleteDisk removes a persistent Lima disk.
+	DeleteDisk(ctx context.Context, name string) error
 }
 
 // Limactl runs the real limactl binary.

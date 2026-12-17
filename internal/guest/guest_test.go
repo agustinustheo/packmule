@@ -365,3 +365,103 @@ func TestLockSlot(t *testing.T) {
 		t.Fatalf("the lock folder must be root's only: %v %v", fi, err)
 	}
 }
+
+// With a persistent cache disk, wipe_user mounts the slot directory onto the
+// slot home and wipes stale files from an earlier VM while keeping _work,
+// toolcache and pnpm-store when keep_cache is set.
+func TestWipeUserWithCacheDisk(t *testing.T) {
+	dir := t.TempDir()
+	for _, d := range []string{"etc", "lib", "home", "cache/slots/runner1/_work", "cache/slots/runner1/toolcache", "cache/slots/runner1/pnpm-store", "cache/slots/runner1/actions-runner"} {
+		os.MkdirAll(filepath.Join(dir, d), 0o755)
+	}
+	os.WriteFile(filepath.Join(dir, "etc", "cache_disk"), []byte(filepath.Join(dir, "cache")+"\n"), 0o600)
+	os.WriteFile(filepath.Join(dir, "etc", "keep_cache"), nil, 0o600)
+	os.WriteFile(filepath.Join(dir, "cache", "slots", "runner1", "_work", "repo"), []byte("warm\n"), 0o644)
+	os.WriteFile(filepath.Join(dir, "cache", "slots", "runner1", "pnpm-store", "pkg"), []byte("warm\n"), 0o644)
+	os.WriteFile(filepath.Join(dir, "cache", "slots", "runner1", "actions-runner", "old"), []byte("stale\n"), 0o644)
+	os.WriteFile(filepath.Join(dir, "cache", "slots", "runner1", "stale.txt"), []byte("stale\n"), 0o644)
+
+	s := GuestScript()
+	for old, dst := range map[string]string{"etc=/etc/packmule": "etc", "lib=/var/lib/packmule": "lib", "homes=/home": "home"} {
+		s = strings.ReplaceAll(s, old, strings.SplitN(old, "=", 2)[0]+"="+filepath.Join(dir, dst))
+	}
+	script := filepath.Join(dir, "packmule-guest")
+	os.WriteFile(script, []byte(s), 0o700)
+
+	// Stub Linux root/mount commands to verify bind-mount and wipe logic on macOS and Linux.
+	stub := `eval "$(sed '/^case \${1:-} in/,$d' "$1")"
+mounted=()
+id() { return 1; }
+getent() { return 1; }
+useradd() { printf 'useradd:%s\n' "$*"; mkdir -p "$homes/${!#}"; }
+install() {
+  local args=()
+  while [[ $# -gt 0 ]]; do
+    case $1 in
+      -d) shift ;;
+      -m|-o|-g) shift 2 ;;
+      *) args+=("$1"); shift ;;
+    esac
+  done
+  mkdir -p "${args[@]}"
+}
+mountpoint() {
+  local target=$2 m
+  [[ $target == "$cache_dir" ]] && return 0
+  for m in ${mounted[@]+"${mounted[@]}"}; do [[ $m == "$target" ]] && return 0; done
+  return 1
+}
+mount() {
+  # Simulate bind mount: make $3 the real directory and point $2 at it so find
+  # traverses $3 just like a Linux bind mount.
+  if [[ $1 == --bind ]]; then
+    rmdir "$3" 2>/dev/null || true
+    mv "$2" "$3"
+    ln -s "$3" "$2"
+    mounted+=("$3")
+  fi
+}
+chown() { :; }
+cp() { :; }
+user_access() { :; }
+`
+	run := func(cmd string) string {
+		t.Helper()
+		c := exec.Command("bash", "-c", stub+cmd, "_", script)
+		c.Env = append(os.Environ(), "cache_dir="+filepath.Join(dir, "cache"))
+		out, err := c.CombinedOutput()
+		if err != nil {
+			t.Fatalf("%s: %v\n%s", cmd, err, out)
+		}
+		return string(out)
+	}
+
+	out := run("wipe_user runner1")
+	if !strings.Contains(out, "useradd:--create-home --shell /bin/bash -U -u 20001 runner1") {
+		t.Fatalf("new slot user should get deterministic UID 20001, got:\n%s", out)
+	}
+	for _, kept := range []string{"_work/repo", "pnpm-store/pkg"} {
+		if _, err := os.Stat(filepath.Join(dir, "cache", "slots", "runner1", kept)); err != nil {
+			t.Errorf("cache %s was lost: %v", kept, err)
+		}
+	}
+	for _, wiped := range []string{"actions-runner", "stale.txt"} {
+		if _, err := os.Stat(filepath.Join(dir, "cache", "slots", "runner1", wiped)); !os.IsNotExist(err) {
+			t.Errorf("stale file %s from previous VM was not wiped", wiped)
+		}
+	}
+
+	// Without keep_cache, wiping a bind-mounted home removes its contents without removing the mountpoint.
+	os.Remove(filepath.Join(dir, "etc", "keep_cache"))
+	os.Remove(filepath.Join(dir, "cache", "slots", "runner1"))
+	os.Rename(filepath.Join(dir, "home", "runner1"), filepath.Join(dir, "cache", "slots", "runner1"))
+	run("wipe_user runner1")
+	for _, wiped := range []string{"_work", "pnpm-store", "toolcache"} {
+		if _, err := os.Stat(filepath.Join(dir, "cache", "slots", "runner1", wiped)); !os.IsNotExist(err) {
+			t.Errorf("without keep_cache, %s should be wiped", wiped)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(dir, "cache", "slots", "runner1")); err != nil {
+		t.Fatalf("cache slot directory itself must stay intact: %v", err)
+	}
+}

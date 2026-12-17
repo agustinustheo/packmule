@@ -51,6 +51,8 @@ type Report struct {
 	Pools   []PoolReport     `json:"pools"`
 	// Strays are packmule VMs whose pool is no longer in the config.
 	Strays []string `json:"strays,omitempty"`
+	// StrayDisks are Lima cache disks that belong to no configured pool VM.
+	StrayDisks []string `json:"stray_disks,omitempty"`
 	// DiskPressure is the host's disk pressure. Only Linux reports it.
 	DiskPressure *diskio.Pressure `json:"disk_pressure,omitempty"`
 	Memory       *MemoryReport    `json:"memory,omitempty"`
@@ -161,5 +163,22 @@ func (m *Manager) Status(ctx context.Context) (*Report, error) {
 		}
 	}
 	sort.Strings(rep.Strays)
+	if disks, err := m.Lima.ListDisks(ctx); err == nil && len(disks) > 0 {
+		expected := map[string]bool{}
+		for i := range m.Cfg.Pools {
+			p := &m.Cfg.Pools[i]
+			for n := 1; n <= p.VMs.Max; n++ {
+				if d := vmspec.CacheDiskFor(p, n); d != "" {
+					expected[d] = true
+				}
+			}
+		}
+		for _, d := range disks {
+			if !expected[d.Name] {
+				rep.StrayDisks = append(rep.StrayDisks, d.Name)
+			}
+		}
+		sort.Strings(rep.StrayDisks)
+	}
 	return rep, nil
 }

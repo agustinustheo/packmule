@@ -17,7 +17,7 @@ Pass `--config FILE` (`-c FILE`) before the command. Default lookup: `$PACKMULE_
 | `coordinator [--listen 127.0.0.1:8787]` | Run the HTTP coordinator for routed runner pools. |
 | `scale POOL=SPEC...` | Override VM/slot counts: `build=3`, `runner=2x4`, `runner=0-4`, `runner=auto`. |
 | `down [POOL...]` | Scale all or named pools to `0` VMs and hold them there. |
-| `destroy [--yes] [POOL...]` | Unregister runners, then delete VMs and base images. |
+| `destroy [--yes] [POOL...]` | Unregister runners, then delete VMs, base images, and pool cache disks. |
 | `run [flags] -- CMD...` | Run `CMD` in a build box on a Git checkout snapshot. |
 | `status [--json]` | Show pools, VMs, slots, jobs, memory, disk caps/pressure, and host capacity (`"PortClosed": true` when SSH refuses). |
 | `targets [--address HOST]` | Print `remote.targets` YAML for other machines. |

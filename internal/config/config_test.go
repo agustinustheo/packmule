@@ -276,3 +276,54 @@ pools:
 		t.Fatalf("a pool VM larger than max_vm_memory: %v", err)
 	}
 }
+
+func TestRunnerCacheDisk(t *testing.T) {
+	cfg, err := Parse([]byte(`
+pools:
+  - name: ci
+    kind: runner
+    docker: true
+    runner: {repo: acme/app, keep_cache: true, cache_disk: 40GiB}
+  - name: dock
+    kind: runner
+    docker: true
+    runner: {repo: acme/app, cache_disk: 20GiB}
+  - name: pnpm
+    kind: runner
+    runner: {repo: acme/app, keep_cache: true, cache_disk: 10GiB}
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Pools[0].Runner.CacheDisk != 40*GiB || cfg.Pools[1].Runner.CacheDisk != 20*GiB || cfg.Pools[2].Runner.CacheDisk != 10*GiB {
+		t.Fatalf("unexpected cache_disk values: %+v", cfg.Pools)
+	}
+	_, err = Parse([]byte(`
+pools:
+  - name: tiny
+    kind: runner
+    docker: true
+    runner: {repo: acme/app, cache_disk: 512MiB}
+  - name: unused
+    kind: runner
+    runner: {repo: acme/app, cache_disk: 10GiB}
+  - name: vmrec
+    kind: runner
+    docker: true
+    runner: {repo: acme/app, recycle: vm, cache_disk: 10GiB}
+  - name: pub
+    kind: runner
+    docker: true
+    runner: {repo: acme/app, allow_public_repos: true, cache_disk: 10GiB}
+`))
+	for _, want := range []string{
+		"runner.cache_disk must be at least 1GiB",
+		"runner.cache_disk needs runner.keep_cache or docker",
+		"cannot be used with runner.recycle vm",
+		"cannot be used with runner.allow_public_repos",
+	} {
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("error lacks %q: %v", want, err)
+		}
+	}
+}

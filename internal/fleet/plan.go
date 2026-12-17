@@ -43,6 +43,8 @@ type VMView struct {
 	// so in a row.
 	PortClosed    bool
 	PortClosedFor time.Duration
+	// CacheDisk is the Lima disk attached to this VM, or "" without one.
+	CacheDisk string
 }
 
 // brokenAfter is how long Lima must report a VM as Broken before the agent

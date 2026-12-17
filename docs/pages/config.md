@@ -66,6 +66,7 @@ Each pool sets `kind: runner` (with `runner:`) or `kind: buildbox` (with `buildb
 | `runner.recycle` | `slot` | `slot` (wipe user) or `vm` (delete VM; needs `slots: 1`). |
 | `runner.sudo` | `false` | Passwordless `sudo` inside the VM. |
 | `runner.keep_cache` | `false` | Keep `_work`, tool cache, pnpm store (trusted repos only). |
+| `runner.cache_disk` | `0` (off) | Persistent raw Lima disk size per VM (min `1GiB`, `recycle: slot`, private repos) for Docker and slot caches. |
 | `runner.allow_public_repos` | `false` | Allow public repositories. |
 | `runner.coordinated` | `false` | Use coordinator reservations instead of polling. |
 | `buildbox.listen` | `127.0.0.1` | Host IP for SSH port (LAN/VPN IP to share). |

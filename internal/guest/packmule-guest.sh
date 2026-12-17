@@ -88,7 +88,7 @@ cmd_status() {
     if [[ -e $lib/locks/slot-$slot ]] && ! flock -n "$lib/locks/slot-$slot" true 2>/dev/null; then
       locked=1
     fi
-    grep -q 'Running job:' "/home/$user/runner.log" 2>/dev/null && ran=1
+    grep -q 'Running job:' "$homes/$user/runner.log" 2>/dev/null && ran=1
     runner_id=$(tr -dc '0-9' < "$lib/slot-$slot.runner-id" 2>/dev/null || true)
     started=$(tr -dc '0-9' < "$lib/slot-$slot.started" 2>/dev/null || true)
     printf 'slot=%s listener=%s worker=%s used=%s ran=%s clean=%s locked=%s runner_id=%s started=%s\n' \
@@ -96,8 +96,52 @@ cmd_status() {
   done
 }
 
+create_slot_user() {
+  local user=$1 slot want_uid
+  if [[ $user =~ ^runner([1-9][0-9]*)$ ]]; then
+    slot=${BASH_REMATCH[1]}
+    want_uid=$((20000 + slot))
+    if ! getent passwd "$want_uid" >/dev/null 2>&1 && ! getent group "$want_uid" >/dev/null 2>&1; then
+      useradd --create-home --shell /bin/bash -U -u "$want_uid" "$user"
+      return 0
+    fi
+  fi
+  useradd --create-home --shell /bin/bash "$user"
+}
+
+ensure_slot_mount() {
+  local user=$1 home=$homes/$1 cache_mnt
+  [[ -f $etc/cache_disk ]] || return 0
+  IFS= read -r cache_mnt < "$etc/cache_disk" || true
+  [[ -n $cache_mnt ]] || return 0
+  mountpoint -q "$cache_mnt" || die "cache disk $cache_mnt is not mounted"
+  install -d -m 755 "$cache_mnt/slots"
+  install -d -m 750 -o "$user" -g "$user" "$cache_mnt/slots/$user" "$home"
+  if ! mountpoint -q "$home"; then
+    mount --bind "$cache_mnt/slots/$user" "$home"
+  fi
+}
+
+prune_cache_disk() {
+  local cache_mnt use_pct
+  [[ -f $etc/cache_disk ]] || return 0
+  command -v docker >/dev/null 2>&1 || return 0
+  IFS= read -r cache_mnt < "$etc/cache_disk" || true
+  [[ -n $cache_mnt ]] && mountpoint -q "$cache_mnt" 2>/dev/null || return 0
+  use_pct=$(df --output=pcent "$cache_mnt" 2>/dev/null | awk 'NR==2 {gsub(/[^0-9]/,""); print}')
+  if [[ ${use_pct:-0} -ge 85 ]]; then
+    docker builder prune -f --filter until=168h >/dev/null 2>&1 || true
+    docker image prune -af --filter until=168h >/dev/null 2>&1 || true
+    use_pct=$(df --output=pcent "$cache_mnt" 2>/dev/null | awk 'NR==2 {gsub(/[^0-9]/,""); print}')
+    if [[ ${use_pct:-0} -ge 92 && $(slot_count) == 1 ]]; then
+      docker builder prune -af >/dev/null 2>&1 || true
+      docker image prune -af >/dev/null 2>&1 || true
+    fi
+  fi
+}
+
 wipe_user() {
-  local user=$1 home=/home/$1
+  local user=$1 home=$homes/$1
   if id "$user" >/dev/null 2>&1; then
     pkill -KILL -u "$user" 2>/dev/null || true
     for _ in 1 2 3 4 5; do
@@ -109,29 +153,34 @@ wipe_user() {
     # own a container, so the containers, volumes and networks of the last job
     # go. Images stay as a cache.
     if [[ $(slot_count) == 1 ]] && command -v docker >/dev/null 2>&1; then
-      docker ps -aq | xargs -r docker rm -f >/dev/null 2>&1 || true
-      docker volume prune -af >/dev/null 2>&1 || true
+      docker ps -a --format '{{.ID}} {{.Names}}' 2>/dev/null | awk '$2 !~ /^buildx_buildkit_/ {print $1}' | xargs -r docker rm -f >/dev/null 2>&1 || true
+      docker volume prune -f >/dev/null 2>&1 || true
       docker network prune -f >/dev/null 2>&1 || true
     fi
-    if [[ -f $etc/keep_cache && -d $home ]]; then
-      # Keep the CI caches; delete everything else.
-      find "$home" -mindepth 1 -maxdepth 1 ! -name _work ! -name toolcache ! -name pnpm-store \
-        -exec rm -rf {} +
-      local d
-      for d in _work toolcache pnpm-store; do
-        # A job may have put a link here; root must not follow it.
-        if [[ -L $home/$d || ( -e $home/$d && ! -d $home/$d ) ]]; then
-          rm -rf "${home:?}/$d"
-        elif [[ -d $home/$d ]]; then
-          # Files a job made as root, for example through Docker.
-          find "$home/$d" -xdev \( ! -user "$user" -o ! -group "$user" \) -exec chown -h "$user:$user" {} + 2>/dev/null || true
-        fi
-      done
-    else
-      rm -rf "$home"
-    fi
+    prune_cache_disk
   else
-    useradd --create-home --shell /bin/bash "$user"
+    create_slot_user "$user"
+  fi
+  ensure_slot_mount "$user"
+  if [[ -f $etc/keep_cache && -d $home ]]; then
+    # Keep the CI caches; delete everything else.
+    find "$home" -mindepth 1 -maxdepth 1 ! -name _work ! -name toolcache ! -name pnpm-store \
+      -exec rm -rf {} +
+    local d
+    for d in _work toolcache pnpm-store; do
+      # A job may have put a link here; root must not follow it.
+      if [[ -L $home/$d || ( -e $home/$d && ! -d $home/$d ) ]]; then
+        rm -rf "${home:?}/$d"
+      elif [[ -d $home/$d ]]; then
+        # Files a job made as root, for example through Docker, or files left
+        # on a reused cache disk with another UID.
+        find "$home/$d" -xdev \( ! -user "$user" -o ! -group "$user" \) -exec chown -h "$user:$user" {} + 2>/dev/null || true
+      fi
+    done
+  elif mountpoint -q "$home" 2>/dev/null; then
+    find "$home" -mindepth 1 -maxdepth 1 -exec rm -rf {} +
+  else
+    rm -rf "$home"
   fi
   install -d -m 750 -o "$user" -g "$user" "$home"
   cp -RT /etc/skel "$home" 2>/dev/null || true
@@ -185,6 +234,9 @@ clean_stamp() {
 slot_clean() {
   local token dir=$homes/runner$1/actions-runner
   [[ ! -e $lib/slot-$1.used && -f $lib/slot-$1.clean ]] || return 1
+  if [[ -f $etc/cache_disk ]] && ! mountpoint -q "$homes/runner$1" 2>/dev/null; then
+    return 1
+  fi
   # The folder belongs to the slot user: read only a small file of root's
   # there, never a link or a FIFO a job left.
   [[ ! -L $dir && ! -L $dir/.packmule-clean && -f $dir/.packmule-clean && -O $dir/.packmule-clean ]] || return 1
@@ -204,7 +256,7 @@ lock_slot() {
 
 # prepare_slot wipes the user of a slot and unpacks a new runner for it.
 prepare_slot() {
-  local user=$1 home=/home/$1
+  local user=$1 home=$homes/$1
   wipe_user "$user"
   install -d -m 750 -o "$user" -g "$user" "$home/actions-runner" "$home/_work" "$home/toolcache" "$home/pnpm-store"
   runuser -u "$user" -- tar -xzf "$dist/runner.tar.gz" -C "$home/actions-runner" 9>&-
@@ -258,7 +310,7 @@ cmd_slot_start() {
   IFS= read -r jit || true
   [[ $jit =~ ^[A-Za-z0-9+/=]+$ ]] || die "the runner registration on standard input is not valid"
   user=runner$slot
-  home=/home/$user
+  home=$homes/$user
   # The host starts a runner inside its pass and sends no heartbeat meanwhile:
   # do not wait long for a clean, which the host normally waits for itself.
   lock_slot "$slot" 30
@@ -306,7 +358,7 @@ cmd_slot_stop() {
 cmd_slot_log() {
   local slot=${1:-}
   valid_slot "$slot"
-  tail -n "${2:-200}" "/home/runner$slot/runner.log" 2>/dev/null \
+  tail -n "${2:-200}" "$homes/runner$slot/runner.log" 2>/dev/null \
     || tail -n "${2:-200}" "$lib/slot-$slot.last.log" 2>/dev/null \
     || die "slot $slot has no runner log"
 }

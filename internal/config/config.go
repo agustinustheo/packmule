@@ -264,6 +264,12 @@ type RunnerSpec struct {
 	// change these folders for the next job, so use it only for trusted
 	// repositories.
 	KeepCache bool `yaml:"keep_cache"`
+	// CacheDisk is the size of a persistent Lima disk attached to each VM of
+	// the pool (one per VM number). It holds Docker's data root (when docker
+	// is set) and the slot homes (keeping _work, toolcache and pnpm-store
+	// when keep_cache is set) so caches survive base-image updates and VM
+	// replacements. 0 disables it.
+	CacheDisk Size `yaml:"cache_disk"`
 	// AllowPublicRepos lets runners serve public repositories. Anyone can open
 	// a pull request there, so it is off by default.
 	AllowPublicRepos bool `yaml:"allow_public_repos"`
@@ -604,6 +610,7 @@ func (c *Config) Validate() error {
 	}
 
 	seen := map[string]bool{}
+	cachePrefixes := map[string]string{}
 	ports := map[string]string{}
 	for i, p := range c.Pools {
 		where := fmt.Sprintf("pools[%d]", i)
@@ -721,6 +728,27 @@ func (c *Config) Validate() error {
 			}
 			if r.Coordinated && c.Coordinator.URL == "" {
 				add("%s: runner.coordinated requires coordinator.url", where)
+			}
+			if r.CacheDisk > 0 {
+				if r.CacheDisk < 1*GiB {
+					add("%s: runner.cache_disk must be at least 1GiB", where)
+				}
+				if !r.KeepCache && !p.Docker {
+					add("%s: runner.cache_disk needs runner.keep_cache or docker", where)
+				}
+				if r.Recycle == RecycleVM {
+					add("%s: runner.cache_disk keeps caches across VM replacements and cannot be used with runner.recycle vm", where)
+				}
+				if r.AllowPublicRepos {
+					add("%s: runner.cache_disk keeps caches across jobs and cannot be used with runner.allow_public_repos", where)
+				}
+				if p.Name != "" {
+					pfx := CacheDiskPrefix(p.Name)
+					if other, dup := cachePrefixes[pfx]; dup && other != p.Name {
+						add("%s: cache disk prefix %q collides with pool %q", where, pfx, other)
+					}
+					cachePrefixes[pfx] = p.Name
+				}
 			}
 		case KindBuildbox:
 			if p.Runner != nil {
@@ -856,3 +884,15 @@ func ValidRepoName(s string) bool { return repoName.MatchString(s) }
 
 // ValidLabelName reports whether s is a valid GitHub runner label.
 func ValidLabelName(s string) bool { return labelName.MatchString(s) }
+
+// CacheDiskPrefix returns the Lima disk name prefix for a pool's cache disks.
+// Keeping prefixes at most 9 characters ensures "<prefix><n>" (n <= 50) stays
+// within 11 characters so Lima 2.0-2.2's 16-byte ext4 label ("lima-" + name)
+// never truncates and never reformats on reboot.
+func CacheDiskPrefix(pool string) string {
+	if len(pool) <= 8 {
+		return pool + "-"
+	}
+	sum := sha256.Sum256([]byte(pool))
+	return fmt.Sprintf("d-%x-", sum[:3])
+}
