@@ -490,6 +490,8 @@ func TestClosedPortBuildbox(t *testing.T) {
 	if plan := Decide(Input{Pool: buildPool(1, 1, 2), Pinned: true, Verdict: allow, VMs: []VMView{closed, quiet}}); !reflect.DeepEqual(plan.Restart, []string{"packmule-build-1"}) || len(plan.Stop) != 0 {
 		t.Fatalf("box 2 without status: restart box 1, got %+v", plan)
 	}
+	// The same with the numbers swapped: the unreadable box 1 does not take
+	// box 2's place.
 	quiet1, closed2 := quiet, closed
 	quiet1.Name, quiet1.N = "packmule-build-1", 1
 	closed2.Name, closed2.N = "packmule-build-2", 2
