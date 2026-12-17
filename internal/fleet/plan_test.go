@@ -2,6 +2,7 @@ package fleet
 
 import (
 	"reflect"
+	"slices"
 	"testing"
 	"time"
 
@@ -255,11 +256,64 @@ func TestOutdatedIdleVMIsReplaced(t *testing.T) {
 	}
 }
 
-func TestBrokenVMIsDeleted(t *testing.T) {
-	plan := Decide(Input{Pool: buildPool(0, 1, 1), Verdict: allow,
-		VMs: []VMView{{Name: "packmule-build-1", N: 1, Status: lima.StatusBroken}}})
-	if !reflect.DeepEqual(plan.Delete, []string{"packmule-build-1"}) {
-		t.Fatalf("delete = %v", plan.Delete)
+// Lima can report a live VM as Broken for a moment under memory pressure. The
+// agent waits a minute, stops the VM once, and deletes it only when it is
+// still Broken after that.
+func TestBrokenVMIsCheckedStoppedThenDeleted(t *testing.T) {
+	broken := VMView{Name: "packmule-build-1", N: 1, Status: lima.StatusBroken}
+	decide := func(vm VMView) Plan {
+		return Decide(Input{Pool: buildPool(0, 1, 1), Verdict: allow, VMs: []VMView{vm}})
+	}
+	if plan := decide(broken); len(plan.Delete)+len(plan.Stop)+len(plan.Create) != 0 {
+		t.Fatalf("just seen Broken: wait, got %+v", plan)
+	}
+	broken.BrokenFor = brokenAfter
+	if plan := decide(broken); len(plan.Delete) != 0 || !reflect.DeepEqual(plan.Stop, []string{"packmule-build-1"}) {
+		t.Fatalf("Broken for a minute: stop it, got %+v", plan)
+	}
+	broken.BrokenStopped = true
+	if plan := decide(broken); !reflect.DeepEqual(plan.Delete, []string{"packmule-build-1"}) {
+		t.Fatalf("still Broken after a stop: delete it, got %+v", plan)
+	}
+	// While it waits or gets its stop, it counts: no new VM takes its place.
+	wide := buildPool(1, 2, 1)
+	for _, vm := range []VMView{{Name: "packmule-build-1", N: 1, Status: lima.StatusBroken},
+		{Name: "packmule-build-1", N: 1, Status: lima.StatusBroken, BrokenFor: brokenAfter},
+		{Name: "packmule-build-1", N: 1, Status: lima.StatusBroken, BrokenFor: brokenAfter, InFlight: true}} {
+		if plan := Decide(Input{Pool: wide, Verdict: allow, VMs: []VMView{vm}}); len(plan.Create) != 0 {
+			t.Fatalf("a Broken VM that may come back: no new VM, got %+v", plan)
+		}
+		// It does no work, so the healthy idle VM next to it stays.
+		vm.Name = "packmule-ci-1"
+		healthy := runnerVM(2, "idle")
+		healthy.IdleFor = time.Hour
+		if plan := Decide(Input{Pool: runnerPool(1, 2, 1), Verdict: allow, VMs: []VMView{vm, healthy}}); slices.Contains(plan.Stop, healthy.Name) || len(plan.Delete)+len(plan.Create) != 0 {
+			t.Fatalf("a Broken VM must not let the only healthy VM go, got %+v", plan)
+		}
+		// Work that waits needs a healthy VM: the coordinator already counts
+		// the Broken VM's slots as unavailable.
+		coord := runnerPool(0, 2, 1)
+		coord.Runner.Coordinated = true
+		if plan := Decide(Input{Pool: coord, Verdict: allow, Queued: 1, VMs: []VMView{vm}}); !reflect.DeepEqual(plan.Create, []int{2}) {
+			t.Fatalf("a queued reservation next to a Broken VM: start VM 2, got %+v", plan)
+		}
+		// With recycle: vm, the used healthy VM is recycled, not deleted.
+		coord.VMs.Min = 1
+		coord.Runner.Recycle = config.RecycleVM
+		used := runnerVM(2, "used")
+		if plan := Decide(Input{Pool: coord, Verdict: allow, VMs: []VMView{vm, used}}); !reflect.DeepEqual(plan.Recycle, []string{used.Name}) || len(plan.Delete) != 0 {
+			t.Fatalf("recycle: vm beside a Broken VM: recycle the used VM, got %+v", plan)
+		}
+	}
+	// A busy host with recycle: vm deletes idle VMs, but still gives a Broken
+	// VM its stop first.
+	pool := runnerPool(0, 2, 1)
+	pool.Runner.Recycle = config.RecycleVM
+	vm := VMView{Name: "packmule-ci-1", N: 1, Status: lima.StatusBroken, BrokenFor: brokenAfter}
+	plan := Decide(Input{Pool: pool, Verdict: hostload.Verdict{Reason: "memory pressure is critical"}, StopWhenBusy: true,
+		VMs: []VMView{vm, runnerVM(2, "empty")}})
+	if !reflect.DeepEqual(plan.Stop, []string{"packmule-ci-1"}) || !reflect.DeepEqual(plan.Delete, []string{"packmule-ci-2"}) {
+		t.Fatalf("busy host with recycle: vm: stop the Broken VM, delete the idle one; got %+v", plan)
 	}
 }
 
@@ -268,5 +322,58 @@ func TestUnreachableVMIsLeftAlone(t *testing.T) {
 	plan := Decide(Input{Pool: runnerPool(0, 1, 1), Pinned: true, Verdict: allow, VMs: []VMView{vm}})
 	if !plan.Empty() {
 		t.Fatalf("a VM that did not answer may run a job; nothing may happen to it: %+v", plan)
+	}
+}
+
+// While the owner uses the host, a runner pool with slots_when_active fills
+// only the first slots of each VM and removes idle runners above them. Jobs
+// that run go on.
+func TestRunnerSlotsWhenActive(t *testing.T) {
+	pool := runnerPool(1, 1, 4)
+	pool.SlotsWhenActive = 2
+	vm := runnerVM(1, "empty", "idle", "idle", "busy")
+	vm.Guest.SlotStates[1].RunnerID = 6
+	vm.Guest.SlotStates[2].RunnerID = 7
+	vm.Guest.SlotStates[3].RunnerID = 8
+	active := poolVerdict(&pool, hostload.Verdict{Reason: "someone used this machine", UserActive: true})
+	if !active.Allow {
+		t.Fatalf("owner activity alone must not stop a pool with slots_when_active: %+v", active)
+	}
+	plan := Decide(Input{Pool: pool, Verdict: active, StopWhenBusy: true, VMs: []VMView{vm}})
+	one := []SlotRef{{VM: vm.Name, Slot: 1}}
+	if !reflect.DeepEqual(plan.Fill, one) || !reflect.DeepEqual(plan.Drain, []SlotRef{{VM: vm.Name, Slot: 3}}) || len(plan.Stop) != 0 {
+		t.Fatalf("owner active: fill slot 1, drain idle slot 3, stop nothing; got %+v", plan)
+	}
+	plan = Decide(Input{Pool: pool, Verdict: allow, VMs: []VMView{vm}})
+	if !reflect.DeepEqual(plan.Fill, one) || len(plan.Drain) != 0 {
+		t.Fatalf("owner away: all slots, got %+v", plan)
+	}
+	if v := poolVerdict(&pool, hostload.Verdict{Reason: "memory pressure is critical"}); v.Allow {
+		t.Fatal("memory pressure must still stop the pool")
+	}
+	// Jobs wait and the first VM has its 2 jobs: a second VM starts, as the
+	// coordinator counts vms.max x slots_when_active slots.
+	coord := pool
+	coord.VMs.Max = 2
+	coord.Runner.Coordinated = true
+	full := runnerVM(1, "busy", "busy", "empty", "empty")
+	if plan := Decide(Input{Pool: coord, Verdict: active, Queued: 1, VMs: []VMView{full}}); !reflect.DeepEqual(plan.Create, []int{2}) {
+		t.Fatalf("owner active, 2 of 2 slots busy, 1 waiting: start VM 2, got %+v", plan)
+	}
+	// Jobs from before run in slots 3 and 4; slots 1 and 2 are free. They
+	// take the waiting job: no new VM.
+	upper := runnerVM(1, "empty", "empty", "busy", "busy")
+	upper.Reserved, upper.ReservedAbove = 2, 2
+	for _, p := range []config.Pool{coord, func() config.Pool {
+		p := pool
+		p.VMs.Max = 2
+		r := *p.Runner
+		r.Coordinated = false
+		p.Runner = &r
+		return p
+	}()} {
+		if plan := Decide(Input{Pool: p, Verdict: active, Queued: 1, VMs: []VMView{upper}}); len(plan.Create) != 0 {
+			t.Fatalf("coordinated=%v: jobs above the limit must not start a VM, got %+v", p.Runner.Coordinated, plan)
+		}
 	}
 }

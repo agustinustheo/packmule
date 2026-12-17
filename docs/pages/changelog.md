@@ -8,16 +8,18 @@ User-visible changes in each packmule release, newest first.
 
 ## Unreleased (main)
 
-- **Immediate build box slot lock release.** Fixed a watcher race in `packmule-worker` that could leave `sleep 10` holding the slot and worktree locks for 10 seconds after a job finished. Consecutive `packmule run` jobs now reuse the slot and worktree immediately.
-- **Faster `packmule run`.** Reuse one SSH connection (`ControlMaster`) across mirror init, `git push`, and job execution; skip submodule scans when `.gitmodules` is absent; combine local Git rev-parse lookups; and move mirror `git gc --auto` and worktree pruning into post-job cleanup.
-- **Lower agent pass overhead.** Probe running VMs concurrently, cache pinned build box host keys and Linux CPU snapshots between passes (avoiding a 1-second sleep on every pass), run macOS host-load checks concurrently with `top`, scan runner processes in one `ps` call in the guest, and wait two minutes before checking for stuck Lima start probes.
-- **Faster `packmule destroy` and read-only lock checks.** Reuse the already-listed Lima instances during `packmule destroy` instead of listing per VM, and check `agent.lock` read-only in status and doctor commands without creating or rewriting the lock file.
-- **`runner.keep_cache`.** Keep the `_work` folder, the tool cache and the pnpm store of each runner slot between jobs, so CI does not download them again. Everything else in the slot user's home is still deleted. Use it only for trusted repositories. Runner slots now also set `npm_config_store_dir` to the slot's `pnpm-store`.
-- **`stop_vms_when_busy` grace.** When only the owner uses the host, idle VMs stop after 5 minutes of use, not at once. Low memory or high CPU still stop them at once.
-- **AirDrop delay.** With `awdl_off_while_busy`, `awdl0` goes on again only after no job has run for 2 minutes, so it does not flap between short jobs.
-- **Linux memory pressure.** On Linux, the memory PSI (`/proc/pressure/memory`) now counts like the macOS pressure level: `some avg10` above 10% is a warning and above 30% is critical, and the host takes no new work.
-
-- **macOS display-awake activity.** When `host.idle_seconds` is set on macOS, an app that keeps the display awake (such as a video or a call) now counts as owner activity. The host takes no new work while it is active, and the idle timer starts again when it stops.
+- **`runner.keep_cache`.** Keep the job work folder (`_work`), the tool cache and the pnpm store of each runner slot between jobs, so CI does not download them again. Everything else in the slot user's home is still deleted. Use it only for trusted repositories. With it, runner slots also set `npm_config_store_dir` to the slot's pnpm store. packmule deletes a link in place of a kept folder and gives files that a job made as root back to the slot user.
+- **`slots_when_active` for runner pools.** A runner pool, coordinated or not, can keep taking jobs on fewer slots per VM while the owner uses the host, instead of stopping completely. New jobs go only to the first `slots_when_active` slots of each VM, idle runners above them are removed, and jobs already running finish.
+- **`stop_vms_when_busy` grace.** When only the owner uses the host, idle VMs stop after 5 minutes of use, not at once. One key press is not 5 minutes of use. Low memory or high CPU still stop them at once.
+- **AirDrop delay.** With `awdl_off_while_busy`, `awdl0` goes on again only after no job has run for 2 minutes, so it does not flap between short jobs. Turning the option off turns `awdl0` on again.
+- **macOS display-awake activity.** When `host.idle_seconds` is set on macOS, an app that keeps the display awake (such as a video or a call) counts as owner activity. The host takes no new work while it is active, and the idle time starts again when it stops.
+- **Linux memory pressure.** On Linux, the memory PSI (`/proc/pressure/memory`) counts like the macOS pressure level: `some avg10` above 10% is a warning and above 30% is critical, and the host takes no new work.
+- **Broken VMs.** When Lima reports a VM as Broken, the agent checks again after a minute, then stops the VM so its next start uses its own disk. It deletes the VM only when it is Broken again before it has worked. Before the delete, it saves the VM's Lima logs in the `broken/` folder of the fleet's state directory (`packmule doctor` prints it), keeping the last 5. `packmule up` and `packmule scale` act on a Broken VM at once.
+- **Back-to-back `packmule run` jobs.** A job no longer holds its slot and worktree for 10 seconds after it ends, so the next job starts at once.
+- **Faster `packmule run`.** One SSH connection for the whole run, fewer Git calls, and the mirror's `git gc` after the job.
+- **Lower agent overhead.** The agent checks running VMs in parallel, keeps pinned host keys between passes, and on Linux measures CPU over the time since the last pass instead of waiting 1 second each pass.
+- **Fixes in `packmule run`.** A failed checkout in the build box now stops with exit 78 instead of running the command on the files of the last job. A cancelled job stops all its processes before its slot is free again. A job that waits for a slot stops with exit 77 when the host pauses the build box.
+- **Docs for each version.** docs.packmule.run has a version selector, frozen docs for v0.1, v0.2 and v0.3, and this changelog.
 
 ## v0.3.1
 

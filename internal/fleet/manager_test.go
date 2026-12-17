@@ -37,6 +37,8 @@ type fakeVM struct {
 	nslots   int
 	scripts  bool
 	jobs     int
+	// mute makes the guest not answer, as during a boot.
+	mute bool
 }
 
 type fakeLima struct {
@@ -104,10 +106,16 @@ func (f *fakeLima) Start(ctx context.Context, name string) error {
 	return nil
 }
 
-func (f *fakeLima) Stop(ctx context.Context, name string) error {
+func (f *fakeLima) Stop(ctx context.Context, name string) error { return f.stop("stop", name) }
+
+func (f *fakeLima) ForceStop(ctx context.Context, name string) error {
+	return f.stop("forcestop", name)
+}
+
+func (f *fakeLima) stop(verb, name string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.record("stop " + name)
+	f.record(verb + " " + name)
 	vm := f.vms[name]
 	vm.inst.Status = lima.StatusStopped
 	for _, s := range vm.slots {
@@ -124,6 +132,13 @@ func (f *fakeLima) Delete(ctx context.Context, name string) error {
 	return nil
 }
 
+func (f *fakeLima) SaveLogs(name string) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.record("savelogs " + name)
+	return "", nil
+}
+
 func (f *fakeLima) Version(ctx context.Context) (string, error) { return "2.3.1", nil }
 
 func (f *fakeLima) TrustHostKey(name, pub string, pin bool) error {
@@ -137,7 +152,7 @@ func (f *fakeLima) Shell(ctx context.Context, name string, stdin io.Reader, args
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	vm, ok := f.vms[name]
-	if !ok || vm.inst.Status != lima.StatusRunning {
+	if !ok || vm.inst.Status != lima.StatusRunning || vm.mute {
 		return nil, fmt.Errorf("%s is not running", name)
 	}
 	cmd := strings.Join(args, " ")
@@ -580,11 +595,125 @@ pools:
 	if fmt.Sprint(calls) != "[false true false true]" {
 		t.Fatalf("RestoreAWDL must turn awdl0 on again when the agent stops: %v", calls)
 	}
+	pass(t, m)
+	m.Cfg.Host.AWDLOffWhileBusy = false
+	pass(t, m)
+	if fmt.Sprint(calls) != "[false true false true false true]" {
+		t.Fatalf("awdl_off_while_busy turned off during a job: awdl0 must go on again, got %v", calls)
+	}
+	m.Cfg.Host.AWDLOffWhileBusy = true
 	fail = true
 	pass(t, m)
 	pass(t, m)
 	if n := strings.Count(logs.String(), "cannot turn AirDrop"); n != 1 {
 		t.Fatalf("a missing sudoers rule must be logged once, got %d\n%s", n, logs)
+	}
+}
+
+func TestManagerBrokenVM(t *testing.T) {
+	m, fl, _, logs := newManager(t, `
+host: {name: host1}
+pools:
+  - name: build
+    kind: buildbox
+    vms: {min: 1, max: 1}
+`)
+	now := time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC)
+	m.Now = func() time.Time { return now }
+	pass(t, m)
+	name := "packmule-build-1"
+	acts := func() string {
+		var out []string
+		for _, c := range fl.calls {
+			if f := strings.Fields(c); f[0] == "forcestop" || f[0] == "start" || f[0] == "savelogs" || f[0] == "delete" || f[0] == "clone" {
+				out = append(out, c)
+			}
+		}
+		return strings.Join(out, ",")
+	}
+	fl.vms[name].inst.Status = lima.StatusBroken
+	fl.calls = nil
+	pass(t, m)
+	now = now.Add(30 * time.Second)
+	pass(t, m)
+	if got := acts(); got != "" {
+		t.Fatalf("Broken for 30s: nothing may happen yet, got %v\n%s", got, logs)
+	}
+	// It recovers after a stop and a start from its own disk.
+	now = now.Add(30 * time.Second)
+	pass(t, m)
+	pass(t, m)
+	if got := acts(); got != "forcestop "+name+",start "+name {
+		t.Fatalf("Broken for a minute: stop and start it, got %v\n%s", got, logs)
+	}
+	// Broken again after it ran: it gets one more stop.
+	pass(t, m)
+	fl.calls = nil
+	fl.vms[name].inst.Status = lima.StatusBroken
+	pass(t, m)
+	now = now.Add(time.Minute)
+	fl.failStart[name] = true
+	pass(t, m)
+	pass(t, m)
+	// The start failed; Lima reports it as Broken again.
+	fl.vms[name].inst.Status = lima.StatusBroken
+	pass(t, m)
+	now = now.Add(time.Minute)
+	pass(t, m)
+	if got := acts(); !strings.HasPrefix(got, "forcestop "+name+",start "+name+",savelogs "+name+",delete "+name) {
+		t.Fatalf("still Broken after a stop: save the logs and delete it, got %v\n%s", got, logs)
+	}
+}
+
+// Lima can report Running before a restarted VM works. Only a guest that
+// answers clears the one stop a Broken VM gets, so a VM that breaks on every
+// boot is deleted.
+func TestManagerBrokenVMThatNeverRecovers(t *testing.T) {
+	m, fl, _, logs := newManager(t, `
+host: {name: host1}
+pools:
+  - name: build
+    kind: buildbox
+    vms: {min: 1, max: 1}
+`)
+	now := time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC)
+	m.Now = func() time.Time { return now }
+	pass(t, m)
+	name := "packmule-build-1"
+	vm := fl.vms[name]
+	vm.inst.Status = lima.StatusBroken
+	pass(t, m)
+	now = now.Add(time.Minute)
+	vm.mute = true
+	pass(t, m) // stop
+	pass(t, m) // start
+	pass(t, m) // Lima says Running, the guest does not answer
+	vm.inst.Status = lima.StatusBroken
+	fl.calls = nil
+	pass(t, m)
+	now = now.Add(time.Minute)
+	pass(t, m)
+	if got := strings.Join(fl.calls, ","); !strings.Contains(got, "savelogs "+name+",delete "+name) {
+		t.Fatalf("Broken again without having worked: delete it, got %v\n%s", got, logs)
+	}
+}
+
+// packmule up has no agent to remember a Broken VM: it acts at once.
+func TestForegroundActsOnBrokenVMAtOnce(t *testing.T) {
+	m, fl, _, logs := newManager(t, `
+host: {name: host1}
+pools:
+  - name: build
+    kind: buildbox
+    vms: {min: 1, max: 1}
+`)
+	pass(t, m)
+	m.Foreground = true
+	fl.vms["packmule-build-1"].inst.Status = lima.StatusBroken
+	fl.calls = nil
+	pass(t, m)
+	if got := strings.Join(fl.calls, ","); !strings.HasPrefix(got, "forcestop packmule-build-1") {
+		t.Fatalf("foreground: stop the Broken VM at once, got %v\n%s", got, logs)
 	}
 }
 
@@ -692,6 +821,45 @@ pools:
 	pass(t, m)
 	if vm.inst.Status == lima.StatusRunning {
 		t.Fatalf("low memory: the idle VM must stop at once\n%s", logs)
+	}
+}
+
+// One key press keeps the host busy for idle_seconds, but it is not 5 minutes
+// of use: stop_vms_when_busy keeps the idle VMs running.
+func TestManagerStopWhenBusyShortVisit(t *testing.T) {
+	m, fl, _, logs := newManager(t, `
+host: {name: host1, stop_vms_when_busy: true}
+pools:
+  - name: build
+    kind: buildbox
+    vms: {min: 1, max: 1}
+`)
+	m.Cfg.Host.IdleSeconds = 600
+	now := time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC)
+	m.Now = func() time.Time { return now }
+	load := hostload.Load{CPUPercent: 5, MemAvailable: int64(32 * config.GiB), UserIdle: time.Hour, IdleKnown: true}
+	m.Sampler = fixedLoad{load}
+	pass(t, m)
+	vm := fl.vms["packmule-build-1"]
+	touch := now
+	for i := 0; i < 9; i++ {
+		load.UserIdle = now.Sub(touch) + time.Second
+		m.Sampler = fixedLoad{load}
+		if v := m.verdict(context.Background(), nil); v.Allow || !v.UserActive {
+			t.Fatalf("%v after the key press the host must refuse work: %+v", now.Sub(touch), v)
+		}
+		pass(t, m)
+		if vm.inst.Status != lima.StatusRunning {
+			t.Fatalf("%v after one key press: the idle VM must keep running\n%s", now.Sub(touch), logs)
+		}
+		now = now.Add(time.Minute)
+	}
+	// The owner comes back: the activity now spans more than 5 minutes.
+	load.UserIdle = time.Second
+	m.Sampler = fixedLoad{load}
+	pass(t, m)
+	if vm.inst.Status == lima.StatusRunning {
+		t.Fatalf("activity 9 minutes apart: the idle VM must stop\n%s", logs)
 	}
 }
 

@@ -45,8 +45,13 @@ go install github.com/agustinustheo/packmule/cmd/packmule@latest
 packmule init        # write ~/.config/packmule/packmule.yaml
 packmule doctor      # check Lima, keys, ports and GitHub access
 packmule up          # build the base image and start the VMs
+cd ~/your-repo       # packmule run sends a snapshot of this Git checkout
 packmule run -- hostname
 ```
+
+On a Mac, `packmule init` sets `host.idle_seconds: 600`, so `packmule up`
+starts no VM while you use the Mac. To try it now, set `idle_seconds: 0` in
+the config first ([details](https://docs.packmule.run/first-build-box)).
 
 ## Learn more
 
@@ -78,7 +83,7 @@ into each VM and updates them when they change.
 
 The docs pages are Markdown in `docs/pages`. The homepage is
 `site/home/index.html`. To build and deploy both sites to Cloudflare, run
-`npm install` and `npm run deploy` in `site/`, logged in with `cf auth login`.
+`npm ci` and `npm run deploy` in `site/`, logged in with `cf auth login`.
 
 ## License
 

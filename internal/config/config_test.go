@@ -188,3 +188,28 @@ pools:
 		}
 	}
 }
+
+func TestSlotsWhenActiveForRunnerPools(t *testing.T) {
+	cfg, err := Parse([]byte(`
+pools:
+  - name: ci
+    kind: runner
+    slots: 4
+    slots_when_active: 2
+    runner: {repo: acme/app}
+`))
+	if err != nil || cfg.Pools[0].SlotsWhenActive != 2 {
+		t.Fatalf("a runner pool takes slots_when_active: %v", err)
+	}
+	_, err = Parse([]byte(`
+pools:
+  - name: ci
+    kind: runner
+    slots: 2
+    slots_when_active: 3
+    runner: {repo: acme/app}
+`))
+	if err == nil || !strings.Contains(err.Error(), "slots_when_active must be between 0 and slots") {
+		t.Fatalf("slots_when_active above slots: %v", err)
+	}
+}

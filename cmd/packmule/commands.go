@@ -33,7 +33,7 @@ func (a *app) converge(ctx context.Context, cfg *config.Config, st *state.Store,
 		limaLog = a.stderr
 	}
 	m := a.manager(cfg, st, a.logger(), limaLog)
-	m.Wait = true
+	m.Wait, m.Foreground = true, true
 	for i := 0; i < 8; i++ {
 		res, err := m.Pass(ctx)
 		if err != nil {
@@ -529,6 +529,10 @@ func (a *app) cmdDestroy(ctx context.Context, args []string) (int, error) {
 		if answer != "yes" {
 			fmt.Fprintln(a.stdout, "Nothing was deleted.")
 			return 1, nil
+		}
+		// A VM may have started while the prompt waited: check it again.
+		if insts, err = lc.List(ctx); err != nil {
+			return 1, err
 		}
 	}
 	m := a.manager(cfg, st, a.logger(), io.Discard)

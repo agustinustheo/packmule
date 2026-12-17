@@ -131,9 +131,9 @@ type Pool struct {
 	VMs  VMRange `yaml:"vms"`
 	// Slots is the number of jobs one VM runs at the same time.
 	Slots int `yaml:"slots"`
-	// SlotsWhenActive lets a buildbox pool keep taking jobs while the owner
-	// uses the host (see host.idle_seconds), with at most this many jobs per
-	// VM. 0, the default, takes no new jobs then.
+	// SlotsWhenActive lets a pool keep taking jobs while the owner uses the
+	// host (see host.idle_seconds), with at most this many jobs per VM. 0, the
+	// default, takes no new jobs then.
 	SlotsWhenActive int  `yaml:"slots_when_active"`
 	CPUs            int  `yaml:"cpus"`
 	Memory          Size `yaml:"memory"`
@@ -532,9 +532,6 @@ func (c *Config) Validate() error {
 		}
 		if p.SlotsWhenActive < 0 || p.SlotsWhenActive > p.Slots {
 			add("%s: slots_when_active must be between 0 and slots", where)
-		}
-		if p.SlotsWhenActive > 0 && p.Kind != KindBuildbox {
-			add("%s: slots_when_active works only for buildbox pools", where)
 		}
 		if p.CPUs < 1 {
 			add("%s: cpus must be at least 1", where)

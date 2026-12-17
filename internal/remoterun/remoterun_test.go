@@ -3,10 +3,13 @@ package remoterun
 import (
 	"bytes"
 	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -589,4 +592,88 @@ func TestRunStagedFromHookInWorktree(t *testing.T) {
 	if err != nil || code != 0 || strings.TrimSpace(out) != "new in submodule" {
 		t.Fatalf("%d %v %q\n%s", code, err, out, e)
 	}
+}
+
+// A failed checkout must not run the command on the files of the last job.
+func TestRunCheckoutFailureRunsNothing(t *testing.T) {
+	sshPath := setupFakeBox(t)
+	repo := newRepo(t)
+	code, out, e, err := runOn(t, sshPath, repo, "pwd")
+	if err != nil || code != 0 {
+		t.Fatalf("first run: %d %v %s", code, err, e)
+	}
+	lane := strings.TrimSpace(out)
+	write(t, filepath.Join(lane, ".git", "index.lock"), "")
+	code, out, _, err = runOn(t, sshPath, repo, "echo", "RAN")
+	if code != codeCheckout || !errors.Is(err, ErrNothingRan) || strings.Contains(out, "RAN") {
+		t.Fatalf("checkout failed: want exit %d and nothing run, got %d %v %q", codeCheckout, code, err, out)
+	}
+}
+
+// When the client goes away, sshd only closes the worker's input. The worker
+// must stop every process of the job, also one that outlives the first
+// process and ignores TERM.
+func TestRunCancelStopsTheWholeJob(t *testing.T) {
+	sshPath := setupFakeBox(t)
+	b, err := os.ReadFile(sshPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Like sshd: when the ssh client dies, the worker's input closes, and the
+	// worker goes on.
+	write(t, sshPath, strings.Replace(string(b), `exec bash -c "$cmd"`, `case $cmd in
+*"$FAKE_WORKER"*)
+  fifo=$(mktemp -u)
+  mkfifo "$fifo"
+  bash -c "$cmd" < "$fifo" &
+  exec 5> "$fifo"
+  rm -f "$fifo"
+  while IFS= read -r line; do printf '%s\n' "$line" >&5; done
+  exec 5>&-
+  wait $!
+  ;;
+*) exec bash -c "$cmd" ;;
+esac`, 1))
+	repo := newRepo(t)
+	pidFile := filepath.Join(t.TempDir(), "pid")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() {
+		for {
+			if b, _ := os.ReadFile(pidFile); len(b) > 0 && b[len(b)-1] == '\n' {
+				cancel()
+				return
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+	}()
+	// The process does not hold the job's output, so the client does not wait for it.
+	job := `sh -c 'trap "" TERM HUP; echo $$ > ` + pidFile + `; exec sleep 60 < /dev/null > /dev/null 2>&1' & wait`
+	var stdout, stderr bytes.Buffer
+	Run(ctx, Options{
+		Targets:    []Target{{Name: "fake", Host: "box", Port: 22, User: "builder", Key: "/dev/null", HostKey: "ssh-ed25519 AAAA"}},
+		Fallback:   "fail",
+		Timeout:    5 * time.Second,
+		ClientID:   "0123456789abcdef0123456789abcdef",
+		Command:    []string{"bash", "-c", job},
+		Dir:        repo,
+		Stdout:     &stdout,
+		Stderr:     &stderr,
+		SSH:        sshPath,
+		RetryEvery: time.Second,
+	})
+	b, _ = os.ReadFile(pidFile)
+	pid, err := strconv.Atoi(strings.TrimSpace(string(b)))
+	if err != nil {
+		t.Fatalf("the job did not start: %v\n%s", err, stderr.String())
+	}
+	defer syscall.Kill(pid, syscall.SIGKILL)
+	for deadline := time.Now().Add(15 * time.Second); time.Now().Before(deadline); time.Sleep(100 * time.Millisecond) {
+		// A zombie waits for init to reap it; it runs no more.
+		stat, _ := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/stat")
+		if syscall.Kill(pid, 0) != nil || strings.Contains(string(stat), ") Z ") {
+			return
+		}
+	}
+	t.Fatalf("a process of the cancelled job still runs 15s later")
 }

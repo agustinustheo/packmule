@@ -12,8 +12,10 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/agustinustheo/packmule/internal/state"
 	"github.com/agustinustheo/packmule/internal/vmspec"
@@ -57,7 +59,12 @@ type Driver interface {
 	Clone(ctx context.Context, from, to string, sets []string) error
 	Start(ctx context.Context, name string) error
 	Stop(ctx context.Context, name string) error
+	// ForceStop stops the VM's processes, also when Lima reports it as Broken.
+	ForceStop(ctx context.Context, name string) error
 	Delete(ctx context.Context, name string) error
+	// SaveLogs copies Lima's logs of the VM into the state directory and
+	// returns the folder, or "" when there is nothing to save.
+	SaveLogs(name string) (string, error)
 	// Shell runs a command in the VM as the default Lima user and returns
 	// its standard output.
 	Shell(ctx context.Context, name string, stdin io.Reader, args ...string) ([]byte, error)
@@ -253,6 +260,66 @@ func StartLock(name string) string { return "start-" + name }
 // Stop shuts the instance down.
 func (l *Limactl) Stop(ctx context.Context, name string) error {
 	return l.run(ctx, "stopping VM "+name, "stop", "--tty=false", name)
+}
+
+// ForceStop stops the instance's processes without a clean shutdown.
+func (l *Limactl) ForceStop(ctx context.Context, name string) error {
+	return l.run(ctx, "stopping VM "+name+" with --force", "stop", "--tty=false", "--force", name)
+}
+
+// keepLogs is how many folders of saved logs SaveLogs keeps.
+const keepLogs = 5
+
+// SaveLogs copies lima.yaml and the host agent and serial logs of the VM to
+// <state_dir>/broken/<vm>-<time>, and keeps the newest keepLogs folders.
+func (l *Limactl) SaveLogs(name string) (string, error) {
+	if l.StateDir == "" || l.Home == "" {
+		return "", nil
+	}
+	src := filepath.Join(l.Home, name)
+	files, _ := filepath.Glob(filepath.Join(src, "serial*.log"))
+	files = append(files, filepath.Join(src, "lima.yaml"), filepath.Join(src, "ha.stderr.log"), filepath.Join(src, "ha.stdout.log"))
+	root := filepath.Join(l.StateDir, "broken")
+	dst := filepath.Join(root, name+"-"+time.Now().UTC().Format("20060102T150405Z"))
+	saved := 0
+	for _, f := range files {
+		in, err := os.Open(f)
+		if err != nil {
+			continue
+		}
+		err = os.MkdirAll(dst, 0o700)
+		var out *os.File
+		if err == nil {
+			out, err = os.OpenFile(filepath.Join(dst, filepath.Base(f)), os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+		}
+		if err == nil {
+			_, err = io.Copy(out, in)
+			if cerr := out.Close(); err == nil {
+				err = cerr
+			}
+		}
+		in.Close()
+		if err != nil {
+			return "", err
+		}
+		saved++
+	}
+	if saved == 0 {
+		return "", nil
+	}
+	// The names sort by time within a VM; sort all by modification time.
+	entries, err := os.ReadDir(root)
+	if err == nil && len(entries) > keepLogs {
+		sort.Slice(entries, func(i, j int) bool {
+			a, _ := entries[i].Info()
+			b, _ := entries[j].Info()
+			return a != nil && b != nil && a.ModTime().After(b.ModTime())
+		})
+		for _, e := range entries[keepLogs:] {
+			os.RemoveAll(filepath.Join(root, e.Name()))
+		}
+	}
+	return dst, nil
 }
 
 // Delete removes the instance and its disk, stopping it first.

@@ -98,7 +98,10 @@ func (m *Manager) Status(ctx context.Context) (*Report, error) {
 			if v.Status == lima.StatusRunning {
 				pr.Running++
 				// The guest's slots, because slots_when_active can lower them.
-				if v.Guest != nil && v.Guest.Slots > 0 {
+				// A runner guest keeps all slots, so its pool's limit counts.
+				if pool.Kind == config.KindRunner {
+					pr.Capacity += activeSlots(&pool, poolVerdict(&pool, rep.Verdict))
+				} else if v.Guest != nil && v.Guest.Slots > 0 {
 					pr.Capacity += v.Guest.Slots
 				} else {
 					pr.Capacity += pool.Slots

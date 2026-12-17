@@ -27,6 +27,8 @@ type coordPoolState struct {
 	views       []VMView
 	runnerBlock string
 	baseValid   bool
+	// verdict is the host verdict for this pool (see poolVerdict).
+	verdict hostload.Verdict
 }
 
 type localReservation struct {
@@ -135,7 +137,8 @@ func (m *Manager) passCoordinatedPools(ctx context.Context, inputs []coordPoolIn
 	// Phase A: observe VMs, run maintenance, and reconcile existing local reservations.
 	for _, in := range inputs {
 		pool := in.pool
-		spec, views, block, err := m.observeAndMaintain(ctx, &pool, insts, verdict)
+		pv := poolVerdict(&pool, verdict)
+		spec, views, block, err := m.observeAndMaintain(ctx, &pool, insts, pv)
 		if err != nil {
 			m.Log.Printf("pool %s: %v", pool.Name, err)
 			continue
@@ -148,6 +151,7 @@ func (m *Manager) passCoordinatedPools(ctx context.Context, inputs []coordPoolIn
 			views:       views,
 			runnerBlock: block,
 			baseValid:   m.baseValid(pool.Name, spec, base),
+			verdict:     pv,
 		}
 		states = append(states, cs)
 		byPool[pool.Name] = cs
@@ -159,7 +163,7 @@ func (m *Manager) passCoordinatedPools(ctx context.Context, inputs []coordPoolIn
 
 	// Phase B: heartbeat with coordinator to deliver status updates and pull new/cancelled work.
 	if m.Coordinator != nil {
-		if resp, err := m.sendHeartbeat(ctx, states, verdict); err != nil {
+		if resp, err := m.sendHeartbeat(ctx, states); err != nil {
 			m.Log.Printf("coordinator heartbeat failed: %v", err)
 			// Never provision a cached request without reconfirming its lease.
 			for _, cs := range states {
@@ -175,10 +179,10 @@ func (m *Manager) passCoordinatedPools(ctx context.Context, inputs []coordPoolIn
 	// Phase C: execute cancellations, scale via Decide, and start JIT runners for pending reservations.
 	for _, cs := range states {
 		m.processPoolCancellations(ctx, cs)
-		m.validatePendingReservations(cs, verdict)
+		m.validatePendingReservations(cs, cs.verdict)
 		m.applyReservedViews(cs)
 
-		plan := m.planAndApply(ctx, &cs.pool, cs.pinned, cs.views, m.pendingCount(cs.pool.Name), verdict, cs.runnerBlock)
+		plan := m.planAndApply(ctx, &cs.pool, cs.pinned, cs.views, m.pendingCount(cs.pool.Name), cs.verdict, cs.runnerBlock)
 		res.Plans[cs.pool.Name] = plan
 
 		acted := map[string]bool{}
@@ -196,7 +200,7 @@ func (m *Manager) passCoordinatedPools(ctx context.Context, inputs []coordPoolIn
 				cs.views[i].InFlight = true
 			}
 		}
-		startedAny := m.provisionPendingReservations(ctx, cs, acted, plan, verdict)
+		startedAny := m.provisionPendingReservations(ctx, cs, acted, plan, cs.verdict)
 		if startedAny {
 			// Check GitHub once immediately in case a runner came online quickly.
 			m.checkProvisioningOnline(ctx, cs)
@@ -204,11 +208,11 @@ func (m *Manager) passCoordinatedPools(ctx context.Context, inputs []coordPoolIn
 	}
 
 	// Update cached pool reports for lightweight HeartbeatOnly ticks.
-	m.cachePoolReports(states, verdict)
+	m.cachePoolReports(states)
 
 	// Phase D: send immediate follow-up heartbeat if any reservation changed state during this pass.
 	if m.Coordinator != nil && m.hasPendingReports() {
-		if resp, err := m.sendHeartbeat(ctx, states, verdict); err != nil {
+		if resp, err := m.sendHeartbeat(ctx, states); err != nil {
 			m.Log.Printf("coordinator follow-up heartbeat failed: %v", err)
 		} else {
 			before := m.countPendingOrCancel()
@@ -388,8 +392,10 @@ func (m *Manager) checkProvisioningOnline(ctx context.Context, cs *coordPoolStat
 	}
 }
 
-func (m *Manager) buildPoolReport(cs *coordPoolState, verdict hostload.Verdict, includeUpdates bool) (coordinator.PoolReport, []string) {
+func (m *Manager) buildPoolReport(cs *coordPoolState, includeUpdates bool) (coordinator.PoolReport, []string) {
 	pool := cs.pool
+	verdict := cs.verdict
+	limit := activeSlots(&pool, verdict)
 	recycleVM := pool.Runner != nil && pool.Runner.Recycle == config.RecycleVM
 	boundSlot := map[string]bool{}
 	runningSlot := map[string]bool{}
@@ -439,12 +445,12 @@ func (m *Manager) buildPoolReport(cs *coordPoolState, verdict hostload.Verdict, 
 			inFlightVMs++
 			existingUsableVMs++
 		case vm.Status == lima.StatusBroken:
-			unavailableSlots += pool.Slots
+			unavailableSlots += limit
 		case vm.Status == lima.StatusRunning:
 			runningVMs++
 			existingUsableVMs++
 			if vm.Guest == nil {
-				unavailableSlots += pool.Slots
+				unavailableSlots += limit
 				continue
 			}
 			if !vm.Guest.Ready {
@@ -454,6 +460,13 @@ func (m *Manager) buildPoolReport(cs *coordPoolState, verdict hostload.Verdict, 
 			for slot := 1; slot <= pool.Slots; slot++ {
 				s, _ := vm.Guest.Slot(slot)
 				bound := boundSlot[slotKey(vm.Name, slot)]
+				if slot > limit {
+					// Above slots_when_active, a job that still runs
+					// finishes outside the reported slots. A reservation
+					// bound here that has not started yet still counts in
+					// the coordinator's held count until it starts.
+					continue
+				}
 				switch {
 				case s.Worker || runningSlot[slotKey(vm.Name, slot)]:
 					busySlots++
@@ -481,7 +494,7 @@ func (m *Manager) buildPoolReport(cs *coordPoolState, verdict hostload.Verdict, 
 
 	if !cs.baseValid && m.baseInBackoff(pool.Name) {
 		if uncreatable := pool.VMs.Max - existingUsableVMs; uncreatable > 0 {
-			unavailableSlots += uncreatable * pool.Slots
+			unavailableSlots += uncreatable * limit
 		}
 	}
 
@@ -504,7 +517,7 @@ func (m *Manager) buildPoolReport(cs *coordPoolState, verdict hostload.Verdict, 
 		AcceptingWork:    accepting,
 		Reason:           reason,
 		MaxVMs:           pool.VMs.Max,
-		SlotsPerVM:       pool.Slots,
+		SlotsPerVM:       limit,
 		RunningVMs:       runningVMs,
 		InFlightVMs:      inFlightVMs,
 		WarmIdleSlots:    warmIdleSlots,
@@ -515,11 +528,11 @@ func (m *Manager) buildPoolReport(cs *coordPoolState, verdict hostload.Verdict, 
 	}, sentIDs
 }
 
-func (m *Manager) sendHeartbeat(ctx context.Context, states []*coordPoolState, verdict hostload.Verdict) (*coordinator.HeartbeatResponse, error) {
+func (m *Manager) sendHeartbeat(ctx context.Context, states []*coordPoolState) (*coordinator.HeartbeatResponse, error) {
 	reports := make([]coordinator.PoolReport, 0, len(states))
 	var allSent []string
 	for _, cs := range states {
-		rep, sent := m.buildPoolReport(cs, verdict, true)
+		rep, sent := m.buildPoolReport(cs, true)
 		reports = append(reports, rep)
 		allSent = append(allSent, sent...)
 	}
@@ -545,10 +558,10 @@ func (m *Manager) sendHeartbeat(ctx context.Context, states []*coordPoolState, v
 	return resp, nil
 }
 
-func (m *Manager) cachePoolReports(states []*coordPoolState, verdict hostload.Verdict) {
+func (m *Manager) cachePoolReports(states []*coordPoolState) {
 	reports := map[string]coordinator.PoolReport{}
 	for _, cs := range states {
-		rep, _ := m.buildPoolReport(cs, verdict, false)
+		rep, _ := m.buildPoolReport(cs, false)
 		reports[cs.pool.Name] = rep
 	}
 	m.mu.Lock()
@@ -741,7 +754,9 @@ func (m *Manager) validatePendingReservations(cs *coordPoolState, verdict hostlo
 
 func (m *Manager) applyReservedViews(cs *coordPoolState) {
 	now := m.Now()
+	limit := activeSlots(&cs.pool, cs.verdict)
 	reservedByVM := map[string]int{}
+	aboveByVM := map[string]int{}
 	m.mu.Lock()
 	for _, lr := range m.reservations {
 		if lr.Pool != cs.pool.Name || lr.VM == "" {
@@ -749,11 +764,15 @@ func (m *Manager) applyReservedViews(cs *coordPoolState) {
 		}
 		if lr.State == coordinator.StateRunning || lr.State == coordinator.StateProvisioning || lr.State == coordinator.StateReady || (lr.Cancel && lr.State != coordinator.UpdateCleaned) {
 			reservedByVM[lr.VM]++
+			if lr.Slot > limit {
+				aboveByVM[lr.VM]++
+			}
 		}
 	}
 	for i := range cs.views {
 		if n := reservedByVM[cs.views[i].Name]; n > 0 {
 			cs.views[i].Reserved = n
+			cs.views[i].ReservedAbove = aboveByVM[cs.views[i].Name]
 			m.lastBusy[cs.views[i].Name] = now
 			cs.views[i].IdleFor = 0
 		}
@@ -806,7 +825,7 @@ func (m *Manager) provisionPendingReservations(ctx context.Context, cs *coordPoo
 		if vm.InFlight || vm.Status != lima.StatusRunning || vm.Outdated || acted[vm.Name] || vm.Guest == nil || !vm.Guest.Ready {
 			continue
 		}
-		for slot := 1; slot <= cs.pool.Slots; slot++ {
+		for slot := 1; slot <= activeSlots(&cs.pool, verdict); slot++ {
 			s, _ := vm.Guest.Slot(slot)
 			if s.Listener || s.Worker {
 				continue

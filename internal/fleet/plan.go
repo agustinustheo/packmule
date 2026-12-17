@@ -27,7 +27,20 @@ type VMView struct {
 	// Reserved includes active reservations until guest cleanup, even when
 	// the guest snapshot has not yet caught up with GitHub.
 	Reserved int
+	// BrokenFor is how long Lima has reported the VM as Broken.
+	BrokenFor time.Duration
+	// BrokenStopped is set when the agent stopped the VM because it was
+	// Broken, and the VM has not run since.
+	BrokenStopped bool
+	// ReservedAbove counts the reservations in Reserved whose slot is above
+	// slots_when_active while the owner uses the host.
+	ReservedAbove int
 }
+
+// brokenAfter is how long Lima must report a VM as Broken before the agent
+// acts. Under heavy memory pressure Lima can report a live VM as Broken for a
+// moment.
+const brokenAfter = time.Minute
 
 func (v VMView) activeWork() bool {
 	return (v.Guest != nil && v.Guest.Busy() > 0) || v.Reserved > 0
@@ -61,6 +74,9 @@ type Plan struct {
 	Delete  []string
 	Recycle []string
 	Fill    []SlotRef
+	// Drain holds idle runners above slots_when_active, to remove while the
+	// owner uses the host.
+	Drain []SlotRef
 	// Pause holds build boxes whose paused flag must change, and the new value.
 	Pause map[string]bool
 	Notes []string
@@ -68,7 +84,7 @@ type Plan struct {
 
 // Empty reports whether the plan changes nothing.
 func (p Plan) Empty() bool {
-	return len(p.Create)+len(p.Start)+len(p.Stop)+len(p.Delete)+len(p.Recycle)+len(p.Fill)+len(p.Pause) == 0
+	return len(p.Create)+len(p.Start)+len(p.Stop)+len(p.Delete)+len(p.Recycle)+len(p.Fill)+len(p.Drain)+len(p.Pause) == 0
 }
 
 func (p *Plan) note(format string, args ...any) {
@@ -84,16 +100,38 @@ func Decide(in Input) Plan {
 	recycleVM := pool.Kind == config.KindRunner && pool.Runner != nil && pool.Runner.Recycle == config.RecycleVM
 
 	var running, stopped []VMView
-	capacity := 0
+	// recovering counts Broken VMs that may come back. They hold a place for
+	// vms.min, but they do no work: queued and running jobs need healthy VMs,
+	// and they never let a healthy VM go.
+	capacity, recovering := 0, 0
 	for _, vm := range in.VMs {
 		exists[vm.N] = true
 		switch {
 		case vm.InFlight:
 			capacity++
+			if vm.Status == lima.StatusBroken {
+				// Its stop or delete is still running: it does no work yet.
+				recovering++
+			}
 		case vm.Status == lima.StatusBroken:
-			plan.Delete = append(plan.Delete, vm.Name)
 			acted[vm.Name] = true
-			plan.note("%s is broken in Lima; deleting it", vm.Name)
+			switch {
+			case vm.BrokenFor < brokenAfter:
+				// It may come back: no new VM takes its place yet.
+				capacity++
+				recovering++
+				plan.note("%s is broken in Lima; checking it again in a minute", vm.Name)
+			case !vm.BrokenStopped:
+				// A stopped VM starts again from its own disk, which is
+				// faster than a new clone.
+				capacity++
+				recovering++
+				plan.Stop = append(plan.Stop, vm.Name)
+				plan.note("%s is still broken in Lima; stopping it", vm.Name)
+			default:
+				plan.Delete = append(plan.Delete, vm.Name)
+				plan.note("%s is still broken in Lima after a stop; deleting it", vm.Name)
+			}
 		case vm.Status == lima.StatusRunning:
 			if vm.Outdated && vm.Guest != nil && !vm.activeWork() {
 				plan.Delete = append(plan.Delete, vm.Name)
@@ -115,31 +153,39 @@ func Decide(in Input) Plan {
 	sort.Slice(running, func(i, j int) bool { return running[i].N < running[j].N })
 	sort.Slice(stopped, func(i, j int) bool { return stopped[i].N < stopped[j].N })
 
-	desired := capacity
+	desired, work := capacity, 0
 	switch pool.Kind {
 	case config.KindRunner:
+		// While the owner uses the host, each VM takes at most limit jobs.
+		limit := activeSlots(&pool, in.Verdict)
 		busy := 0
 		for _, vm := range running {
 			if pool.IsCoordinatedRunner() && in.Queued > 0 {
 				// Queued counts only unbound requests. A slot in backoff or
 				// awaiting cleanup cannot satisfy an additional request.
 				if vm.Guest == nil || vm.Outdated {
-					busy += pool.Slots
+					busy += limit
 					continue
 				}
 				occupied := 0
-				for n := 1; n <= pool.Slots; n++ {
+				for n := 1; n <= limit; n++ {
 					s, _ := vm.Guest.Slot(n)
 					if s.Listener || s.Worker || (in.InBackoff != nil && in.InBackoff(vm.Name, n)) {
 						occupied++
 					}
 				}
-				busy += max(occupied, vm.Reserved)
+				busy += min(max(occupied, vm.Reserved-vm.ReservedAbove), limit)
 			} else if vm.Guest != nil {
-				busy += vm.Guest.Busy()
+				// Jobs above the limit do not use the slots that take jobs.
+				for n := 1; n <= limit; n++ {
+					if s, _ := vm.Guest.Slot(n); s.Worker {
+						busy++
+					}
+				}
 			}
 		}
-		desired = ceilDiv(busy+in.Queued, pool.Slots)
+		work = ceilDiv(busy+in.Queued, limit)
+		desired = work
 	case config.KindBuildbox:
 		full := len(running) > 0
 		for _, vm := range running {
@@ -160,13 +206,13 @@ func Decide(in Input) Plan {
 				plan.Pause[vm.Name] = true
 			}
 			if in.StopWhenBusy && vm.Guest != nil && !vm.activeWork() {
-				plan.Stop = append(plan.Stop, vm.Name)
+				if recycleVM {
+					plan.Delete = append(plan.Delete, vm.Name)
+				} else {
+					plan.Stop = append(plan.Stop, vm.Name)
+				}
 				acted[vm.Name] = true
 			}
-		}
-		if recycleVM {
-			plan.Delete = append(plan.Delete, plan.Stop...)
-			plan.Stop = nil
 		}
 		return plan
 	}
@@ -176,9 +222,14 @@ func Decide(in Input) Plan {
 		}
 	}
 
+	healthy := capacity - recovering
+	grow := desired - capacity
+	if pool.Kind == config.KindRunner {
+		grow = max(min(work, pool.VMs.Max), pool.VMs.Min-recovering) - healthy
+	}
 	switch {
-	case desired > capacity:
-		need := desired - capacity
+	case grow > 0:
+		need := grow
 		for _, vm := range stopped {
 			if need == 0 {
 				break
@@ -193,8 +244,8 @@ func Decide(in Input) Plan {
 				need--
 			}
 		}
-	case capacity > desired:
-		excess := capacity - desired
+	case healthy > desired:
+		excess := healthy - desired
 		for i := len(running) - 1; i >= 0 && excess > 0; i-- {
 			vm := running[i]
 			if vm.Guest == nil || vm.activeWork() {
@@ -221,18 +272,22 @@ func Decide(in Input) Plan {
 		return plan
 	}
 	coordinated := pool.IsCoordinatedRunner()
+	limit := activeSlots(&pool, in.Verdict)
 	for _, vm := range running {
 		if acted[vm.Name] || vm.Guest == nil || !vm.Guest.Ready {
 			continue
 		}
 		for slot := 1; slot <= pool.Slots; slot++ {
 			s, _ := vm.Guest.Slot(slot)
+			if slot > limit && !coordinated && s.Listener && !s.Worker && s.RunnerID != 0 {
+				plan.Drain = append(plan.Drain, SlotRef{VM: vm.Name, Slot: slot})
+			}
 			if s.Listener {
 				continue
 			}
 			if recycleVM && s.Used {
 				if vm.Reserved == 0 {
-					if coordinated && capacity > desired {
+					if coordinated && healthy > desired {
 						plan.Delete = append(plan.Delete, vm.Name)
 					} else {
 						plan.Recycle = append(plan.Recycle, vm.Name)
@@ -246,13 +301,22 @@ func Decide(in Input) Plan {
 				// reservations, never generic idle runners.
 				continue
 			}
-			if in.InBackoff != nil && in.InBackoff(vm.Name, slot) {
+			if slot > limit || in.InBackoff != nil && in.InBackoff(vm.Name, slot) {
 				continue
 			}
 			plan.Fill = append(plan.Fill, SlotRef{VM: vm.Name, Slot: slot})
 		}
 	}
 	return plan
+}
+
+// activeSlots is how many slots of each VM may take a job: slots_when_active
+// while the owner uses the host, else all.
+func activeSlots(pool *config.Pool, v hostload.Verdict) int {
+	if v.Allow && v.UserActive && pool.SlotsWhenActive > 0 {
+		return min(pool.SlotsWhenActive, pool.Slots)
+	}
+	return pool.Slots
 }
 
 func ceilDiv(a, b int) int {

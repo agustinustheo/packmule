@@ -22,7 +22,7 @@ import (
 	"github.com/agustinustheo/packmule/internal/vmspec"
 )
 
-var initTemplate = template.Must(template.New("init").Parse(`# packmule config. Reference: https://github.com/agustinustheo/packmule#config
+var initTemplate = template.Must(template.New("init").Parse(`# packmule config. Reference: https://docs.packmule.run/config
 id: "{{.ID}}"  # Keep this ID to keep managing the same VMs.
 host:
   # name: {{.Host}}          # goes into runner names; defaults to the host name

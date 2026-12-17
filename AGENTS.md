@@ -13,8 +13,9 @@ make build   # bin/packmule
 ```
 
 Run `make test` and `make lint` before each commit. CI runs the same checks.
-The guest scripts in `internal/guest/*.sh` run as root inside the VMs. Keep
-them shellcheck-clean, and keep their exit codes (2, 75, 76, 77, 78, 79) and
+The guest scripts in `internal/guest/*.sh` run inside the VMs:
+`packmule-guest.sh` as root, `packmule-worker.sh` as the build box user
+`builder`. Keep them shellcheck-clean, and keep their exit codes (2, 75, 76, 77, 78, 79) and
 the `configure` keys compatible: a new host must work with an old guest until
 the agent installs the new guest scripts, and the other way around.
 
@@ -60,13 +61,16 @@ Every release must update the docs site. Do these steps in this order:
    new version, and add an empty `Unreleased (main)` section above it.
 2. Freeze the docs of the new release, because `docs/pages` describes it
    only until the next change lands on `main`:
-   - Minor release (vX.Y.0): copy `docs/pages/*.md` to a new
-     `docs/versions/vX.Y/`. In its `index.md`, add `range: vX.Y.0` to the
-     front matter and the "Covers packmule ..." notice at the top, as in the
+   - Minor release (vX.Y.0): copy `docs/pages/*.md` except `changelog.md`
+     to a new `docs/versions/vX.Y/`. In its `index.md`, add `range: vX.Y.0`
+     to the front matter and the "Covers packmule ..." notice at the top, as
+     in the other versions.
+   - Patch release (vX.Y.Z): copy the changed pages (not `changelog.md`)
+     from `docs/pages` to `docs/versions/vX.Y/`, and update `range:` and the
+     notice in its `index.md` (for example `vX.Y.0-vX.Y.Z`).
+   - Both: in `docs/versions/vX.Y/install.md`, pin the `go install` command
+     to `@vX.Y.Z` and the release link to `releases/tag/vX.Y.Z`, as in the
      other versions.
-   - Patch release (vX.Y.Z): copy the changed pages from `docs/pages` to
-     `docs/versions/vX.Y/`, and update `range:` and the notice in its
-     `index.md` (for example `vX.Y.0-vX.Y.Z`).
 3. Commit, push, and wait for CI to pass on `main`.
 4. Tag: `git tag -a vX.Y.Z -m "packmule vX.Y.Z"` and `git push origin vX.Y.Z`.
    The Release workflow builds the archives and checksums. Check that
