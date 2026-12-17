@@ -73,10 +73,7 @@ func TestStartWaitsForALockProbe(t *testing.T) {
 	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_SH); err != nil {
 		t.Fatal(err)
 	}
-	go func() {
-		time.Sleep(30 * time.Millisecond)
-		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
-	}()
+	time.AfterFunc(30*time.Millisecond, func() { _ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN) })
 	if err := l.Start(t.Context(), "packmule-build-base"); err != nil {
 		t.Fatalf("a start during a lock probe: %v", err)
 	}
