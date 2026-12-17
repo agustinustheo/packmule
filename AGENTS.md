@@ -78,7 +78,7 @@ Every release must update the docs site. Do these steps in this order:
 5. Index the module:
    `GOPROXY=https://proxy.golang.org go list -m github.com/agustinustheo/packmule@vX.Y.Z`
    and `curl -X POST https://pkg.go.dev/fetch/github.com/agustinustheo/packmule@vX.Y.Z`.
-6. Deploy the docs site: `cd site && npm ci && npm run deploy`. Then open
+6. Check that the Site workflow deployed `main` (or run `cd site && npm ci && npm run deploy` manually). Then open
    docs.packmule.run and check that the changelog shows the new version.
 
 ## Commits

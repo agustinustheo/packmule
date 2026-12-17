@@ -23,7 +23,7 @@ Guest scripts in `internal/guest` auto-update inside VMs: `packmule-guest.sh` (r
 - `docs/versions/vX.Y/*.md`: frozen docs per minor release.
 - `site/home/index.html`, `site/redirect/index.html`, `assets/`: homepage ([packmule.run](https://packmule.run)), `packmule.sh` redirects, icons, and OG images.
 
-Deploy all three static Cloudflare Workers:
+Pushes to `main` touching `docs/`, `site/`, or `assets/` auto-deploy all three Cloudflare Workers via `.github/workflows/site.yml` (requires the `CLOUDFLARE_API_TOKEN` repository secret). To deploy manually:
 
 ```sh
 cd site && cf auth login && npm ci && npm run deploy
