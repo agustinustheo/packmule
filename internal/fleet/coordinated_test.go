@@ -15,6 +15,7 @@ import (
 	"github.com/agustinustheo/packmule/internal/coordinator"
 	"github.com/agustinustheo/packmule/internal/github"
 	"github.com/agustinustheo/packmule/internal/hostload"
+	"github.com/agustinustheo/packmule/internal/lima"
 	"github.com/agustinustheo/packmule/internal/state"
 )
 
@@ -571,5 +572,44 @@ func TestCoordinatedSlotsWhenActive(t *testing.T) {
 	m.applyReservedViews(cs)
 	if v := cs.views[0]; v.Reserved != 2 || v.ReservedAbove != 1 {
 		t.Fatalf("want 2 reserved, 1 above the limit; got %d and %d", v.Reserved, v.ReservedAbove)
+	}
+}
+
+// While the base image is in backoff, a Broken VM's slots count as
+// unavailable once, not again as a VM that cannot be created.
+func TestCoordinatedBrokenVMDuringBaseBackoff(t *testing.T) {
+	h := newCoordHarness(t)
+	m, _, _, _ := newCoordinatedManager(t, h, coordinatedYAML(h.agent.BaseURL))
+	pass(t, m)
+	m.mu.Lock()
+	m.baseFail["ci"] = m.Now()
+	m.mu.Unlock()
+	broken := VMView{Name: "packmule-ci-1", N: 1, Status: lima.StatusBroken}
+	cs := &coordPoolState{pool: runnerPool(1, 2, 1), views: []VMView{broken, runnerVM(2, "empty")}, verdict: allow}
+	r, _ := m.buildPoolReport(cs, false)
+	if r.UnavailableSlots != 1 || r.WarmIdleSlots != 1 {
+		t.Fatalf("want 1 unavailable (the Broken VM) and 1 warm slot, got %+v", r)
+	}
+	// A VM that still boots shows as Broken too: its slots will take jobs.
+	cs.views[0].InFlight = true
+	if r, _ = m.buildPoolReport(cs, false); r.UnavailableSlots != 0 || r.InFlightVMs != 1 {
+		t.Fatalf("a booting VM: want no unavailable slots and 1 VM in flight, got %+v", r)
+	}
+	// While its stop runs, the Broken VM still takes no jobs.
+	cs.views[0].Leaving = true
+	if r, _ = m.buildPoolReport(cs, false); r.UnavailableSlots != 1 || r.WarmIdleSlots != 1 || r.InFlightVMs != 0 {
+		t.Fatalf("a Broken VM being stopped: want 1 unavailable and 1 warm slot, got %+v", r)
+	}
+	// An unreachable VM whose slot is bound to a reservation: the
+	// coordinator already holds that slot, so it is not unavailable too.
+	m.mu.Lock()
+	delete(m.baseFail, "ci")
+	m.reservations["bound"] = &localReservation{ID: "bound", Pool: "ci", VM: "packmule-ci-2", Slot: 1, State: coordinator.StateReady}
+	m.mu.Unlock()
+	mute := runnerVM(2, "empty")
+	mute.Guest = nil
+	cs.views = []VMView{mute}
+	if r, _ = m.buildPoolReport(cs, false); r.UnavailableSlots != 0 {
+		t.Fatalf("a bound slot of an unreachable VM: want 0 unavailable, got %+v", r)
 	}
 }

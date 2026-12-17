@@ -20,6 +20,9 @@ type VMView struct {
 	Outdated bool
 	// InFlight is set while a create, start, stop or delete of the VM runs.
 	InFlight bool
+	// Leaving is set while a stop or delete of the VM runs: it takes no
+	// more jobs.
+	Leaving bool
 	// Guest is nil when the VM is not running or did not answer.
 	Guest *guest.Status
 	// IdleFor is the time since the VM last ran a job.
@@ -108,9 +111,14 @@ func Decide(in Input) Plan {
 		exists[vm.N] = true
 		switch {
 		case vm.InFlight:
-			capacity++
-			if vm.Status == lima.StatusBroken {
-				// Its stop or delete is still running: it does no work yet.
+			switch {
+			case !vm.Leaving:
+				// A create or start: Lima shows a VM that still boots as
+				// Broken, so this counts whatever the status.
+				capacity++
+			case vm.Status == lima.StatusBroken:
+				// The stop a Broken VM gets: it does no work yet.
+				capacity++
 				recovering++
 			}
 		case vm.Status == lima.StatusBroken:
@@ -223,6 +231,9 @@ func Decide(in Input) Plan {
 	}
 
 	healthy := capacity - recovering
+	// excess is shared by scale-down and the coordinated recycle below, so
+	// together they never take the pool under desired.
+	excess := max(0, healthy-desired)
 	grow := desired - capacity
 	if pool.Kind == config.KindRunner {
 		grow = max(min(work, pool.VMs.Max), pool.VMs.Min-recovering) - healthy
@@ -244,8 +255,7 @@ func Decide(in Input) Plan {
 				need--
 			}
 		}
-	case healthy > desired:
-		excess := healthy - desired
+	case excess > 0:
 		for i := len(running) - 1; i >= 0 && excess > 0; i-- {
 			vm := running[i]
 			if vm.Guest == nil || vm.activeWork() {
@@ -282,13 +292,14 @@ func Decide(in Input) Plan {
 			if slot > limit && !coordinated && s.Listener && !s.Worker && s.RunnerID != 0 {
 				plan.Drain = append(plan.Drain, SlotRef{VM: vm.Name, Slot: slot})
 			}
-			if s.Listener {
+			if s.Listener || s.Worker {
 				continue
 			}
 			if recycleVM && s.Used {
 				if vm.Reserved == 0 {
-					if coordinated && healthy > desired {
+					if coordinated && excess > 0 {
 						plan.Delete = append(plan.Delete, vm.Name)
+						excess--
 					} else {
 						plan.Recycle = append(plan.Recycle, vm.Name)
 					}

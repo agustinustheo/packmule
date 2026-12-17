@@ -8,6 +8,13 @@ User-visible changes in each packmule release, newest first.
 
 ## Unreleased (main)
 
+- **Coordinated `recycle: vm` keeps `vms.min`.** When several used VMs wait for a recycle, the agent deletes only as many as the pool has above `vms.min` and recycles the rest. Before, it could delete them all, and the pool had no VM until it built a new one.
+- **Broken VM and base image backoff.** While the base image of a coordinated pool is in backoff, a Broken VM's slots count as unavailable only once, so the coordinator still sends jobs to the healthy VMs. A Broken VM whose stop or delete still runs is no longer reported as free capacity.
+- **A VM being stopped or deleted no longer counts.** While its stop or delete runs, also when it ends just after the agent listed the VMs, the planner leaves it out, so the next pass does not stop or delete a second VM below `vms.min`.
+- **A booting VM counts.** Lima shows a VM that still boots as Broken. While its start runs, it now counts as a VM that will take jobs, so a coordinated pool does not start a second VM for the same job and the coordinator still sees its slots.
+- **A running job is never refilled.** A runner slot whose job still runs, even if its listener process is gone, is neither refilled nor recycled.
+- **Unreachable VMs and reservations.** A slot of an unreachable VM that is bound to a reservation is no longer counted twice, once as unavailable and once as held by the coordinator.
+
 ## v0.4.0
 
 - **`runner.keep_cache`.** Keep the job work folder (`_work`), the tool cache and the pnpm store of each runner slot between jobs, so CI does not download them again. Everything else in the slot user's home is still deleted. Use it only for trusted repositories. With it, runner slots also set `npm_config_store_dir` to the slot's pnpm store. packmule deletes a link in place of a kept folder and gives files that a job made as root back to the slot user.

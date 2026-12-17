@@ -2,6 +2,7 @@ package fleet
 
 import (
 	"context"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -186,11 +187,9 @@ func (m *Manager) passCoordinatedPools(ctx context.Context, inputs []coordPoolIn
 		res.Plans[cs.pool.Name] = plan
 
 		acted := map[string]bool{}
-		for _, n := range plan.Delete {
-			acted[n] = true
-		}
-		for _, n := range plan.Stop {
-			acted[n] = true
+		leaving := map[string]bool{}
+		for _, n := range slices.Concat(plan.Delete, plan.Stop) {
+			acted[n], leaving[n] = true, true
 		}
 		for _, n := range plan.Recycle {
 			acted[n] = true
@@ -198,6 +197,7 @@ func (m *Manager) passCoordinatedPools(ctx context.Context, inputs []coordPoolIn
 		for i := range cs.views {
 			if acted[cs.views[i].Name] {
 				cs.views[i].InFlight = true
+				cs.views[i].Leaving = leaving[cs.views[i].Name]
 			}
 		}
 		startedAny := m.provisionPendingReservations(ctx, cs, acted, plan, cs.verdict)
@@ -438,19 +438,29 @@ func (m *Manager) buildPoolReport(cs *coordPoolState, includeUpdates bool) (coor
 	busySlots := 0
 	unavailableSlots := 0
 	existingUsableVMs := 0
+	brokenVMs := 0
 
 	for _, vm := range cs.views {
 		switch {
+		case vm.Status == lima.StatusBroken && (!vm.InFlight || vm.Leaving):
+			// Also while its stop or delete runs: it takes no jobs. A VM
+			// that still boots shows as Broken too; it counts below.
+			unavailableSlots += limit
+			brokenVMs++
 		case vm.InFlight:
 			inFlightVMs++
 			existingUsableVMs++
-		case vm.Status == lima.StatusBroken:
-			unavailableSlots += limit
 		case vm.Status == lima.StatusRunning:
 			runningVMs++
 			existingUsableVMs++
 			if vm.Guest == nil {
-				unavailableSlots += limit
+				// The coordinator already holds the slots bound to a
+				// reservation.
+				for slot := 1; slot <= limit; slot++ {
+					if !boundSlot[slotKey(vm.Name, slot)] {
+						unavailableSlots++
+					}
+				}
 				continue
 			}
 			if !vm.Guest.Ready {
@@ -493,7 +503,8 @@ func (m *Manager) buildPoolReport(cs *coordPoolState, includeUpdates bool) (coor
 	}
 
 	if !cs.baseValid && m.baseInBackoff(pool.Name) {
-		if uncreatable := pool.VMs.Max - existingUsableVMs; uncreatable > 0 {
+		// A Broken VM's slots are already unavailable above.
+		if uncreatable := pool.VMs.Max - existingUsableVMs - brokenVMs; uncreatable > 0 {
 			unavailableSlots += uncreatable * limit
 		}
 	}
