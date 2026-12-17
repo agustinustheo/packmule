@@ -110,7 +110,7 @@ func TestProvisionScript(t *testing.T) {
 	cfg := load(t)
 	build, _ := ProvisionScript(&cfg.Pools[0])
 	runner, _ := ProvisionScript(&cfg.Pools[1])
-	for _, want := range []string{"useradd --create-home --shell /bin/bash builder", "Port 2222", "nft -f /etc/packmule/egress.nft", " python3", "user-provision.sh", "vm.overcommit_memory = 1", "fs.inotify.max_user_watches = 655360"} {
+	for _, want := range []string{"useradd --create-home --shell /bin/bash builder", "Port 2222", "nft -f /etc/packmule/egress.nft", " python3", "user-provision.sh", "vm.overcommit_memory = 1", "fs.inotify.max_user_watches = 655360", "fs.inotify.max_user_instances = 1280", "sysctl --quiet --load=/etc/sysctl.d/60-packmule.conf"} {
 		if !strings.Contains(build, want) {
 			t.Errorf("build box script lacks %q", want)
 		}
