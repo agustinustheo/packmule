@@ -119,7 +119,8 @@ func (l *Limactl) run(ctx context.Context, what string, args ...string) error {
 	// A child of limactl that keeps its output open must not hold up the
 	// end of a command that was stopped, as a start that a boot marker ends.
 	c.WaitDelay = 5 * time.Second
-	if err := c.Run(); err != nil {
+	// ErrWaitDelay alone means limactl itself ended well.
+	if err := c.Run(); err != nil && !errors.Is(err, exec.ErrWaitDelay) {
 		return fmt.Errorf("%s failed: %v%s", what, err, tail.Summary())
 	}
 	return nil

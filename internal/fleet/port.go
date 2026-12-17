@@ -44,6 +44,12 @@ func buildboxAddr(pool *config.Pool, vm string) string {
 func (m *Manager) checkPort(ctx context.Context, pool *config.Pool, v *VMView, now time.Time, mutate bool) {
 	err := m.DialPort(ctx, buildboxAddr(pool, v.Name))
 	if err != nil && !errors.Is(err, syscall.ECONNREFUSED) {
+		// Refusals in a row count, so start again at the next one.
+		if mutate {
+			m.mu.Lock()
+			delete(m.portClosedAt, v.Name)
+			m.mu.Unlock()
+		}
 		return
 	}
 	m.mu.Lock()
