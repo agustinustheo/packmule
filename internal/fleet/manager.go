@@ -484,12 +484,15 @@ func (m *Manager) bootFailed(ctx context.Context, name string, be *lima.BootErro
 		m.Log.Printf("%s: cannot stop it: %v", name, err)
 		return
 	}
+	// ensureBase deletes a base image that does not boot itself.
+	if _, _, pooled := vmspec.ParseVMName(name); !pooled {
+		return
+	}
 	m.mu.Lock()
 	again := m.brokenStopped[name]
 	m.brokenStopped[name] = true
 	m.mu.Unlock()
-	// ensureBase deletes a base image that does not boot itself.
-	if _, _, pooled := vmspec.ParseVMName(name); !again || !pooled {
+	if !again {
 		return
 	}
 	m.Log.Printf("%s: it stopped booting again before it worked; deleting it", name)
