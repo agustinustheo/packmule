@@ -134,7 +134,8 @@ When a job ends, the agent wipes its slot and unpacks the next runner right
 away, in the background. The next reservation then only registers and starts
 a runner, instead of waiting for the wipe of the last job's files, which takes
 longest with `runner.keep_cache` on a slow disk. A reservation goes to a slot
-that is already clean first.
+that is already clean first, and waits for a slot that is being cleaned, while
+the agent keeps sending heartbeats.
 
 ## Routing policies
 

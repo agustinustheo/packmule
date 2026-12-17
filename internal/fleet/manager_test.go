@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -508,15 +510,19 @@ func TestManagerReplacesOutdatedVM(t *testing.T) {
 	m, fl, _, logs := newManager(t, runnerYAML)
 	pass(t, m)
 	m.Cfg.Pools[0].Packages = []string{"jq"}
+	// The agent builds the new base in the background; the old VM keeps its
+	// runners meanwhile.
+	m.Wait = false
 	fl.calls = nil
 	pass(t, m)
-	// The new base is built first; the old VM keeps its runners meanwhile.
+	m.WaitIdle()
 	joined := strings.Join(fl.calls, "|")
 	if !strings.Contains(joined, "delete packmule-ci-base|create packmule-ci-base") || strings.Contains(joined, "delete packmule-ci-1") {
 		t.Fatalf("want the base rebuilt while packmule-ci-1 stays: %v\nlog:\n%s", fl.calls, logs)
 	}
 	fl.calls = nil
 	pass(t, m)
+	m.WaitIdle()
 	joined = strings.Join(fl.calls, "|")
 	for _, want := range []string{"delete packmule-ci-1", "clone packmule-ci-base packmule-ci-"} {
 		if !strings.Contains(joined, want) {
@@ -525,6 +531,55 @@ func TestManagerReplacesOutdatedVM(t *testing.T) {
 	}
 	if strings.Contains(joined, "create packmule-ci-base") {
 		t.Fatalf("the base must be built once: %v", fl.calls)
+	}
+}
+
+func TestUpReplacesOutdatedVMInOnePass(t *testing.T) {
+	// packmule up (Wait) builds the base, then replaces the old VM at once,
+	// so it does not end with the old VM in place.
+	m, fl, _, _ := newManager(t, runnerYAML)
+	pass(t, m)
+	m.Cfg.Pools[0].Packages = []string{"jq"}
+	fl.calls = nil
+	pass(t, m)
+	joined := strings.Join(fl.calls, "|")
+	if !strings.Contains(joined, "create packmule-ci-base|start packmule-ci-base|stop packmule-ci-base|delete packmule-ci-1") {
+		t.Fatalf("want the base built, then the old VM replaced: %v", fl.calls)
+	}
+}
+
+func TestNoBackgroundBaseBuildWhileHostTakesNoWork(t *testing.T) {
+	m, fl, _, logs := newManager(t, runnerYAML)
+	pass(t, m)
+	m.Cfg.Pools[0].Packages = []string{"jq"}
+	m.Sampler = fixedLoad{hostload.Load{CPUPercent: 99, MemAvailable: int64(32 * config.GiB)}}
+	fl.calls = nil
+	pass(t, m)
+	joined := strings.Join(fl.calls, "|")
+	if strings.Contains(joined, "create packmule-ci-base") || strings.Contains(joined, "delete packmule-ci-1") {
+		t.Fatalf("a busy host builds no base and keeps the old VM: %v\nlog:\n%s", fl.calls, logs)
+	}
+}
+
+func TestBaseBuildDropsTheMarkerOfAnEarlierBuild(t *testing.T) {
+	// A -> B -> A: the marker of the first A base must not make the new A
+	// base look ready while it builds.
+	m, fl, _, _ := newManager(t, runnerYAML)
+	m.init()
+	pool := &m.Cfg.Pools[0]
+	_, spec, err := vmspec.Base(m.Cfg, pool)
+	if err != nil {
+		t.Fatal(err)
+	}
+	marker := m.baseMarker(pool.Name, spec)
+	os.MkdirAll(filepath.Dir(marker), 0o700)
+	os.WriteFile(marker, []byte("old\n"), 0o600)
+	fl.failStart[vmspec.BaseName(pool.Name)] = true
+	if err := m.ensureBase(context.Background(), pool); err == nil {
+		t.Fatal("want the build to fail")
+	}
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Fatalf("the old marker must be gone once a build starts: %v", err)
 	}
 }
 

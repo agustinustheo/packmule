@@ -80,7 +80,7 @@ cmd_status() {
     worker=${workers[$user]:-0}
     used=0 ran=0 clean=0
     [[ -f $lib/slot-$slot.used ]] && used=1
-    [[ $(cat "$lib/slot-$slot.clean" 2>/dev/null) == "$stamp" ]] && clean=1
+    slot_clean "$slot" "$stamp" && clean=1
     grep -q 'Running job:' "/home/$user/runner.log" 2>/dev/null && ran=1
     runner_id=$(tr -dc '0-9' < "$lib/slot-$slot.runner-id" 2>/dev/null || true)
     started=$(tr -dc '0-9' < "$lib/slot-$slot.started" 2>/dev/null || true)
@@ -171,13 +171,21 @@ clean_stamp() {
   printf 'runner=%s keep_cache=%s slots=%s\n' "$(cat "$dist/version" 2>/dev/null || printf 'none')" "$keep" "$(slot_count)"
 }
 
-# lock_slot holds the lock of slot $1 until the command ends, so a clean and a
-# start of the same slot do not overlap.
+# slot_clean says whether slot $1 is clean for stamp $2: slot-clean prepared it
+# and no runner started in it since. Every slot-start, also one of an older
+# guest, marks the slot used, and only slot-clean removes that mark.
+slot_clean() {
+  [[ ! -e $lib/slot-$1.used && $(cat "$lib/slot-$1.clean" 2>/dev/null) == "$2" ]]
+}
+
+# lock_slot holds the lock of slot $1 on fd 9 until the command ends, so a
+# clean and a start of the same slot do not overlap. Commands that run as the
+# slot user close fd 9 (9>&-): a job process must never hold the lock.
 lock_slot() {
-  local fd
   install -d -m 755 "$lib"
-  exec {fd}> "$lib/slot-$1.lock"
-  flock "$fd"
+  exec 9> "$lib/slot-$1.lock"
+  # A clean of a slow disk can take minutes.
+  flock -w 900 9 || die "slot $1 is still locked by another command"
 }
 
 # prepare_slot wipes the user of a slot and unpacks a new runner for it.
@@ -185,17 +193,17 @@ prepare_slot() {
   local user=$1 home=/home/$1
   wipe_user "$user"
   install -d -m 750 -o "$user" -g "$user" "$home/actions-runner" "$home/_work" "$home/toolcache" "$home/pnpm-store"
-  runuser -u "$user" -- tar -xzf "$dist/runner.tar.gz" -C "$home/actions-runner"
+  runuser -u "$user" -- tar -xzf "$dist/runner.tar.gz" -C "$home/actions-runner" 9>&-
   # The runner puts its work folder _work next to run.sh; it lives in the home,
   # so keep_cache keeps it.
-  runuser -u "$user" -- ln -sfn ../_work "$home/actions-runner/_work"
+  runuser -u "$user" -- ln -sfn ../_work "$home/actions-runner/_work" 9>&-
 }
 
 # slot-clean wipes a slot whose runner has exited and unpacks the next runner,
 # so that the next slot-start only registers and starts it. The host runs it
 # after a job, while no job waits for the slot.
 cmd_slot_clean() {
-  local slot=${1:-} user
+  local slot=${1:-} user stamp
   valid_slot "$slot"
   [[ -f $dist/runner.tar.gz ]] || die "the GitHub runner is not installed in this VM"
   lock_slot "$slot"
@@ -203,9 +211,21 @@ cmd_slot_clean() {
   if has_proc "$user" 'Runner.Listener' || has_proc "$user" 'Runner.Worker'; then
     die "the runner of slot $slot still runs"
   fi
+  stamp=$(clean_stamp)
+  if slot_clean "$slot" "$stamp"; then
+    printf 'cleaned\n'
+    return 0
+  fi
   rm -f "$lib/slot-$slot.clean" "$lib/slot-$slot.used" "$lib/slot-$slot.started" "$lib/slot-$slot.runner-id"
+  # Keep the log of the last job for slot-log.
+  if [[ -f /home/$user/runner.log && ! -L /home/$user/runner.log ]]; then
+    mv -f "/home/$user/runner.log" "$lib/slot-$slot.last.log"
+  fi
   prepare_slot "$user"
-  clean_stamp > "$lib/slot-$slot.clean"
+  # A runner update or new settings during the wipe make it stale.
+  if [[ $(clean_stamp) == "$stamp" ]]; then
+    printf '%s\n' "$stamp" > "$lib/slot-$slot.clean"
+  fi
   printf 'cleaned\n'
 }
 
@@ -219,7 +239,7 @@ cmd_slot_start() {
   user=runner$slot
   home=/home/$user
   lock_slot "$slot"
-  if [[ $(cat "$lib/slot-$slot.clean" 2>/dev/null) == "$(clean_stamp)" && -x $home/actions-runner/run.sh ]]; then
+  if slot_clean "$slot" "$(clean_stamp)" && [[ -x $home/actions-runner/run.sh ]]; then
     # slot-clean already wiped the slot and unpacked the runner.
     user_access "$user"
   else
@@ -236,7 +256,7 @@ cmd_slot_start() {
   printf '%s\n' "$runner_id" > "$lib/slot-$slot.runner-id"
   touch "$lib/slot-$slot.used"
   # setsid detaches the runner from this shell, so `limactl shell` returns.
-  runuser -l "$user" -c 'cd ~/actions-runner && jit=$(cat ~/.jitconfig) && rm -f ~/.jitconfig && exec setsid -f ./run.sh --jitconfig "$jit" < /dev/null > ~/runner.log 2>&1'
+  runuser -l "$user" -c 'cd ~/actions-runner && jit=$(cat ~/.jitconfig) && rm -f ~/.jitconfig && exec setsid -f ./run.sh --jitconfig "$jit" < /dev/null > ~/runner.log 2>&1' 9>&-
   for _ in $(seq 1 20); do
     if has_proc "$user" 'Runner.Listener'; then
       printf 'started\n'
@@ -255,13 +275,15 @@ cmd_slot_stop() {
   if id "$user" >/dev/null 2>&1; then
     pkill -KILL -u "$user" 2>/dev/null || true
   fi
-  rm -f "$lib/slot-$slot.used" "$lib/slot-$slot.started" "$lib/slot-$slot.runner-id"
+  rm -f "$lib/slot-$slot.clean" "$lib/slot-$slot.used" "$lib/slot-$slot.started" "$lib/slot-$slot.runner-id"
 }
 
 cmd_slot_log() {
   local slot=${1:-}
   valid_slot "$slot"
-  tail -n "${2:-200}" "/home/runner$slot/runner.log" 2>/dev/null || die "slot $slot has no runner log"
+  tail -n "${2:-200}" "/home/runner$slot/runner.log" 2>/dev/null \
+    || tail -n "${2:-200}" "$lib/slot-$slot.last.log" 2>/dev/null \
+    || die "slot $slot has no runner log"
 }
 
 cmd_runner_update() {

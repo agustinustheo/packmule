@@ -660,6 +660,27 @@ func TestCoordinatedSlotCleanAfterJob(t *testing.T) {
 		t.Fatalf("want slot 1 cleaned after its job, calls=%v\nlogs:\n%s", fl.calls, logs)
 	}
 
+	// A reservation does not take a slot that slot-clean wipes now: its
+	// slot-start would block the pass, and with it the heartbeat.
+	m.mu.Lock()
+	m.cleaning["packmule-ci-1"] = 1
+	m.mu.Unlock()
+	fl.mu.Lock()
+	fl.vms["packmule-ci-1"].slots[2] = &fakeSlot{listener: true, worker: true, runnerID: 99}
+	fl.mu.Unlock()
+	reserve("run-3-job-c")
+	fl.calls = nil
+	pass(t, m)
+	if slices.ContainsFunc(fl.calls, func(c string) bool { return strings.HasPrefix(c, "slot-start") }) {
+		t.Fatalf("no slot is free but the one being cleaned: want no slot-start, calls=%v", fl.calls)
+	}
+	m.mu.Lock()
+	delete(m.cleaning, "packmule-ci-1")
+	m.mu.Unlock()
+	fl.mu.Lock()
+	fl.vms["packmule-ci-1"].slots[2] = &fakeSlot{clean: true}
+	fl.mu.Unlock()
+
 	// A cleaned slot takes the next reservation before one that still needs
 	// a wipe.
 	fl.mu.Lock()

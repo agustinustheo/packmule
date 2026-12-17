@@ -85,8 +85,10 @@ type Manager struct {
 	versionAt      time.Time
 	latestVer      string
 	updating       map[string]bool
-	// cleaning holds the slots that slot-clean wipes now.
-	cleaning    map[string]bool
+	// cleaning holds the slot that slot-clean wipes now in each VM, cleanRetry
+	// when a VM whose clean failed may clean again.
+	cleaning    map[string]int
+	cleanRetry  map[string]time.Time
 	wg          sync.WaitGroup
 	lastVerdict *hostload.Verdict
 	// mem is the memory new VMs may still take in this pass.
@@ -138,7 +140,8 @@ func (m *Manager) init() {
 	m.diskSet = map[string]bool{}
 	m.lastPrune = map[string]time.Time{}
 	m.updating = map[string]bool{}
-	m.cleaning = map[string]bool{}
+	m.cleaning = map[string]int{}
+	m.cleanRetry = map[string]time.Time{}
 	m.vmBusy = map[string]bool{}
 	m.pinnedKeys = map[string]bool{}
 	m.brokenAt = map[string]time.Time{}
@@ -165,7 +168,7 @@ func (m *Manager) WaitIdle() { m.wg.Wait() }
 func (m *Manager) Busy() bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return len(m.inflight) > 0 || len(m.updating) > 0
+	return len(m.inflight) > 0 || len(m.updating) > 0 || len(m.cleaning) > 0
 }
 
 // EffectivePool applies a `packmule scale` override to a pool.
@@ -337,7 +340,7 @@ func (m *Manager) observeAndMaintain(ctx context.Context, pool *config.Pool, ins
 		return "", nil, "", err
 	}
 	views = m.observe(ctx, pool, insts, spec, verdict, true)
-	m.serveUntilNewBase(ctx, pool, insts, spec, views)
+	m.serveUntilNewBase(ctx, pool, insts, spec, views, verdict)
 	m.applyDiskIO(pool, views, insts)
 	if pool.Kind == config.KindRunner {
 		block = m.runnerBlock(ctx, pool)
@@ -349,37 +352,48 @@ func (m *Manager) observeAndMaintain(ctx context.Context, pool *config.Pool, ins
 	return spec, views, block, nil
 }
 
-// serveUntilNewBase keeps the VMs of an older config taking jobs while the
-// base image of the new config is built in the background: the pool is
-// replaced only once that base is ready, instead of having no VM for the
-// build, the clone and the start. With no memory for the build next to the
-// old VMs, they are replaced at once, as the build needs their memory.
-func (m *Manager) serveUntilNewBase(ctx context.Context, pool *config.Pool, insts []lima.Instance, spec string, views []VMView) {
+// serveUntilNewBase keeps the running VMs of an older config taking jobs
+// while the base image of the new config is built in the background: the
+// pool is replaced only once that base is ready, instead of having no VM for
+// the build, the clone and the start. With no memory for the build next to
+// the old VMs, they are replaced at once, as the build needs their memory.
+// Stopped old VMs are replaced as before: their memory is not the pool's.
+func (m *Manager) serveUntilNewBase(ctx context.Context, pool *config.Pool, insts []lima.Instance, spec string, views []VMView, verdict hostload.Verdict) {
 	_, base := poolInstances(pool.Name, insts)
-	if m.baseValid(pool.Name, spec, base) || !slices.ContainsFunc(views, func(v VMView) bool { return v.Outdated }) {
+	serving := func(v VMView) bool { return v.Outdated && v.Status == lima.StatusRunning }
+	if pool.VMs.Max == 0 || m.baseValid(pool.Name, spec, base) || !slices.ContainsFunc(views, serving) {
 		return
 	}
 	name := vmspec.BaseName(pool.Name)
 	m.mu.Lock()
 	_, building := m.inflight[name]
+	_, listed := m.listedInflight[name]
 	m.mu.Unlock()
-	if !building && !m.baseInBackoff(pool.Name) {
+	if !building && !listed && verdict.Allow && !m.baseInBackoff(pool.Name) {
 		if room, limited, _ := m.memRoom(pool); limited && room < 1 {
 			return
 		}
 		m.takeMem(1, pool)
 		m.Log.Printf("pool %s: building the base image of the new config; the VMs of the old config take jobs until it is ready", pool.Name)
 		p := *pool
+		var err error
 		// "create" makes the memory budget count the build as a starting VM.
 		m.long(ctx, name, "create", func(ctx context.Context) error {
 			lock := m.baseLock(p.Name)
 			lock.Lock()
 			defer lock.Unlock()
-			return m.ensureBase(ctx, &p)
+			err = m.ensureBase(ctx, &p)
+			return err
 		})
+		if m.Wait && err == nil {
+			// The base is ready: packmule up replaces the old VMs now.
+			return
+		}
 	}
 	for i := range views {
-		views[i].Outdated = false
+		if serving(views[i]) {
+			views[i].Outdated = false
+		}
 	}
 }
 
@@ -1345,6 +1359,11 @@ func (m *Manager) ensureBase(ctx context.Context, pool *config.Pool) error {
 	if age, inBackoff := m.baseBackoffAge(pool.Name); inBackoff {
 		return fmt.Errorf("building the base image failed %s ago; the next try is after 10 minutes", age.Round(time.Second))
 	}
+	// A base of this spec built before may have left its marker: it must
+	// not make this build look ready before it ends.
+	if err := os.Remove(marker); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
 	m.Log.Printf("%s: building the base image for pool %s. The first build downloads an OS image and packages, which can take several minutes.", name, pool.Name)
 	if err := m.Lima.Create(ctx, name, tmpl); err != nil {
 		m.markBaseFailed(pool.Name)
@@ -1469,6 +1488,11 @@ func (m *Manager) forgetGone(insts []lima.Instance) {
 	for name := range m.portClosedAt {
 		if !have[name] {
 			delete(m.portClosedAt, name)
+		}
+	}
+	for name := range m.cleanRetry {
+		if !have[name] {
+			delete(m.cleanRetry, name)
 		}
 	}
 	for name := range m.diskSet {

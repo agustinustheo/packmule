@@ -199,10 +199,35 @@ prepare_slot() { printf 'prepared %s\n' "$1"; }
 	// status and slot-start make the same test; status itself needs bash 4.
 	clean := func() string {
 		t.Helper()
-		return run(`for n in 1 2; do c=0; [[ $(cat "$lib/slot-$n.clean" 2>/dev/null) == "$(clean_stamp)" ]] && c=1; printf 'slot=%s clean=%s, ' "$n" "$c"; done`)
+		return run(`for n in 1 2; do c=0; slot_clean "$n" "$(clean_stamp)" && c=1; printf 'slot=%s clean=%s, ' "$n" "$c"; done`)
 	}
 	if got := clean(); got != "slot=1 clean=1, slot=2 clean=0, " {
 		t.Fatalf("after slot-clean 1: %s", got)
+	}
+	// A clean slot is not wiped again.
+	if got := run("cmd_slot_clean 1"); got != "cleaned\n" {
+		t.Fatalf("slot-clean of a clean slot: %q", got)
+	}
+	// A runner started since, also by an older guest that keeps the stamp,
+	// marks the slot used.
+	used := filepath.Join(dir, "lib", "slot-1.used")
+	os.WriteFile(used, nil, 0o600)
+	if got := clean(); got != "slot=1 clean=0, slot=2 clean=0, " {
+		t.Fatalf("after a runner started: %s", got)
+	}
+	run("cmd_slot_stop 1")
+	if got := clean(); got != "slot=1 clean=0, slot=2 clean=0, " {
+		t.Fatalf("after slot-stop: %s", got)
+	}
+	// A runner update during the wipe leaves the slot unclean.
+	if got := run(`prepare_slot() { echo 2.331.0 > "$dist/version"; }; cmd_slot_clean 1`); got != "cleaned\n" {
+		t.Fatalf("slot-clean during a runner update: %q", got)
+	}
+	if got := clean(); got != "slot=1 clean=0, slot=2 clean=0, " {
+		t.Fatalf("after a runner update during the wipe: %s", got)
+	}
+	if got := run("cmd_slot_clean 1"); got != "prepared runner1\ncleaned\n" {
+		t.Fatalf("slot-clean after the update: %q", got)
 	}
 	// A slot cleaned for other settings or another runner is not clean.
 	os.WriteFile(filepath.Join(dir, "etc", "keep_cache"), nil, 0o600)
@@ -210,8 +235,25 @@ prepare_slot() { printf 'prepared %s\n' "$1"; }
 		t.Fatalf("after keep_cache changed: %s", got)
 	}
 	os.Remove(filepath.Join(dir, "etc", "keep_cache"))
-	os.WriteFile(filepath.Join(dir, "dist", "version"), []byte("2.331.0\n"), 0o600)
+	os.WriteFile(filepath.Join(dir, "dist", "version"), []byte("2.332.0\n"), 0o600)
 	if got := clean(); got != "slot=1 clean=0, slot=2 clean=0, " {
 		t.Fatalf("after a runner update: %s", got)
+	}
+}
+
+// The runner and the jobs of a slot must not inherit the slot lock: a process
+// a job leaves behind would hold it and block every later clean and start.
+func TestSlotUserCommandsCloseTheSlotLock(t *testing.T) {
+	n := 0
+	for _, line := range strings.Split(GuestScript(), "\n") {
+		if strings.Contains(line, "runuser ") {
+			n++
+			if !strings.HasSuffix(strings.TrimSpace(line), "9>&-") {
+				t.Errorf("runuser without 9>&-: %s", line)
+			}
+		}
+	}
+	if n == 0 {
+		t.Fatal("no runuser in the guest script")
 	}
 }

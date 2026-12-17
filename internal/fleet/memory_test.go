@@ -313,6 +313,23 @@ func TestBaseBuildCoversOneCreateOnly(t *testing.T) {
 	}
 }
 
+// A base built in the background while old VMs serve has no VM create of its
+// own. On vz its memory is unknown and must still count as starting.
+func TestBackgroundBaseBuildCountsAsStarting(t *testing.T) {
+	m, _, _, _ := newManager(t, memYAML)
+	m.init()
+	base := lima.Instance{Name: vmspec.BaseName("build"), Status: lima.StatusRunning, Memory: int64(4 * config.GiB), VMType: "vz"}
+	m.inflight = map[string]string{base.Name: "create"}
+	if running, starting, _ := m.vmMemory([]lima.Instance{base}); running != 0 || starting != int64(4*config.GiB) {
+		t.Fatalf("running %d, starting %d; want the base's 4 GiB as starting", running, starting)
+	}
+	// A VM create that waits for the build clones once the base stops.
+	m.inflight["packmule-build-1"] = "create"
+	if running, starting, _ := m.vmMemory([]lima.Instance{base}); running != 0 || starting != int64(4*config.GiB) {
+		t.Fatalf("running %d, starting %d; want 4 GiB starting in all", running, starting)
+	}
+}
+
 func TestPendingReservationWaitsForItsOwnCreate(t *testing.T) {
 	h := newCoordHarness(t)
 	m, _, _, _ := newCoordinatedManager(t, h, coordinatedYAML(h.agent.BaseURL))

@@ -65,6 +65,14 @@ func (m *Manager) vmMemory(insts []lima.Instance) (running, starting, unused int
 				used = rss(in.DriverPID)
 			}
 			if pool, ok := strings.CutSuffix(strings.TrimPrefix(in.Name, vmspec.Prefix), "-base"); ok {
+				if used <= 0 && a == "create" {
+					// A base built in the background while old VMs serve
+					// (vz): its memory is unknown, so it counts as starting,
+					// and a VM create that waits for it counts no more.
+					baseRuns[pool] = true
+					starting += in.Memory
+					continue
+				}
 				if used <= 0 {
 					// What a base VM still takes is unknown (vz): the create
 					// it builds for counts as starting instead, below.
