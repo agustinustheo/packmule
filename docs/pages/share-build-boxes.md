@@ -32,7 +32,7 @@ Run `packmule run` from a **client** (such as your laptop) on build boxes hosted
 
 4. **Client:** paste the output into `remote.targets` in `packmule.yaml` (if it exists, paste only the `- name:` items). Each entry pins the VM's SSH host key, which persists across VM replacements.
 
-5. **Client:** test by box name or `host:` alias (you can rename `host:` freely):
+5. **Client:** test by box name or `host:` alias (you can rename `host:` freely). A host's own build box also matches `host.name` and its short name without a leading `packmule-`, so the same `--target` command works on every machine:
 
    ```sh
    packmule run --target host2-packmule-build-1 --fallback fail -- hostname

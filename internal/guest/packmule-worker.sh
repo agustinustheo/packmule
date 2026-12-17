@@ -4,7 +4,8 @@
 #   packmule-worker init <mirror-id>...
 #   packmule-worker run --checkout <id> --repo <mirror-id> --ref <ref> \
 #     --snapshot <commit> --base <commit|-> --token <token> --prefix <dir> \
-#     [--subs64 <list>] [--setup64 <spec>] [--wait <seconds>] -- <base64 command>
+#     [--subs64 <list>] [--setup64 <spec>] [--wait <seconds>] [--memory <bytes>] \
+#     -- <base64 command>
 #
 # Exit codes before the job starts: 2 bad request, 75 worktree busy, 76 all
 # slots busy, 77 this build box takes no new jobs, 78 checkout failed, 79
@@ -23,7 +24,7 @@ state=$HOME/packmule
 mirrors=$state/mirrors
 worktrees=$state/worktrees
 jobs=$HOME/.packmule/jobs
-mkdir -p "$mirrors" "$worktrees" "$state/locks" "$state/used" "$state/setup" "$jobs"
+mkdir -p "$mirrors" "$worktrees" "$state/locks" "$state/used" "$state/setup" "$state/stats" "$jobs"
 
 fail() {
   local code=$1
@@ -51,7 +52,7 @@ fi
 
 [[ ${1:-} == run ]] || fail 2 "usage: packmule-worker init|run"
 shift
-checkout='' repo='' ref='' snapshot='' base='' token='' prefix='' subs64='' setup64='' wait=60
+checkout='' repo='' ref='' snapshot='' base='' token='' prefix='' subs64='' setup64='' wait=60 mem_arg='' mem_set=0
 while [[ $# -gt 0 ]]; do
   case $1 in
     --checkout) checkout=$2; shift 2 ;;
@@ -64,6 +65,7 @@ while [[ $# -gt 0 ]]; do
     --subs64) subs64=$2; shift 2 ;;
     --setup64) setup64=$2; shift 2 ;;
     --wait) wait=$2; shift 2 ;;
+    --memory) mem_arg=$2; mem_set=1; shift 2 ;;
     --) shift; break ;;
     *) fail 2 "unknown worker argument '$1'" ;;
   esac
@@ -78,6 +80,9 @@ hex "$token" 32 || fail 2 "job token is not valid"
 [[ -z $prefix ]] || safe_path "$prefix" || fail 2 "directory '$prefix' is not inside the checkout"
 [[ $command64 =~ ^[A-Za-z0-9+/=]+$ ]] || fail 2 "command is not valid"
 [[ $wait =~ ^[0-9]{1,4}$ ]] || fail 2 "wait time is not valid"
+if ((mem_set)); then
+  [[ $mem_arg =~ ^[0-9]{1,15}$ ]] || fail 2 "memory limit is not valid"
+fi
 command=$(printf '%s' "$command64" | base64 -d) || fail 2 "command is not valid"
 
 sub_shas=() sub_mirrors=() sub_refs=() sub_bases=() sub_paths=()
@@ -125,9 +130,10 @@ prune() {
 }
 
 lane=''
+stats_file=$state/stats/$token
 cleanup() {
   local i
-  rm -f "$jobs/$$"
+  rm -f "$jobs/$$" "$stats_file"
   export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null
   git -C "$mirrors/$repo.git" update-ref -d "$ref" 2>/dev/null || true
   for i in "${!sub_refs[@]}"; do
@@ -282,19 +288,132 @@ if [[ -n $setup_cmd ]]; then
   fi
 fi
 
+now_ms() {
+  local t
+  t=$(date +%s%3N 2>/dev/null || true)
+  if [[ $t =~ ^[0-9]+$ ]]; then
+    printf '%s\n' "$t"
+  else
+    printf '%s\n' "$((SECONDS * 1000))"
+  fi
+}
+
+fmt_elapsed() {
+  local ms=$1 total_s
+  ((ms >= 0)) || ms=0
+  if ((ms < 60000)); then
+    awk -v ms="$ms" 'BEGIN { printf "%.1fs", ms / 1000.0 }'
+  else
+    total_s=$((ms / 1000))
+    if ((total_s < 3600)); then
+      printf '%dm%ds' "$((total_s / 60))" "$((total_s % 60))"
+    else
+      printf '%dh%02dm%02ds' "$((total_s / 3600))" "$(((total_s % 3600) / 60))" "$((total_s % 60))"
+    fi
+  fi
+}
+
+fmt_bytes() {
+  awk -v b="$1" 'BEGIN {
+    if (b >= 1073741824) printf "%.1fGiB", b / 1073741824.0
+    else if (b >= 1048576) printf "%.0fMiB", b / 1048576.0
+    else printf "%.0fKiB", b / 1024.0
+  }'
+}
+
+mem_limit=0
+if ((mem_set)); then
+  mem_limit=$mem_arg
+elif [[ -r /etc/packmule/job_memory ]]; then
+  cfg_mem=$(tr -dc '0-9' < /etc/packmule/job_memory 2>/dev/null || true)
+  if [[ $cfg_mem =~ ^[0-9]{1,15}$ ]]; then
+    mem_limit=$cfg_mem
+  fi
+fi
+
+uid=$(id -u)
+runtime_dir=${XDG_RUNTIME_DIR:-/run/user/$uid}
+user_bus=${DBUS_SESSION_BUS_ADDRESS:-unix:path=$runtime_dir/bus}
+unit=packmule-job-$token.scope
+use_scope=0
+mem_delegated=0
+if command -v systemd-run >/dev/null 2>&1 && [[ -S $runtime_dir/bus ]] &&
+  XDG_RUNTIME_DIR=$runtime_dir DBUS_SESSION_BUS_ADDRESS=$user_bus systemctl --user show-environment >/dev/null 2>&1; then
+  use_scope=1
+  if grep -qw memory "/sys/fs/cgroup/user.slice/user-${uid}.slice/user@${uid}.service/cgroup.controllers" 2>/dev/null; then
+    mem_delegated=1
+  fi
+fi
+
+mem_enforced=0
+if ((mem_limit > 0)); then
+  if ((use_scope && mem_delegated)); then
+    mem_enforced=$mem_limit
+  else
+    printf 'packmule: warning: cannot enforce %s memory limit (systemd user memory cgroup is unavailable).\n' "$(fmt_bytes "$mem_limit")"
+  fi
+fi
+
 cd "$worktree${prefix:+/$prefix}" || fail 78 "directory '$prefix' does not exist in the snapshot. Nothing ran."
 printf 'packmule: running on %s, slot %s.\n' "$(hostname)" "$slot"
 printf '__PACKMULE_STARTED_%s__\n' "$token"
 exec 1>&3 3>&-
 unset GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0
 export PACKMULE_JOB=1
-# The job runs in its own session. When the client goes away, ssh closes our
-# standard input, and the watcher stops the whole job.
+start_ms=$(now_ms)
+
+read -r -d '' scope_runner <<'EOF' || true
+cmd=$1
+stats=$2
 set +e
 (
-  exec {slot_fd}>&- {wfd}>&-
-  exec setsid bash -lc "$node_use$command" < /dev/null
+  printf '50\n' > /proc/self/oom_score_adj 2>/dev/null || true
+  exec setsid bash -lc "$cmd" < /dev/null
 ) &
+jpid=$!
+trap 'kill -TERM -- "-$jpid" 2>/dev/null || kill -TERM "$jpid" 2>/dev/null || true' TERM INT
+wait "$jpid"
+rc=$?
+if ((rc > 128)); then
+  wait "$jpid" 2>/dev/null || true
+fi
+cg=$(awk -F: '$1 == "0" {print $3; exit}' /proc/self/cgroup 2>/dev/null)
+peak=''
+oom=''
+if [[ -n $cg ]]; then
+  [[ -r /sys/fs/cgroup$cg/memory.peak ]] && peak=$(cat "/sys/fs/cgroup$cg/memory.peak" 2>/dev/null || true)
+  [[ -r /sys/fs/cgroup$cg/memory.events ]] && oom=$(awk '$1 == "oom_kill" {print $2; exit}' "/sys/fs/cgroup$cg/memory.events" 2>/dev/null || true)
+fi
+printf 'peak=%s\noom=%s\n' "${peak:-}" "${oom:-0}" > "$stats" 2>/dev/null || true
+exit "$rc"
+EOF
+
+# The job runs in its own transient systemd scope (when available) and session.
+# When the client goes away, ssh closes our standard input, and the watcher
+# stops the whole job.
+set +e
+if ((use_scope)); then
+  sr_args=(
+    --user --scope --quiet
+    "--unit=$unit"
+    -p MemoryAccounting=yes
+    -p OOMPolicy=continue
+    -p TimeoutStopSec=10s
+  )
+  if ((mem_enforced > 0)); then
+    sr_args+=(-p "MemoryMax=$mem_enforced" -p MemorySwapMax=0)
+  fi
+  (
+    exec {slot_fd}>&- {wfd}>&-
+    exec env XDG_RUNTIME_DIR="$runtime_dir" DBUS_SESSION_BUS_ADDRESS="$user_bus" \
+      systemd-run "${sr_args[@]}" -- bash -c "$scope_runner" _ "$node_use$command" "$stats_file"
+  ) &
+else
+  (
+    exec {slot_fd}>&- {wfd}>&-
+    exec setsid bash -lc "$node_use$command" < /dev/null
+  ) &
+fi
 child=$!
 # A background command without job control reads /dev/null, so the watcher gets
 # the real standard input through fd 4. It must not hold stdout or stderr, or
@@ -309,16 +428,65 @@ child=$!
   # The client went away. Stop every process of the job, also after its
   # first process ended, before the worker lets the locks go.
   trap '' TERM
+  if ((use_scope)); then
+    XDG_RUNTIME_DIR=$runtime_dir DBUS_SESSION_BUS_ADDRESS=$user_bus \
+      systemctl --user stop "$unit" > /dev/null 2>&1 || true
+  fi
   kill -TERM -- "-$child" 2>/dev/null
+  kill -TERM "$child" 2>/dev/null
   for _ in {1..20}; do
-    kill -0 -- "-$child" 2>/dev/null || exit 0
+    if ! kill -0 -- "-$child" 2>/dev/null && ! kill -0 "$child" 2>/dev/null; then
+      exit 0
+    fi
+    if ((use_scope)); then
+      XDG_RUNTIME_DIR=$runtime_dir DBUS_SESSION_BUS_ADDRESS=$user_bus \
+        systemctl --user stop "$unit" > /dev/null 2>&1 || true
+    fi
     sleep 0.5
   done
   kill -KILL -- "-$child" 2>/dev/null
+  kill -KILL "$child" 2>/dev/null
 } 4<&0 < /dev/null > /dev/null 2>&1 &
 watcher=$!
 wait "$child"
 status=$?
 kill "$watcher" 2>/dev/null
 wait "$watcher" 2>/dev/null
+if ((use_scope)); then
+  XDG_RUNTIME_DIR=$runtime_dir DBUS_SESSION_BUS_ADDRESS=$user_bus \
+    systemctl --user stop "$unit" > /dev/null 2>&1 || true
+fi
+
+peak='' oom=0
+if [[ -r $stats_file ]]; then
+  while IFS='=' read -r k v; do
+    case $k in
+      peak) [[ $v =~ ^[0-9]+$ ]] && peak=$v ;;
+      oom) [[ $v =~ ^[0-9]+$ ]] && oom=$v ;;
+    esac
+  done < "$stats_file"
+fi
+elapsed=$(fmt_elapsed "$(($(now_ms) - start_ms))")
+summary="packmule: finished in $elapsed"
+if [[ -n $peak ]]; then
+  summary+=", peak memory $(fmt_bytes "$peak")"
+fi
+if ((oom > 0)); then
+  if ((mem_enforced > 0)); then
+    if ((status != 0)); then
+      summary+=" (OOM killed at $(fmt_bytes "$mem_enforced") limit)"
+    else
+      summary+=" (hit $(fmt_bytes "$mem_enforced") memory limit; $oom OOM kill)"
+    fi
+  else
+    summary+=" (OOM killed)"
+  fi
+elif ((mem_enforced > 0)); then
+  if [[ -z $peak && $status -eq 137 ]]; then
+    summary+=" (killed, exit 137; limit $(fmt_bytes "$mem_enforced"))"
+  else
+    summary+=" (limit $(fmt_bytes "$mem_enforced"))"
+  fi
+fi
+printf '%s.\n' "$summary" >&2 || true
 exit "$status"

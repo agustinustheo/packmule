@@ -295,6 +295,9 @@ type BuildboxSpec struct {
 	// AuthorizedKeys are public keys, or files holding them, that may run
 	// jobs. The packmule client key of this host is always allowed.
 	AuthorizedKeys []string `yaml:"authorized_keys"`
+	// JobMemory is an optional per-job cgroup memory limit (e.g. 4GiB) enforced
+	// on each build-box job so one OOM kills only that job. 0: no per-job limit.
+	JobMemory Size `yaml:"job_memory"`
 }
 
 // Remote lists build boxes on other machines for `packmule run`.
@@ -780,6 +783,14 @@ func (c *Config) Validate() error {
 					add("%s: port %s is also used by pool %q", where, key, other)
 				}
 				ports[key] = p.Name
+			}
+			if b.JobMemory > 0 {
+				if b.JobMemory < 64*MiB {
+					add("%s: buildbox.job_memory must be at least 64MiB", where)
+				}
+				if b.JobMemory > p.Memory {
+					add("%s: buildbox.job_memory %s is more than pool memory %s", where, b.JobMemory, p.Memory)
+				}
 			}
 		default:
 			add("%s: kind must be runner or buildbox, not %q", where, p.Kind)

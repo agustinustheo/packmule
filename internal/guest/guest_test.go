@@ -141,6 +141,18 @@ func TestPauseReasonReachesTheWorker(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(etc, "paused")); err == nil {
 		t.Fatal("a reason without paused must not pause the build box")
 	}
+	// job_memory is sent only when > 0, written to $etc/job_memory, and cleared when 0.
+	if in, _ := ConfigureInput(Settings{Kind: "buildbox", Slots: 2}); strings.Contains(string(in), "job_memory") {
+		t.Fatalf("ConfigureInput must omit job_memory when 0: %s", in)
+	}
+	configure(Settings{Kind: "buildbox", Slots: 2, JobMemory: 4 << 30})
+	if b, err := os.ReadFile(filepath.Join(etc, "job_memory")); err != nil || strings.TrimSpace(string(b)) != "4294967296" {
+		t.Fatalf("job_memory file = %q, %v", b, err)
+	}
+	configure(Settings{Kind: "buildbox", Slots: 2})
+	if _, err := os.Stat(filepath.Join(etc, "job_memory")); err == nil {
+		t.Fatal("clearing job_memory must remove $etc/job_memory")
+	}
 }
 
 // With keep_cache, a runner slot reuses its pnpm store, so its .env names the

@@ -414,11 +414,36 @@ cmd_drop_caches() {
   printf 'dropped\n'
 }
 
+# ensure_builder_cgroup delegates cgroup v2 controllers to the builder user's
+# systemd manager and enables lingering so non-interactive SSH jobs can launch
+# transient user scopes with MemoryAccounting and MemoryMax.
+ensure_builder_cgroup() {
+  [[ -d /run/systemd/system ]] || return 0
+  local buid dropin want changed=0
+  buid=$(id -u builder 2>/dev/null) || return 0
+  dropin=/etc/systemd/system/user@.service.d/60-packmule.conf
+  want=$'[Service]\nDelegate=memory pids cpu io\n'
+  if [[ ! -f $dropin ]] || [[ "$(cat "$dropin" 2>/dev/null || true)"$'\n' != "$want" ]]; then
+    install -d -m 755 /etc/systemd/system/user@.service.d
+    printf '%s' "$want" > "$dropin"
+    systemctl daemon-reload
+    changed=1
+  fi
+  if [[ ! -f /var/lib/systemd/linger/builder ]]; then
+    loginctl enable-linger builder
+  fi
+  if ((changed)) && [[ $(builder_jobs) -eq 0 ]]; then
+    systemctl restart "user@${buid}.service" >/dev/null 2>&1 || true
+  else
+    systemctl start "user@${buid}.service" >/dev/null 2>&1 || true
+  fi
+}
+
 # configure reads "key base64-value" lines on standard input. Its argument is
 # a hash of the input, which status reports so the host can skip unchanged
 # settings.
 cmd_configure() {
-  local hash=${1:-} key value restart_ssh=0 decoded keep_cache=0
+  local hash=${1:-} key value restart_ssh=0 decoded keep_cache=0 job_memory='' kind_val=''
   [[ $hash =~ ^[0-9a-f]{1,64}$ ]] || die "configure needs the settings hash"
   install -d -m 755 "$etc"
   while read -r key value; do
@@ -427,6 +452,7 @@ cmd_configure() {
     case $key in
       kind)
         [[ $decoded =~ ^(runner|buildbox)$ ]] || die "kind '$decoded' is not valid"
+        kind_val=$decoded
         printf '%s\n' "$decoded" > "$etc/kind"
         ;;
       slots)
@@ -447,6 +473,10 @@ cmd_configure() {
         ;;
       keep_cache)
         [[ $decoded == 1 ]] && keep_cache=1
+        ;;
+      job_memory)
+        [[ $decoded =~ ^[0-9]{1,15}$ ]] || die "job_memory '$decoded' is not valid"
+        job_memory=$decoded
         ;;
       authorized_keys)
         install -d -m 755 "$etc/authorized_keys"
@@ -470,8 +500,16 @@ cmd_configure() {
         ;;
     esac
   done
-  # The host sends keep_cache only when it is set.
+  # The host sends keep_cache and job_memory only when set.
   if ((keep_cache)); then touch "$etc/keep_cache"; else rm -f "$etc/keep_cache"; fi
+  if [[ -n $job_memory && $job_memory != 0 ]]; then
+    printf '%s\n' "$job_memory" > "$etc/job_memory"
+  else
+    rm -f "$etc/job_memory"
+  fi
+  if [[ $kind_val == buildbox ]]; then
+    ensure_builder_cgroup
+  fi
   if ((restart_ssh)); then
     systemctl restart ssh.service
   fi
