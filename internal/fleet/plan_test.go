@@ -475,6 +475,13 @@ func TestClosedPortBuildbox(t *testing.T) {
 	if plan := Decide(one); !reflect.DeepEqual(plan.Stop, []string{"packmule-build-2"}) || !reflect.DeepEqual(plan.Restart, []string{"packmule-build-1"}) {
 		t.Fatalf("scaled to 1: restart box 1 and stop box 2, got %+v", plan)
 	}
+	// A busy box counts first: the idle one stops, even with a lower number.
+	busyTwo := buildVM(2, 1, 2)
+	busyTwo.PortClosed, busyTwo.PortClosedFor = true, portClosedAfter
+	mixed := Input{Pool: buildPool(1, 1, 2), Pinned: true, Verdict: allow, VMs: []VMView{closed, busyTwo}}
+	if plan := Decide(mixed); !reflect.DeepEqual(plan.Stop, []string{"packmule-build-1"}) || len(plan.Restart) != 0 {
+		t.Fatalf("scaled to 1 with box 2 busy: stop box 1, got %+v", plan)
+	}
 	closed.Guest.Jobs = 1
 	down := Input{Pool: buildPool(0, 0, 2), Pinned: true, Verdict: allow, VMs: []VMView{closed}}
 	if plan := Decide(down); len(plan.Stop)+len(plan.Restart) != 0 {

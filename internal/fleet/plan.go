@@ -241,9 +241,19 @@ func Decide(in Input) Plan {
 	// Like scale-down, keep the lowest numbers: the first ones fill what
 	// the pool needs, the rest stop.
 	sort.Slice(closed, func(i, j int) bool { return closed[i].N < closed[j].N })
+	// A box that may not stop counts first, so it is never the one kept
+	// in place of an idle one.
+	canStop := func(vm VMView) bool {
+		return vm.Guest != nil && !vm.activeWork() && (in.Pinned || vm.IdleFor >= pool.IdleTimeout.D())
+	}
+	for _, vm := range closed {
+		if !canStop(vm) {
+			spare++
+		}
+	}
 	for _, vm := range closed {
 		idle := vm.Guest != nil && !vm.activeWork()
-		if spare >= desired && idle && (in.Pinned || vm.IdleFor >= pool.IdleTimeout.D()) {
+		if canStop(vm) && spare >= desired {
 			if pool.ScaleDown == config.ScaleDownDelete {
 				plan.Delete = append(plan.Delete, vm.Name)
 			} else {
@@ -253,7 +263,9 @@ func Decide(in Input) Plan {
 			recovering--
 			continue
 		}
-		spare++
+		if canStop(vm) {
+			spare++
+		}
 		switch {
 		case !in.Verdict.Allow && in.StopWhenBusy && idle:
 			// stop_vms_when_busy stops it like the other idle VMs.
