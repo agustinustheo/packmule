@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Redirecting to packmule.run</title>
   <meta name="robots" content="noindex">
+  <link rel="icon" href="/favicon.ico" sizes="16x16 32x32 48x48">
   <link rel="canonical" href="https://packmule.run/">
   <noscript><meta http-equiv="refresh" content="4; url=https://packmule.run/"></noscript>
   <style>
@@ -23,8 +24,10 @@
     <small id="stuck" hidden>Not moving? Go to <a id="go" href="https://packmule.run/">packmule.run</a>.</small>
   </main>
   <script>
-    // Keep the path and query, so packmule.sh/x goes to packmule.run/x.
-    const target = "https://packmule.run" + location.pathname + location.search + location.hash;
+    // Keep the host part and the path, so packmule.sh/x goes to packmule.run/x
+    // and docs.packmule.sh/x goes to docs.packmule.run/x.
+    const site = location.hostname.startsWith("docs.") ? "https://docs.packmule.run" : "https://packmule.run";
+    const target = site + location.pathname + location.search + location.hash;
     document.getElementById("go").href = target;
     // Leave the picture up for a moment once it has loaded, but never wait more than 5 seconds.
     const go = () => location.replace(target);
