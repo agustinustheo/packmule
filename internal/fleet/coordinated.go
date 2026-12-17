@@ -14,6 +14,7 @@ import (
 	"github.com/agustinustheo/packmule/internal/guest"
 	"github.com/agustinustheo/packmule/internal/hostload"
 	"github.com/agustinustheo/packmule/internal/lima"
+	"github.com/agustinustheo/packmule/internal/vmspec"
 )
 
 type coordPoolInput struct {
@@ -201,6 +202,16 @@ func (m *Manager) passCoordinatedPools(ctx context.Context, inputs []coordPoolIn
 			}
 		}
 		startedAny := m.provisionPendingReservations(ctx, cs, acted, plan, cs.verdict)
+		// The planner charged the memory of the VMs it starts: the next
+		// reports must count them as starting, not as cold VMs again.
+		for i := range cs.views {
+			if slices.Contains(plan.Start, cs.views[i].Name) {
+				cs.views[i].InFlight = true
+			}
+		}
+		for _, n := range plan.Create {
+			cs.views = append(cs.views, VMView{Name: vmspec.VMName(cs.pool.Name, n), N: n, InFlight: true})
+		}
 		if startedAny {
 			// Check GitHub once immediately in case a runner came online quickly.
 			m.checkProvisioningOnline(ctx, cs)
@@ -439,6 +450,7 @@ func (m *Manager) buildPoolReport(cs *coordPoolState, includeUpdates bool) (coor
 	unavailableSlots := 0
 	existingUsableVMs := 0
 	brokenVMs := 0
+	stoppedVMs := 0
 
 	for _, vm := range cs.views {
 		switch {
@@ -498,15 +510,27 @@ func (m *Manager) buildPoolReport(cs *coordPoolState, includeUpdates bool) (coor
 		default:
 			if !vm.Outdated {
 				existingUsableVMs++
+				stoppedVMs++
 			}
 		}
 	}
 
+	// cold are the VMs up to vms.max that do not run: stopped ones and those
+	// that would have to be made. A Broken VM's slots are already
+	// unavailable above.
+	cold := max(0, pool.VMs.Max-(existingUsableVMs-stoppedVMs)-brokenVMs)
 	if !cs.baseValid && m.baseInBackoff(pool.Name) {
-		// A Broken VM's slots are already unavailable above.
-		if uncreatable := pool.VMs.Max - existingUsableVMs - brokenVMs; uncreatable > 0 {
-			unavailableSlots += uncreatable * limit
-		}
+		creatable := max(0, pool.VMs.Max-existingUsableVMs-brokenVMs)
+		unavailableSlots += creatable * limit
+		cold = max(0, cold-creatable)
+	}
+	// Cold VMs need memory to start: the slots of those that do not fit now
+	// are unavailable, so the coordinator places the job on another host.
+	// Each pool offers what fits on its own; when jobs for two pools need the
+	// same memory, the second one's reservation fails at once, and the routing
+	// action falls back (packmule-preferred) or reserves again (packmule-only).
+	if room, limited, _ := m.memRoom(&pool); limited {
+		unavailableSlots += (cold - min(cold, room)) * limit
 	}
 
 	accepting := verdict.Allow && cs.runnerBlock == "" && pool.VMs.Max > 0
@@ -736,6 +760,35 @@ func (m *Manager) processPoolCancellations(ctx context.Context, cs *coordPoolSta
 }
 
 func (m *Manager) validatePendingReservations(cs *coordPoolState, verdict hostload.Verdict) {
+	// A pool with no VM that runs or starts needs a new one, and when none
+	// fits in memory the reservation fails at once, so the routing action can
+	// fall back or reserve again instead of waiting for the provision timeout.
+	noMem := ""
+	if room, limited, why := m.memRoom(&cs.pool); limited && room == 0 {
+		noMem = why
+		// A VM that starts, or a running one with a slot left within the
+		// active slots, can still take the job.
+		limit := activeSlots(&cs.pool, verdict)
+		for _, v := range cs.views {
+			if v.Leaving {
+				continue
+			}
+			if v.InFlight || (v.Status == lima.StatusRunning && (v.Guest == nil || !v.Guest.Ready || hasOpenSlot(v.Guest, limit))) {
+				noMem = ""
+			}
+		}
+		// A create is in flight before Lima lists its VM, while the base
+		// image builds; one that ended after the list still counts.
+		m.mu.Lock()
+		for _, inflight := range []map[string]string{m.inflight, m.listedInflight} {
+			for name, a := range inflight {
+				if p, _, ok := vmspec.ParseVMName(name); ok && p == cs.pool.Name && a != "stop" && a != "delete" {
+					noMem = ""
+				}
+			}
+		}
+		m.mu.Unlock()
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	for _, lr := range m.reservations {
@@ -759,6 +812,11 @@ func (m *Manager) validatePendingReservations(cs *coordPoolState, verdict hostlo
 			lr.Error = cs.runnerBlock
 			lr.NeedsReport = true
 			continue
+		}
+		if noMem != "" {
+			lr.State = coordinator.StateFailed
+			lr.Error = noMem
+			lr.NeedsReport = true
 		}
 	}
 }
@@ -992,4 +1050,16 @@ func (m *Manager) DrainCoordinator() {
 	if _, err := m.Coordinator.Heartbeat(ctx, req); err != nil {
 		m.Log.Printf("coordinator drain: %v", err)
 	}
+}
+
+// hasOpenSlot reports whether one of slots 1..limit has no job and no
+// listener: a job in a slot above limit, left from before the owner became
+// active, does not fill the slots that may take work.
+func hasOpenSlot(g *guest.Status, limit int) bool {
+	for slot := 1; slot <= limit; slot++ {
+		if s, _ := g.Slot(slot); !s.Worker && !s.Listener {
+			return true
+		}
+	}
+	return false
 }

@@ -27,7 +27,7 @@
     header { display: flex; align-items: center; gap: 1.5rem; padding: .8rem 1.5rem; border-bottom: 2px solid; position: sticky; top: 0; background: var(--paper); z-index: 2; }
     header .brand { font: bold 1.3rem monospace; text-decoration: none; margin-right: auto; }
     header a:not(.brand) { font-size: .9rem; }
-    header .version-select { font: .85rem monospace; color: var(--ink); background: var(--paper); border: 2px solid var(--ink); padding: .2rem .4rem; }
+    header .version-select { appearance: none; -webkit-appearance: none; border-radius: 0; cursor: pointer; font: .85rem monospace; color: var(--ink); border: 2px solid var(--ink); padding: .3rem 2rem .3rem .7rem; background: var(--paper) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 8'%3E%3Cpath d='M1 1.5l5 5 5-5' fill='none' stroke='%23111' stroke-width='1.6'/%3E%3C/svg%3E") no-repeat right .65rem center / .7rem; }
     .wrap { display: grid; grid-template-columns: 15rem minmax(0, 1fr); max-width: 72rem; margin: auto; }
     aside { padding: 1.5rem; border-right: 1px solid #ccc; position: sticky; top: 3.5rem; align-self: start; max-height: calc(100vh - 3.5rem); overflow: auto; }
     aside .group { font: bold .75rem monospace; text-transform: uppercase; letter-spacing: .08em; margin: 1.4rem 0 .4rem; }

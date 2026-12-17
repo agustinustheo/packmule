@@ -19,6 +19,7 @@ import (
 
 	"github.com/agustinustheo/packmule/internal/config"
 	"github.com/agustinustheo/packmule/internal/coordinator"
+	"github.com/agustinustheo/packmule/internal/diskio"
 	"github.com/agustinustheo/packmule/internal/github"
 	"github.com/agustinustheo/packmule/internal/guest"
 	"github.com/agustinustheo/packmule/internal/hostload"
@@ -55,6 +56,9 @@ type Manager struct {
 	Wait bool
 	// Now is the clock. Tests replace it.
 	Now func() time.Time
+	// RSS returns the memory a process uses. Tests replace it; nil is
+	// hostload.ProcessRSS.
+	RSS func(pid int) int64
 
 	mu       sync.Mutex
 	inflight map[string]string
@@ -67,6 +71,11 @@ type Manager struct {
 	baseLocks      map[string]*sync.Mutex
 	repoChecks     map[string]repoCheck
 	lastNotes      map[string]string
+	// diskErr is the last disk limit error logged per VM, so it is logged once.
+	diskErr map[string]string
+	// diskSet holds the VMs this agent gave disk limits, so it removes them
+	// when the config drops disk_io.
+	diskSet        map[string]bool
 	nextStandalone time.Time
 	lastPrune      map[string]time.Time
 	versionAt      time.Time
@@ -74,6 +83,8 @@ type Manager struct {
 	updating       map[string]bool
 	wg             sync.WaitGroup
 	lastVerdict    *hostload.Verdict
+	// mem is the memory new VMs may still take in this pass.
+	mem            memBudget
 	displayAwakeAt time.Time
 	// While the host refuses work only because the owner uses it,
 	// ownerFirstAt and ownerLastAt are the first and the last owner activity
@@ -114,6 +125,8 @@ func (m *Manager) init() {
 	m.baseLocks = map[string]*sync.Mutex{}
 	m.repoChecks = map[string]repoCheck{}
 	m.lastNotes = map[string]string{}
+	m.diskErr = map[string]string{}
+	m.diskSet = map[string]bool{}
 	m.lastPrune = map[string]time.Time{}
 	m.updating = map[string]bool{}
 	m.vmBusy = map[string]bool{}
@@ -226,6 +239,10 @@ func (m *Manager) sampleLoad(ctx context.Context, insts []lima.Instance) (hostlo
 
 func (m *Manager) verdict(ctx context.Context, insts []lima.Instance) hostload.Verdict {
 	load, err := m.sampleLoad(ctx, insts)
+	mem := m.newMemBudget(load, err == nil, insts)
+	m.mu.Lock()
+	m.mem = mem
+	m.mu.Unlock()
 	var v hostload.Verdict
 	now := m.Now()
 	if err != nil {
@@ -306,6 +323,7 @@ func (m *Manager) observeAndMaintain(ctx context.Context, pool *config.Pool, ins
 		return "", nil, "", err
 	}
 	views = m.observe(ctx, pool, insts, spec, verdict, true)
+	m.applyDiskIO(pool, views, insts)
 	if pool.Kind == config.KindRunner {
 		block = m.runnerBlock(ctx, pool)
 		if block == "" {
@@ -317,7 +335,11 @@ func (m *Manager) observeAndMaintain(ctx context.Context, pool *config.Pool, ins
 }
 
 func (m *Manager) planAndApply(ctx context.Context, pool *config.Pool, pinned bool, views []VMView, queued int, verdict hostload.Verdict, runnerBlock string) Plan {
+	room, limited, why := m.memRoom(pool)
 	plan := Decide(Input{
+		MemLimited:   limited,
+		MemRoom:      room,
+		MemNote:      why,
 		Pool:         *pool,
 		Pinned:       pinned,
 		VMs:          views,
@@ -328,6 +350,21 @@ func (m *Manager) planAndApply(ctx context.Context, pool *config.Pool, pinned bo
 		InBackoff:    m.inBackoff,
 	})
 	m.logNotes(pool.Name, plan.Notes)
+	// A create or start that already runs is counted as starting.
+	m.mu.Lock()
+	n := 0
+	for _, name := range plan.Start {
+		if m.inflight[name] == "" {
+			n++
+		}
+	}
+	for _, i := range plan.Create {
+		if m.inflight[vmspec.VMName(pool.Name, i)] == "" {
+			n++
+		}
+	}
+	m.mu.Unlock()
+	m.takeMem(n, pool)
 	m.apply(ctx, pool, plan, views, verdict)
 	return plan
 }
@@ -343,6 +380,110 @@ func (m *Manager) passPool(ctx context.Context, pool *config.Pool, pinned bool, 
 		queued = m.queued(ctx, pool)
 	}
 	return m.planAndApply(ctx, pool, pinned, views, queued, verdict, block), nil
+}
+
+// poolLimits returns the pool's disk limits and whether its config sets any.
+func (m *Manager) poolLimits(pool *config.Pool) (diskio.Limits, string, bool) {
+	d := m.Cfg.PoolDiskIO(pool)
+	lim := diskio.Limits{
+		ReadBps: int64(d.ReadBandwidth), WriteBps: int64(d.WriteBandwidth),
+		ReadIOPS: int64(d.ReadIOPS), WriteIOPS: int64(d.WriteIOPS),
+	}
+	return lim, d.Priority, lim != (diskio.Limits{}) || d.Priority != "normal"
+}
+
+// applyDiskIO gives each running VM of the pool, its base image VM included,
+// the pool's disk caps and disk priority. QEMU forgets the caps when the VM
+// stops, so every pass applies them again; a VM that already has them is left
+// alone. This also covers VMs that ran before the caps were set: they need no
+// restart. A pool without disk_io leaves its VMs alone, unless this agent set
+// limits on them before.
+func (m *Manager) applyDiskIO(pool *config.Pool, views []VMView, insts []lima.Instance) {
+	var names []string
+	for _, v := range views {
+		// A VM that boots or syncs its guest is in flight, and writes a lot.
+		if v.Status == lima.StatusRunning && !v.Leaving {
+			names = append(names, v.Name)
+		}
+	}
+	if _, base := poolInstances(pool.Name, insts); base != nil && base.Status == lima.StatusRunning {
+		names = append(names, base.Name)
+	}
+	lim, prio, configured := m.poolLimits(pool)
+	for _, name := range names {
+		m.mu.Lock()
+		set := m.diskSet[name]
+		m.mu.Unlock()
+		if configured || set {
+			m.setDiskIO(pool.Name, name, lim, prio, configured, true)
+		}
+	}
+}
+
+// setDiskIO applies the limits to one VM and logs what changed. With
+// logErr it logs an error once until it changes.
+func (m *Manager) setDiskIO(pool, name string, lim diskio.Limits, prio string, configured, logErr bool) error {
+	changed, err := m.Lima.SetDiskIO(name, lim, prio)
+	msg := ""
+	if err != nil {
+		msg = err.Error()
+	}
+	m.mu.Lock()
+	same := m.diskErr[name] == msg
+	if logErr || err == nil {
+		m.diskErr[name] = msg
+	}
+	// The agent owns the VM's limits once it set them, and until it removed
+	// them without an error.
+	if configured || err == nil {
+		m.diskSet[name] = configured
+	}
+	m.mu.Unlock()
+	if err != nil && logErr && !same {
+		m.Log.Printf("pool %s: %s: disk limits: %v", pool, name, err)
+	}
+	if len(changed) > 0 {
+		m.Log.Printf("pool %s: %s: set %s", pool, name, strings.Join(changed, ", "))
+	}
+	return err
+}
+
+// diskPoll is how often startVM tries to give a booting VM its disk limits.
+var diskPoll = 2 * time.Second
+
+// startVM runs limactl start. With disk_io set, it gives the VM its disk
+// limits as soon as QEMU runs, so the boot and the provisioning, the busiest
+// time of the disk, are capped too.
+func (m *Manager) startVM(ctx context.Context, pool *config.Pool, name string) error {
+	lim, prio, configured := m.poolLimits(pool)
+	if !configured {
+		return m.Lima.Start(ctx, name)
+	}
+	done := make(chan struct{})
+	finished := make(chan struct{})
+	go func() {
+		defer close(finished)
+		t := time.NewTicker(diskPoll)
+		defer t.Stop()
+		for {
+			select {
+			case <-done:
+				return
+			case <-t.C:
+			}
+			// Before QEMU runs there is no monitor yet: try again quietly.
+			if m.setDiskIO(pool.Name, name, lim, prio, true, false) == nil {
+				return
+			}
+		}
+	}()
+	err := m.Lima.Start(ctx, name)
+	close(done)
+	<-finished
+	if err == nil {
+		m.setDiskIO(pool.Name, name, lim, prio, true, true)
+	}
+	return err
 }
 
 func (m *Manager) logNotes(pool string, notes []string) {
@@ -859,7 +1000,7 @@ func (m *Manager) apply(ctx context.Context, pool *config.Pool, plan Plan, views
 			// build box host key.
 			m.clearPinnedKey(name)
 			m.trustHostKey(pool, name, true)
-			if err := m.Lima.Start(ctx, name); err != nil {
+			if err := m.startVM(ctx, pool, name); err != nil {
 				return err
 			}
 			// Lima writes known_hosts when it starts a VM for the first time,
@@ -1077,7 +1218,7 @@ func (m *Manager) ensureBase(ctx context.Context, pool *config.Pool) error {
 		m.markBaseFailed(pool.Name)
 		return err
 	}
-	if err := m.Lima.Start(ctx, name); err != nil {
+	if err := m.startVM(ctx, pool, name); err != nil {
 		detail := m.provisionError(ctx, name)
 		m.markBaseFailed(pool.Name)
 		_ = m.Lima.Delete(ctx, name)
@@ -1135,7 +1276,7 @@ func (m *Manager) create(ctx context.Context, pool *config.Pool, n int, verdict 
 		return err
 	}
 	m.Log.Printf("%s: starting", name)
-	if err := m.Lima.Start(ctx, name); err != nil {
+	if err := m.startVM(ctx, pool, name); err != nil {
 		return err
 	}
 	if err := m.syncGuest(ctx, pool, name, verdict, ""); err != nil {
@@ -1191,6 +1332,12 @@ func (m *Manager) forgetGone(insts []lima.Instance) {
 	for name := range m.brokenStopped {
 		if !have[name] {
 			delete(m.brokenStopped, name)
+		}
+	}
+	for name := range m.diskSet {
+		if !have[name] {
+			delete(m.diskSet, name)
+			delete(m.diskErr, name)
 		}
 	}
 }

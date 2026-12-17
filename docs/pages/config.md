@@ -10,13 +10,20 @@ A full example with every field:
 # id: ...                   # keep the value written by packmule init
 host:
   name: host1                 # goes into runner names. Default: the short host name
-  reserve_memory: 3GiB       # no new work while less memory than this is free. Default 2GiB
+  reserve_memory: 3GiB       # no new work while less memory than this is free, and a VM starts only if this stays free after it. Default 2GiB
+  max_vm_memory: 8GiB        # most memory all packmule VMs of this host may have together. Default 0: no limit
   max_cpu_percent: 75        # no new work while CPU use outside packmule VMs is this high. Default 75
   idle_seconds: 0            # macOS only: no new work until nobody used the Mac (input, video or call) for this long
   stop_vms_when_busy: false  # stop VMs that run no job while the host takes no work
   awdl_off_while_busy: false # macOS only: AirDrop (awdl0) off while a job runs; needs a sudoers rule
   interval: 15s              # time between agent passes
   state_dir: ~/.local/state/packmule  # root for per-config state
+  disk_io:                   # caps for EACH VM's disks, so a slow disk stays usable. Default: none
+    read_bandwidth: 60M      # bytes per second; 0 or unset: no cap
+    write_bandwidth: 30M
+    read_iops: 1500
+    write_iops: 600
+    priority: low            # Linux only: normal (default), low or idle disk priority of the VMs
 
 lima:
   limactl: limactl
@@ -53,6 +60,7 @@ pools:
       apt-get install -y nodejs
     idle_timeout: 15m        # how long an extra VM may sit idle before it scales down. Default 10m
     scale_down: stop         # stop keeps the disk for a fast start; delete frees the disk
+    disk_io: {write_bandwidth: 50M, read_iops: 0}  # each field set here, 0 too, replaces host.disk_io's
     runner:
       repo: you/app          # or org: your-org with repos: [app, lib]
       labels: [packmule]       # self-hosted, linux and x64/arm64 are added

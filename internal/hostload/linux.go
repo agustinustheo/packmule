@@ -127,9 +127,15 @@ func (s *System) Sample(ctx context.Context, vmPIDs []int) (Load, error) {
 	if l.MemAvailable, err = memAvailable(); err != nil {
 		return Load{}, err
 	}
+	if f, err := os.Open("/proc/meminfo"); err == nil {
+		l.MemTotal, _ = meminfoField(bufio.NewScanner(f), "MemTotal:")
+		f.Close()
+	}
 	// Kernels without PSI have no such file; reserve_memory still applies.
+	l.MemPSI = -1
 	if psi, err := os.ReadFile("/proc/pressure/memory"); err == nil {
 		l.MemPressure = parsePSI(string(psi))
+		l.MemPSI = psiValue(string(psi))
 	}
 	return l, nil
 }

@@ -1,6 +1,7 @@
 package config
 
 import (
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -211,5 +212,67 @@ pools:
 `))
 	if err == nil || !strings.Contains(err.Error(), "slots_when_active must be between 0 and slots") {
 		t.Fatalf("slots_when_active above slots: %v", err)
+	}
+}
+
+func TestDiskIO(t *testing.T) {
+	cfg, err := Parse([]byte(`
+host:
+  disk_io: {read_bandwidth: 60M, write_bandwidth: 30M, read_iops: 1500, write_iops: 600}
+pools:
+  - name: ci
+    kind: runner
+    runner: {repo: acme/app}
+  - name: box
+    kind: buildbox
+    disk_io: {write_bandwidth: 50M, read_iops: 0}
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ci, box := cfg.PoolDiskIO(&cfg.Pools[0]), cfg.PoolDiskIO(&cfg.Pools[1])
+	if ci.ReadBandwidth != 60*MiB || ci.WriteBandwidth != 30*MiB || ci.ReadIOPS != 1500 || ci.WriteIOPS != 600 || ci.Priority != "normal" {
+		t.Errorf("pool ci gets host.disk_io, got %+v", ci)
+	}
+	if box.ReadBandwidth != 60*MiB || box.WriteBandwidth != 50*MiB || box.ReadIOPS != 0 || box.WriteIOPS != 600 {
+		t.Errorf("pool box overrides write_bandwidth and removes the read_iops cap, got %+v", box)
+	}
+	if capped, prio := cfg.DiskLimits(); !capped || prio != "normal" {
+		t.Errorf("DiskLimits = %v, %q", capped, prio)
+	}
+	// low needs BFQ, idle does not: doctor must check for the stricter one.
+	mixed := &Config{Pools: []Pool{{DiskIO: &DiskIOOverride{Priority: "idle"}}, {DiskIO: &DiskIOOverride{Priority: "low"}}, {}}}
+	if capped, prio := mixed.DiskLimits(); capped || prio != "low" {
+		t.Errorf("DiskLimits of idle and low pools = %v, %q, want low", capped, prio)
+	}
+
+	_, err = Parse([]byte(`
+host:
+  disk_io: {read_iops: -1, priority: slow}
+`))
+	for _, want := range []string{"read_iops and write_iops must not be negative", "priority must be normal, low or idle"} {
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("error lacks %q: %v", want, err)
+		}
+	}
+	_, err = Parse([]byte("host:\n  disk_io: {priority: low}\n"))
+	if runtime.GOOS == "linux" && err != nil {
+		t.Errorf("priority low on Linux: %v", err)
+	}
+	if runtime.GOOS != "linux" && (err == nil || !strings.Contains(err.Error(), "priority works only on Linux")) {
+		t.Errorf("priority low outside Linux: %v", err)
+	}
+}
+
+func TestMaxVMMemoryMustHoldEachPoolVM(t *testing.T) {
+	_, err := Parse([]byte(`
+host: {max_vm_memory: 4GiB}
+pools:
+  - name: big
+    kind: buildbox
+    memory: 8GiB
+`))
+	if err == nil || !strings.Contains(err.Error(), "memory 8GiB is more than host.max_vm_memory 4GiB") {
+		t.Fatalf("a pool VM larger than max_vm_memory: %v", err)
 	}
 }

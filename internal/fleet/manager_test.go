@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/agustinustheo/packmule/internal/config"
+	"github.com/agustinustheo/packmule/internal/diskio"
 	"github.com/agustinustheo/packmule/internal/github"
 	"github.com/agustinustheo/packmule/internal/guest"
 	"github.com/agustinustheo/packmule/internal/hostload"
@@ -39,6 +40,7 @@ type fakeVM struct {
 	jobs     int
 	// mute makes the guest not answer, as during a boot.
 	mute bool
+	disk lima.DiskState
 }
 
 type fakeLima struct {
@@ -47,6 +49,8 @@ type fakeLima struct {
 	calls     []string
 	failStart map[string]bool
 	failSlot  bool
+	diskErr   error
+	diskCalls int
 }
 
 func newFakeLima() *fakeLima {
@@ -70,12 +74,14 @@ func (f *fakeLima) Create(ctx context.Context, name string, tmpl []byte) error {
 	defer f.mu.Unlock()
 	f.record("create " + name)
 	var doc struct {
-		Param map[string]string `yaml:"param"`
+		Param  map[string]string `yaml:"param"`
+		Memory string            `yaml:"memory"`
 	}
 	if err := yaml.Unmarshal(tmpl, &doc); err != nil {
 		return err
 	}
-	f.vms[name] = &fakeVM{inst: lima.Instance{Name: name, Status: lima.StatusStopped, Config: struct {
+	mem, _ := config.ParseSize(doc.Memory)
+	f.vms[name] = &fakeVM{inst: lima.Instance{Name: name, Status: lima.StatusStopped, Memory: int64(mem), Config: struct {
 		Param map[string]string `json:"param"`
 	}{Param: doc.Param}}, slots: map[int]*fakeSlot{}}
 	return nil
@@ -137,6 +143,41 @@ func (f *fakeLima) SaveLogs(name string) (string, error) {
 	defer f.mu.Unlock()
 	f.record("savelogs " + name)
 	return "", nil
+}
+
+func (f *fakeLima) SetDiskIO(name string, lim diskio.Limits, priority string) ([]string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.diskCalls++
+	vm, ok := f.vms[name]
+	if !ok || vm.inst.Status != lima.StatusRunning {
+		return nil, fmt.Errorf("%s is not running", name)
+	}
+	if f.diskErr != nil {
+		return nil, f.diskErr
+	}
+	var changed []string
+	if vm.disk.Limits != lim {
+		vm.disk.Limits = lim
+		changed = append(changed, "caps")
+	}
+	if vm.disk.Priority != priority && (vm.disk.Priority != "" || priority != "normal") {
+		vm.disk.Priority = priority
+		changed = append(changed, "priority "+priority)
+	}
+	if len(changed) > 0 {
+		f.record(fmt.Sprintf("diskio %s %v %s", name, lim, priority))
+	}
+	return changed, nil
+}
+
+func (f *fakeLima) DiskIO(name string) (lima.DiskState, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if vm, ok := f.vms[name]; ok {
+		return vm.disk, nil
+	}
+	return lima.DiskState{}, nil
 }
 
 func (f *fakeLima) Version(ctx context.Context) (string, error) { return "2.3.1", nil }
@@ -940,5 +981,56 @@ pools:
 	}
 	if start < 0 || !pinAfter {
 		t.Fatalf("want the key pinned after start, calls:\n%s\nlog:\n%s", strings.Join(fl.calls, "\n"), logs)
+	}
+}
+
+func TestManagerCapsTheDisksOfRunningVMs(t *testing.T) {
+	m, fl, _, logs := newManager(t, `
+host:
+  name: host1
+  disk_io: {read_bandwidth: 60M, write_bandwidth: 30M, read_iops: 1500}
+pools:
+  - name: ci
+    kind: runner
+    vms: {min: 1, max: 1}
+    disk_io: {write_iops: 600}
+    runner: {repo: acme/app, labels: [packmule]}
+`)
+	pass(t, m)
+	pass(t, m)
+	pass(t, m)
+	lim := diskio.Limits{ReadBps: 60 << 20, WriteBps: 30 << 20, ReadIOPS: 1500, WriteIOPS: 600}
+	want := []string{
+		fmt.Sprintf("diskio packmule-ci-base %v normal", lim),
+		fmt.Sprintf("diskio packmule-ci-1 %v normal", lim),
+	}
+	var disk []string
+	for _, c := range fl.calls {
+		if strings.HasPrefix(c, "diskio") {
+			disk = append(disk, c)
+		}
+	}
+	// The base image VM and the VM get the caps when they start, once.
+	if strings.Join(disk, "|") != strings.Join(want, "|") {
+		t.Fatalf("disk calls %q, want %q\nlog:\n%s", disk, want, logs)
+	}
+	if !strings.Contains(logs.String(), "pool ci: packmule-ci-1: set caps") {
+		t.Errorf("the change is logged:\n%s", logs)
+	}
+
+	fl.diskErr = lima.ErrNoQMP
+	pass(t, m)
+	pass(t, m)
+	if n := strings.Count(logs.String(), "disk limits: "+lima.ErrNoQMP.Error()); n != 1 {
+		t.Errorf("the error is logged once, not %d times:\n%s", n, logs)
+	}
+}
+
+func TestManagerLeavesDisksAloneWithoutDiskIO(t *testing.T) {
+	m, fl, _, _ := newManager(t, runnerYAML)
+	pass(t, m)
+	pass(t, m)
+	if fl.diskCalls != 0 {
+		t.Fatalf("without disk_io the agent must not touch the VMs' disk limits, got %d calls", fl.diskCalls)
 	}
 }

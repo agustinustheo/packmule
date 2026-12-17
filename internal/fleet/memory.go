@@ -1,0 +1,151 @@
+package fleet
+
+import (
+	"fmt"
+	"strings"
+
+	"github.com/agustinustheo/packmule/internal/config"
+	"github.com/agustinustheo/packmule/internal/hostload"
+	"github.com/agustinustheo/packmule/internal/lima"
+	"github.com/agustinustheo/packmule/internal/vmspec"
+)
+
+// memBudget is the memory that new VMs may still take in this pass. A VM
+// takes its whole configured memory over time, so a start counts it at once.
+type memBudget struct {
+	limited bool
+	// left is the memory new VMs may still take, in bytes.
+	left int64
+	// why names the limit that left comes from, for the planner's note.
+	why string
+}
+
+// vmMemory returns the memory of the packmule VMs whose QEMU or VM process
+// runs, of those whose start or create runs but that do not run yet, and the
+// part of the running VMs' memory that they do not use yet but will (unused).
+// A start that ended after the VMs were listed still counts: the list shows
+// it as stopped. unused is known only for QEMU VMs, whose process holds the
+// VM's memory.
+func (m *Manager) vmMemory(insts []lima.Instance) (running, starting, unused int64) {
+	m.mu.Lock()
+	inflight := make(map[string]string, len(m.inflight)+len(m.listedInflight))
+	for k, v := range m.listedInflight {
+		inflight[k] = v
+	}
+	for k, v := range m.inflight {
+		inflight[k] = v
+	}
+	m.mu.Unlock()
+	rss := m.RSS
+	if rss == nil {
+		rss = hostload.ProcessRSS
+	}
+	listed := map[string]bool{}
+	baseRuns := map[string]bool{}
+	baseUnknown := map[string]int64{}
+	for _, in := range insts {
+		listed[in.Name] = true
+		switch a := inflight[in.Name]; {
+		case in.Status != lima.StatusRunning && in.VMType != "qemu" && (a == "start" || a == "create" || a == "recycle"):
+			// A vz VM that boots has a process but its memory is unknown:
+			// count it as starting until it runs.
+			starting += m.poolMemory(in.Name)
+		case in.Status == lima.StatusRunning || in.DriverPID > 0:
+			// Also a Broken VM whose process still lives.
+			var used int64
+			if in.VMType == "qemu" && in.DriverPID > 0 {
+				used = rss(in.DriverPID)
+			}
+			if pool, ok := strings.CutSuffix(strings.TrimPrefix(in.Name, vmspec.Prefix), "-base"); ok {
+				if used <= 0 {
+					// What a base VM still takes is unknown (vz): the create
+					// it builds for counts as starting instead, below.
+					baseUnknown[pool] = in.Memory
+					continue
+				}
+				baseRuns[pool] = true
+			}
+			running += in.Memory
+			if used > 0 {
+				unused += max(0, in.Memory-used)
+			}
+		case a == "start" || a == "create" || a == "recycle":
+			starting += m.poolMemory(in.Name)
+		}
+	}
+	for name, a := range inflight {
+		if listed[name] || (a != "create" && a != "recycle") {
+			continue
+		}
+		// A create first builds the pool's base image: while that runs, one
+		// create's memory is the base VM's, counted above.
+		pool, _, ok := vmspec.ParseVMName(name)
+		if ok && baseRuns[pool] {
+			baseRuns[pool] = false
+			continue
+		}
+		if ok {
+			delete(baseUnknown, pool)
+		}
+		starting += m.poolMemory(name)
+	}
+	// A base VM with no create left, after a restart of the agent, still
+	// holds its memory.
+	for _, mem := range baseUnknown {
+		running += mem
+	}
+	return running, starting, unused
+}
+
+// poolMemory is the configured memory of a VM's pool, its base VM included.
+func (m *Manager) poolMemory(vm string) int64 {
+	for i := range m.Cfg.Pools {
+		p := &m.Cfg.Pools[i]
+		if name, _, ok := vmspec.ParseVMName(vm); (ok && name == p.Name) || vm == vmspec.BaseName(p.Name) {
+			return int64(p.Memory)
+		}
+	}
+	return 0
+}
+
+// newMemBudget works out how much memory new VMs may take: what is available
+// above host.reserve_memory, and what host.max_vm_memory still allows.
+func (m *Manager) newMemBudget(load hostload.Load, loadOK bool, insts []lima.Instance) memBudget {
+	running, starting, unused := m.vmMemory(insts)
+	var b memBudget
+	// The notes name the limit but no live numbers, so the planner logs
+	// them once, not on every pass; packmule status shows the numbers.
+	if loadOK {
+		b = memBudget{limited: true,
+			left: load.MemAvailable - unused - starting - int64(m.Cfg.Host.ReserveMemory),
+			why:  fmt.Sprintf("host.reserve_memory (%s) would not stay available once the VMs use their memory", m.Cfg.Host.ReserveMemory)}
+	}
+	if max := int64(m.Cfg.Host.MaxVMMemory); max > 0 {
+		left := max - running - starting
+		if !b.limited || left < b.left {
+			b = memBudget{limited: true, left: left,
+				why: fmt.Sprintf("packmule VMs would have more than host.max_vm_memory (%s)", config.Size(max))}
+		}
+	}
+	return b
+}
+
+// memRoom returns how many more VMs of the pool fit in memory now, whether
+// memory limits them at all, and why.
+func (m *Manager) memRoom(pool *config.Pool) (room int, limited bool, why string) {
+	m.mu.Lock()
+	b := m.mem
+	m.mu.Unlock()
+	if !b.limited || pool.Memory <= 0 {
+		return 0, false, ""
+	}
+	return int(max(0, b.left) / int64(pool.Memory)), true,
+		fmt.Sprintf("not enough memory for another %s VM: %s", pool.Memory, b.why)
+}
+
+// takeMem counts the memory of VMs the planner just started.
+func (m *Manager) takeMem(n int, pool *config.Pool) {
+	m.mu.Lock()
+	m.mem.left -= int64(n) * int64(pool.Memory)
+	m.mu.Unlock()
+}

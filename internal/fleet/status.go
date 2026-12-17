@@ -6,6 +6,7 @@ import (
 	"strconv"
 
 	"github.com/agustinustheo/packmule/internal/config"
+	"github.com/agustinustheo/packmule/internal/diskio"
 	"github.com/agustinustheo/packmule/internal/hostload"
 	"github.com/agustinustheo/packmule/internal/lima"
 	"github.com/agustinustheo/packmule/internal/vmspec"
@@ -17,6 +18,8 @@ type VMReport struct {
 	CPUs     int    `json:"cpus"`
 	Memory   int64  `json:"memory"`
 	Endpoint string `json:"endpoint,omitempty"`
+	// Disk is the disk caps and priority the running VM has now.
+	Disk *lima.DiskState `json:"disk,omitempty"`
 }
 
 // StatusStarting is the VM status `packmule status` shows while the agent
@@ -48,6 +51,26 @@ type Report struct {
 	Pools   []PoolReport     `json:"pools"`
 	// Strays are packmule VMs whose pool is no longer in the config.
 	Strays []string `json:"strays,omitempty"`
+	// DiskPressure is the host's disk pressure. Only Linux reports it.
+	DiskPressure *diskio.Pressure `json:"disk_pressure,omitempty"`
+	Memory       *MemoryReport    `json:"memory,omitempty"`
+}
+
+// MemoryReport is the host's memory in `packmule status`, in bytes.
+type MemoryReport struct {
+	Total     int64 `json:"total,omitempty"`
+	Available int64 `json:"available"`
+	Reserve   int64 `json:"reserve"`
+	// VMs is the configured memory of the packmule VMs that run.
+	VMs int64 `json:"vms"`
+	// Budget is host.max_vm_memory; 0 is no limit.
+	Budget int64 `json:"budget,omitempty"`
+	// Pressure is normal, warning or critical; PSI is the Linux memory PSI
+	// "some avg10" in percent, or -1.
+	Pressure string  `json:"pressure,omitempty"`
+	PSI      float64 `json:"psi"`
+	// Other are VMs that packmule does not run (Linux only).
+	Other []hostload.OtherVM `json:"other_vms,omitempty"`
 }
 
 // Status observes everything without changing anything.
@@ -62,10 +85,20 @@ func (m *Manager) Status(ctx context.Context) (*Report, error) {
 		return nil, err
 	}
 	rep := &Report{Host: m.Cfg.Host.Name}
+	if p, ok := (diskio.Host{}).ReadPressure(); ok {
+		rep.DiskPressure = &p
+	}
 	if load, err := m.sampleLoad(ctx, insts); err != nil {
 		rep.Verdict = hostload.Verdict{Reason: "cannot measure the host load: " + err.Error()}
 	} else {
 		rep.Verdict = hostload.Decide(load, m.Cfg.Host)
+		running, _, _ := m.vmMemory(insts)
+		rep.Memory = &MemoryReport{
+			Total: load.MemTotal, Available: load.MemAvailable, Reserve: int64(m.Cfg.Host.ReserveMemory),
+			VMs: running, Budget: int64(m.Cfg.Host.MaxVMMemory),
+			Pressure: load.MemPressure, PSI: load.MemPSI,
+			Other: hostload.OtherVMs("/proc", m.Cfg.Lima.Home),
+		}
 	}
 	known := map[string]bool{}
 	for i := range m.Cfg.Pools {
@@ -93,6 +126,11 @@ func (m *Manager) Status(ctx context.Context) (*Report, error) {
 				// Lima reports a VM that is still booting as Broken.
 				if starting, _ := m.Store.Locked(lima.StartLock(in.Name)); starting {
 					r.Status = StatusStarting
+				}
+			}
+			if capped, prio := m.Cfg.DiskLimits(); v.Status == lima.StatusRunning && (capped || prio != "normal") {
+				if d, err := m.Lima.DiskIO(in.Name); err == nil {
+					r.Disk = &d
 				}
 			}
 			if v.Status == lima.StatusRunning {

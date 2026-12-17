@@ -16,6 +16,7 @@ import (
 	"text/template"
 
 	"github.com/agustinustheo/packmule/internal/config"
+	"github.com/agustinustheo/packmule/internal/diskio"
 	"github.com/agustinustheo/packmule/internal/hostload"
 	"github.com/agustinustheo/packmule/internal/lima"
 	"github.com/agustinustheo/packmule/internal/state"
@@ -208,20 +209,29 @@ func (a *app) cmdDoctor(ctx context.Context, args []string) (int, error) {
 		}
 	}
 
-	var need config.Size
-	for _, p := range cfg.Pools {
-		need += p.Memory * config.Size(max(p.VMs.Min, 1))
-	}
-	if load.MemAvailable > 0 && int64(need) > load.MemAvailable {
-		warn("memory: the minimum VMs of all pools ask for %s and %s is free now", need, config.Size(load.MemAvailable))
-	}
-
 	insts, err := lc.List(ctx)
 	add(err == nil, "Lima home %s: %s", lc.Home, errText(err, "ready"))
 	running := map[string]bool{}
 	for _, in := range insts {
 		running[in.Name] = in.Status == lima.StatusRunning
 	}
+
+	// The minimum VMs that do not run yet must fit; running ones already
+	// take their memory out of what is available.
+	var need config.Size
+	for _, p := range cfg.Pools {
+		runs := 0
+		for n := 1; n <= p.VMs.Max; n++ {
+			if running[vmspec.VMName(p.Name, n)] {
+				runs++
+			}
+		}
+		need += p.Memory * config.Size(max(0, p.VMs.Min-runs))
+	}
+	if need > 0 && load.MemAvailable > 0 && int64(need+cfg.Host.ReserveMemory) > load.MemAvailable {
+		warn("memory: the minimum VMs that do not run yet ask for %s and the reserve is %s, but %s is available now: some of them will wait", need, cfg.Host.ReserveMemory, config.Size(load.MemAvailable))
+	}
+	memoryChecks(cfg, load, hostload.OtherVMs("/proc", cfg.Lima.Home), add, warn)
 	for i := range cfg.Pools {
 		p := &cfg.Pools[i]
 		if p.Kind == config.KindBuildbox {
@@ -260,6 +270,7 @@ func (a *app) cmdDoctor(ctx context.Context, args []string) (int, error) {
 			}
 		}
 	}
+	diskChecks(cfg, add, warn)
 	if cfg.HasCoordinatedPools() {
 		cc := coordinatorFor(cfg)
 		if err := cc.Healthz(ctx); err != nil {
@@ -271,6 +282,65 @@ func (a *app) cmdDoctor(ctx context.Context, args []string) (int, error) {
 		}
 	}
 	return a.printChecks(checks)
+}
+
+// memoryChecks warns when packmule's VMs, the other VMs of the host and the
+// reserve together can take more memory than the host has.
+func memoryChecks(cfg *config.Config, load hostload.Load, others []hostload.OtherVM, add func(bool, string, ...any), warn func(string, ...any)) {
+	var most, largest int64
+	for _, p := range cfg.Pools {
+		most += int64(p.Memory) * int64(p.VMs.Max)
+		largest = max(largest, int64(p.Memory))
+	}
+	if b := int64(cfg.Host.MaxVMMemory); b > 0 {
+		most = min(most, b)
+	}
+	var other int64
+	for _, o := range others {
+		other += o.RSS
+		fix := ""
+		switch o.Manager {
+		case "incus":
+			fix = fmt.Sprintf(" Cap it with `incus config set %s limits.memory=5GiB`, or move its jobs into a packmule pool.", o.Name)
+		case "lxd":
+			fix = fmt.Sprintf(" Cap it with `lxc config set %s limits.memory=5GiB`, or move its jobs into a packmule pool.", o.Name)
+		}
+		warn("memory: other VM %s (pid %d) uses %s. packmule counts it only through the available memory.%s", o.Name, o.PID, sizeText(o.RSS), fix)
+	}
+	reserve := int64(cfg.Host.ReserveMemory)
+	if load.MemTotal <= 0 {
+		return
+	}
+	if most+other+reserve > load.MemTotal {
+		msg := fmt.Sprintf("memory: packmule VMs may take up to %s, other VMs use %s and the reserve is %s: more than the %s of this host.",
+			sizeText(most), sizeText(other), sizeText(reserve), sizeText(load.MemTotal))
+		if fit := (load.MemTotal - other - reserve) / int64(config.GiB) * int64(config.GiB); fit >= largest && largest > 0 {
+			warn("%s Set host.max_vm_memory to at most %s, or lower vms.max or memory", msg, sizeText(fit))
+		} else {
+			warn("%s Not even the largest VM (%s) fits: lower the pools' memory, the reserve or the other VMs' memory", msg, sizeText(largest))
+		}
+		return
+	}
+	add(true, "memory: up to %s of packmule VMs, %s of other VMs and the %s reserve fit in the %s of this host", sizeText(most), sizeText(other), sizeText(reserve), sizeText(load.MemTotal))
+}
+
+// diskChecks looks at the host settings that the disk caps and priority
+// depend on. It runs only when the config sets them.
+func diskChecks(cfg *config.Config, add func(bool, string, ...any), warn func(string, ...any)) {
+	capped, priority := cfg.DiskLimits()
+	if !capped && priority == "normal" {
+		return
+	}
+	if capped && runtime.GOOS == "darwin" && cfg.Lima.VMType != "qemu" {
+		warn("disk caps: VMs on vz have no QEMU monitor, so packmule cannot cap their disks. Set lima.vm_type: qemu; VMs made after that get the caps")
+	}
+	findings := diskio.Host{LimaHome: cfg.Lima.Home, Priority: priority}.Check()
+	for _, f := range findings {
+		warn("disk: %s. Fix:\n        %s", f.Message, strings.ReplaceAll(f.Fix, "\n", "\n        "))
+	}
+	if len(findings) == 0 && runtime.GOOS == "linux" {
+		add(true, "disk: the host settings let the disk caps and priority work")
+	}
 }
 
 func (a *app) printChecks(checks []check) (int, error) {

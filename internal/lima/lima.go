@@ -17,6 +17,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/agustinustheo/packmule/internal/diskio"
 	"github.com/agustinustheo/packmule/internal/state"
 	"github.com/agustinustheo/packmule/internal/vmspec"
 )
@@ -30,13 +31,16 @@ const (
 
 // Instance is one Lima VM as limactl lists it.
 type Instance struct {
-	Name      string            `json:"name"`
-	Status    string            `json:"status"`
-	CPUs      int               `json:"cpus"`
-	Memory    int64             `json:"memory"`
-	DriverPID int               `json:"driverPID"`
-	Param     map[string]string `json:"param"`
-	Config    struct {
+	Name      string `json:"name"`
+	Status    string `json:"status"`
+	CPUs      int    `json:"cpus"`
+	Memory    int64  `json:"memory"`
+	DriverPID int    `json:"driverPID"`
+	// VMType is qemu, vz or krunkit. With qemu, DriverPID is the QEMU
+	// process, which holds the VM's memory.
+	VMType string            `json:"vmType"`
+	Param  map[string]string `json:"param"`
+	Config struct {
 		Param map[string]string `json:"param"`
 	} `json:"config"`
 }
@@ -69,6 +73,11 @@ type Driver interface {
 	// its standard output.
 	Shell(ctx context.Context, name string, stdin io.Reader, args ...string) ([]byte, error)
 	Version(ctx context.Context) (string, error)
+	// SetDiskIO gives a running VM's disks the caps and its QEMU process the
+	// disk priority, and returns what it changed.
+	SetDiskIO(name string, lim diskio.Limits, priority string) ([]string, error)
+	// DiskIO reads the disk limits a running VM has now.
+	DiskIO(name string) (DiskState, error)
 	// TrustHostKey makes Lima's own SSH connections to the VM accept the
 	// public host key pub, next to the key Lima pinned at the first boot.
 	// With pin, pub becomes the key that Lima checks when it starts the VM.
