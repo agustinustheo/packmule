@@ -220,18 +220,17 @@ func TestRunReusesWorktreeAndCleansIt(t *testing.T) {
 func TestRunConsecutiveJobsReleaseLocksImmediately(t *testing.T) {
 	sshPath := setupFakeBox(t)
 	repo := newRepo(t)
-	start := time.Now()
-	code1, out1, errOut1, err := runOn(t, sshPath, repo, "pwd")
+	noRetry := func(o *Options) {
+		o.Timeout = time.Millisecond
+		o.RetryEvery = time.Second
+	}
+	code1, out1, errOut1, err := runWith(t, sshPath, repo, noRetry, "pwd")
 	if err != nil || code1 != 0 {
 		t.Fatalf("first run: %d %v\n%s", code1, err, errOut1)
 	}
-	code2, out2, errOut2, err := runOn(t, sshPath, repo, "pwd")
+	code2, out2, errOut2, err := runWith(t, sshPath, repo, noRetry, "pwd")
 	if err != nil || code2 != 0 {
-		t.Fatalf("second run: %d %v\n%s", code2, err, errOut2)
-	}
-	elapsed := time.Since(start)
-	if elapsed >= 5*time.Second {
-		t.Errorf("two consecutive jobs took %s, expected immediate lock release", elapsed)
+		t.Fatalf("second run failed (lock still held?): %d %v\n%s", code2, err, errOut2)
 	}
 	if strings.Contains(errOut2, "did not take the job") || strings.Contains(errOut2, "Trying again") {
 		t.Errorf("second run retried unexpectedly:\n%s", errOut2)

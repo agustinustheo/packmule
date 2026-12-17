@@ -8,6 +8,10 @@ User-visible changes in each packmule release, newest first.
 
 ## Unreleased (main)
 
+- **Immediate build box slot lock release.** Fixed a watcher race in `packmule-worker` that could leave `sleep 10` holding the slot and worktree locks for 10 seconds after a job finished. Consecutive `packmule run` jobs now reuse the slot and worktree immediately.
+- **Faster `packmule run`.** Reuse one SSH connection (`ControlMaster`) across mirror init, `git push`, and job execution; skip submodule scans when `.gitmodules` is absent; combine local Git rev-parse lookups; and move mirror `git gc --auto` and worktree pruning into post-job cleanup.
+- **Lower agent pass overhead.** Probe running VMs concurrently, cache pinned build box host keys and Linux CPU snapshots between passes (avoiding a 1-second sleep on every pass), run macOS host-load checks concurrently with `top`, scan runner processes in one `ps` call in the guest, and wait two minutes before checking for stuck Lima start probes.
+- **Faster `packmule destroy` and read-only lock checks.** Reuse the already-listed Lima instances during `packmule destroy` instead of listing per VM, and check `agent.lock` read-only in status and doctor commands without creating or rewriting the lock file.
 - **`runner.keep_cache`.** Keep the `_work` folder, the tool cache and the pnpm store of each runner slot between jobs, so CI does not download them again. Everything else in the slot user's home is still deleted. Use it only for trusted repositories. Runner slots now also set `npm_config_store_dir` to the slot's `pnpm-store`.
 - **`stop_vms_when_busy` grace.** When only the owner uses the host, idle VMs stop after 5 minutes of use, not at once. Low memory or high CPU still stop them at once.
 - **AirDrop delay.** With `awdl_off_while_busy`, `awdl0` goes on again only after no job has run for 2 minutes, so it does not flap between short jobs.
