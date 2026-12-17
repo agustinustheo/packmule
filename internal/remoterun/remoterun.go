@@ -16,6 +16,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -143,6 +144,8 @@ func Run(ctx context.Context, o Options) (int, error) {
 		if round > 0 {
 			wait = 20
 		}
+		// causes says for each target why it did not take the job.
+		var causes []string
 		for _, t := range o.Targets {
 			code, started, err := tryTarget(ctx, o, t, job, known.Name(), wait)
 			if started {
@@ -155,15 +158,17 @@ func Run(ctx context.Context, o Options) (int, error) {
 				return code, fmt.Errorf("%s: %v: %w", t.Name, err, ErrNothingRan)
 			}
 			o.say("%s did not take the job: %v", t.Name, err)
+			causes = append(causes, t.Name+": "+err.Error())
 		}
 		if o.Fallback == "local" {
-			o.say("no build box took the job. Running here.")
+			o.say("no build box took the job (%s). Running here.", strings.Join(causes, "; "))
 			return runLocal(ctx, o)
 		}
 		if time.Now().Add(o.RetryEvery).After(deadline) {
+			o.say("no build box is free: %s.", strings.Join(causes, "; "))
 			return codeWorktreeBusy, fmt.Errorf("no build box took the job within %s: %w", o.Timeout, ErrNothingRan)
 		}
-		o.say("no build box is free. Trying again in %s.", o.RetryEvery)
+		o.say("no build box is free: %s. Trying again in %s.", strings.Join(causes, "; "), o.RetryEvery)
 		select {
 		case <-ctx.Done():
 			return 130, ctx.Err()
@@ -578,7 +583,7 @@ func tryTarget(ctx context.Context, o Options, t Target, j *job, known string, w
 	}
 	init := exec.CommandContext(ctx, o.SSH, append(append(base, dest), append([]string{guest.WorkerPath, "init"}, ids...)...)...)
 	if out, err := init.CombinedOutput(); err != nil {
-		return codeSSHFailed, false, fmt.Errorf("cannot reach it: %s", firstLine(out, err))
+		return codeSSHFailed, false, errors.New(connectError(out, err))
 	}
 
 	gitSSH := shellJoin(append([]string{o.SSH}, base...))
@@ -691,10 +696,18 @@ func tryTarget(ctx context.Context, o Options, t Target, j *job, known string, w
 		reason = reason[i+1:]
 	}
 	switch code {
-	case codeSlotsBusy, codeWorktreeBusy:
-		return code, false, fmt.Errorf("it is busy")
+	case codeSlotsBusy:
+		if m := slotsBusyRe.FindStringSubmatch(reason); m != nil {
+			return code, false, fmt.Errorf("all %s slots busy", m[1])
+		}
+		return code, false, fmt.Errorf("all slots busy")
+	case codeWorktreeBusy:
+		return code, false, fmt.Errorf("all worktrees of this checkout busy")
 	case codePaused:
-		return code, false, fmt.Errorf("its host is busy and takes no new jobs")
+		if m := pausedRe.FindStringSubmatch(reason); m != nil {
+			return code, false, fmt.Errorf("host takes no new work: %s", m[1])
+		}
+		return code, false, fmt.Errorf("host takes no new work")
 	case codeCheckout:
 		return code, false, fmt.Errorf("the checkout failed there: %s", reason)
 	case codeDepsFailed:
@@ -737,6 +750,29 @@ func bracket(host string) string {
 		return "[" + host + "]"
 	}
 	return host
+}
+
+// The messages of packmule-worker for exit codes 76 and 77. A worker from
+// before packmule v0.5 names no reason in its paused message.
+var (
+	slotsBusyRe = regexp.MustCompile(`all (\d+) job slots are busy`)
+	pausedRe    = regexp.MustCompile(`its host is busy: ([^)]+)\)`)
+)
+
+// connectError says why ssh could not open a session, such as "cannot
+// connect (connection refused)" for a port that nobody listens on.
+func connectError(out []byte, err error) string {
+	line := firstLine(out, err)
+	switch {
+	case strings.Contains(line, "kex_exchange_identification"), strings.HasPrefix(line, "Connection closed by"), strings.Contains(line, "Connection reset"):
+		return "cannot connect (the SSH server closed the connection)"
+	case strings.HasPrefix(line, "ssh: connect to host"), strings.HasPrefix(line, "ssh: Could not resolve hostname"):
+		why := line[strings.LastIndex(line, ": ")+2:]
+		return "cannot connect (" + strings.ToLower(why) + ")"
+	case strings.Contains(line, "Permission denied"):
+		return "cannot log in (" + line + ")"
+	}
+	return "cannot reach it: " + line
 }
 
 func firstLine(out []byte, err error) string {

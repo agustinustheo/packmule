@@ -256,7 +256,7 @@ func (m *Manager) verdict(ctx context.Context, insts []lima.Instance) hostload.V
 	var v hostload.Verdict
 	now := m.Now()
 	if err != nil {
-		v = hostload.Verdict{Reason: "cannot measure the host load: " + err.Error()}
+		v = hostload.Verdict{Reason: "cannot measure the host load: " + err.Error(), Cause: "load unknown"}
 	} else {
 		m.mu.Lock()
 		// The idle time starts again when an app stops keeping the display
@@ -720,6 +720,9 @@ func (m *Manager) settings(pool *config.Pool, verdict hostload.Verdict) (guest.S
 	}
 	if pool.Kind == config.KindBuildbox {
 		s.Paused = !verdict.Allow
+		if s.Paused {
+			s.PauseReason = verdict.Cause
+		}
 		s.Slots = activeSlots(pool, verdict)
 		keys, err := m.authorizedKeys(pool)
 		if err != nil {
@@ -1117,6 +1120,10 @@ func (m *Manager) apply(ctx context.Context, pool *config.Pool, plan Plan, views
 			continue
 		}
 		s.Paused = paused
+		if g := byName[vm].Guest; !paused || g == nil || g.Version != guest.Version {
+			// A guest whose scripts could not be updated refuses the key.
+			s.PauseReason = ""
+		}
 		input, hash := guest.ConfigureInput(s)
 		if _, err := m.Lima.Shell(ctx, vm, bytes.NewReader(input), "sudo", guest.GuestPath, "configure", hash); err != nil {
 			m.Log.Printf("%s: cannot change the paused flag: %v", vm, err)

@@ -57,11 +57,14 @@ func dir(p string) string { return p[:strings.LastIndex(p, "/")] }
 
 // Settings are written into the VM by `packmule-guest configure`.
 type Settings struct {
-	Kind           string
-	Slots          int
-	Sudo           bool
-	KeepCache      bool
-	Paused         bool
+	Kind      string
+	Slots     int
+	Sudo      bool
+	KeepCache bool
+	Paused    bool
+	// PauseReason is why a paused build box takes no new jobs, such as
+	// "memory pressure". packmule-worker tells it to the client.
+	PauseReason    string
 	AuthorizedKeys string
 	HostKey        string
 }
@@ -77,6 +80,11 @@ func ConfigureInput(s Settings) ([]byte, string) {
 	put("slots", strconv.Itoa(s.Slots))
 	put("sudo", boolStr(s.Sudo))
 	put("paused", boolStr(s.Paused))
+	// Sent only with paused: a guest older than this key refuses it, and the
+	// host installs the new guest scripts before it sends the key.
+	if s.Paused && s.PauseReason != "" {
+		put("pause_reason", s.PauseReason)
+	}
 	// Sent only when set, so the settings hash of other pools does not change.
 	if s.KeepCache {
 		put("keep_cache", "1")

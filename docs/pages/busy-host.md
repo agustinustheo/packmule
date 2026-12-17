@@ -13,7 +13,7 @@ Before starting new work, packmule measures the host:
 While the host refuses new work:
 
 - No VM starts and no new runner registers, except in pools with `slots_when_active` while only the owner's activity holds them back (see below).
-- Build boxes pause, and `packmule run` moves on to the next build box.
+- Build boxes pause, and `packmule run` moves on to the next build box. A client that finds no free build box names the cause for each one, such as `host takes no new work: memory pressure`. The cause is one of `memory pressure`, `low memory`, `high CPU use`, `the owner uses it`, `idle time unknown` and `load unknown`.
 - Running jobs finish normally.
 - With `host.stop_vms_when_busy: true`, VMs with no running jobs stop (or are deleted with `recycle: vm`), so the host gets its memory back. Low memory or high CPU stop them at once. When only the owner uses the host, they stop after 5 minutes of use: the first and the last activity that packmule sees must be 5 minutes apart. A short visit, such as one key press, does not stop them.
 

@@ -16,6 +16,7 @@ User-visible changes in each packmule release, newest first.
 - **Disk in `packmule status`.** A `DISK` column shows the caps and priority each running VM has now, and on Linux a line shows the disk pressure when programs wait for the disk.
 - **Build boxes with a closed port restart.** The agent connects to the forwarded SSH port of each running build box on every pass. When the port refuses connections for 3 minutes and no job runs in the VM, it restarts the VM, so Lima opens the forward again. Before, an interrupted `limactl start` could leave a build box that Lima showed as Running but that refused every client. `packmule status` shows such a VM as "running, port closed", and `--json` sets `PortClosed`.
 - **A guest that stops booting is Broken at once.** While a VM starts, the agent reads the new output of its serial logs. At `(initramfs)`, `RUN fsck MANUALLY`, a kernel panic or emergency mode, it ends the start, saves the Lima logs in `broken/` and stops the VM, as for a Broken VM, and replaces the VM if it stops booting again before it has worked. Before, such a start waited for `lima.start_timeout` (30 minutes).
+- **`packmule run` names the cause.** When no build box takes the job, the message names the cause for each one: `cannot connect (connection refused)`, `all 2 slots busy`, or `host takes no new work: memory pressure`. The host tells its paused build boxes the cause, and build boxes from an older packmule report `host takes no new work` without it. Exit codes and retries do not change.
 
 ## v0.4.2
 

@@ -33,11 +33,13 @@ type fakeVM struct {
 	inst     lima.Instance
 	settings string
 	paused   bool
-	slots    map[int]*fakeSlot
-	kind     string
-	nslots   int
-	scripts  bool
-	jobs     int
+	// pauseReason is the pause_reason setting of the last configure.
+	pauseReason string
+	slots       map[int]*fakeSlot
+	kind        string
+	nslots      int
+	scripts     bool
+	jobs        int
 	// mute makes the guest not answer, as during a boot.
 	mute bool
 	disk lima.DiskState
@@ -227,6 +229,7 @@ func (f *fakeLima) Shell(ctx context.Context, name string, stdin io.Reader, args
 	case strings.HasPrefix(cmd, "sudo "+guest.GuestPath+" configure "):
 		in, _ := io.ReadAll(stdin)
 		vm.settings = args[len(args)-1]
+		vm.pauseReason = ""
 		for _, line := range strings.Split(string(in), "\n") {
 			k, v, _ := strings.Cut(line, " ")
 			dec := decode(v)
@@ -237,6 +240,8 @@ func (f *fakeLima) Shell(ctx context.Context, name string, stdin io.Reader, args
 				vm.nslots, _ = strconv.Atoi(dec)
 			case "paused":
 				vm.paused = dec == "1"
+			case "pause_reason":
+				vm.pauseReason = dec
 			}
 		}
 		f.record("configure " + name)
@@ -521,6 +526,9 @@ pools:
 	pass(t, m)
 	if !fl.vms["packmule-build-1"].paused {
 		t.Fatal("a busy host must pause its build boxes")
+	}
+	if got := fl.vms["packmule-build-1"].pauseReason; got != "high CPU use" {
+		t.Fatalf("the build box must learn why its host takes no new work, got %q", got)
 	}
 	m.Sampler = fixedLoad{plenty}
 	pass(t, m)
