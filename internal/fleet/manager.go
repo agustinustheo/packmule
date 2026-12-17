@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -55,8 +56,11 @@ type Manager struct {
 	// Now is the clock. Tests replace it.
 	Now func() time.Time
 
-	mu             sync.Mutex
-	inflight       map[string]string
+	mu       sync.Mutex
+	inflight map[string]string
+	// listedInflight is inflight as it was just before this pass listed the
+	// VMs: an action that ended since still shows in the list.
+	listedInflight map[string]string
 	lastBusy       map[string]time.Time
 	backoff        map[string]time.Time
 	baseFail       map[string]time.Time
@@ -167,6 +171,9 @@ func (m *Manager) Pass(ctx context.Context) (*PassResult, error) {
 	if err != nil {
 		return nil, err
 	}
+	m.mu.Lock()
+	m.listedInflight = maps.Clone(m.inflight)
+	m.mu.Unlock()
 	insts, err := m.Lima.List(ctx)
 	if err != nil {
 		return nil, err
@@ -388,6 +395,9 @@ func (m *Manager) observe(ctx context.Context, pool *config.Pool, insts []lima.I
 		v := VMView{Name: in.Name, N: n, Status: in.Status, Outdated: in.Params()[vmspec.ParamSpec] != spec}
 		m.mu.Lock()
 		action, inFlight := m.inflight[in.Name]
+		if !inFlight {
+			action, inFlight = m.listedInflight[in.Name]
+		}
 		v.InFlight, v.Leaving = inFlight, action == "stop" || action == "delete"
 		if mutate && in.Status != lima.StatusRunning {
 			m.vmBusy[in.Name] = false

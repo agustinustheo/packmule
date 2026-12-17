@@ -717,6 +717,28 @@ pools:
 	}
 }
 
+// A delete that ends between the VM list and the plan still counts as a VM
+// that is leaving, so the planner does not count it as healthy.
+func TestActionEndedAfterTheListStillCounts(t *testing.T) {
+	m, fl, _, _ := newManager(t, `
+host: {name: host1}
+pools:
+  - name: build
+    kind: buildbox
+    vms: {min: 1, max: 1}
+`)
+	pass(t, m)
+	insts, _ := fl.List(context.Background())
+	pool, _ := m.Cfg.Pool("build")
+	m.mu.Lock()
+	m.listedInflight = map[string]string{"packmule-build-1": "delete"}
+	m.mu.Unlock()
+	views := m.observe(context.Background(), pool, insts, "", allow, false)
+	if len(views) != 1 || !views[0].InFlight || !views[0].Leaving {
+		t.Fatalf("want the VM in flight and leaving, got %+v", views)
+	}
+}
+
 func TestStatusShowsStartingVM(t *testing.T) {
 	m, fl, _, _ := newManager(t, `
 host: {name: host1}

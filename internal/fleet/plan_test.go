@@ -279,7 +279,7 @@ func TestBrokenVMIsCheckedStoppedThenDeleted(t *testing.T) {
 	wide := buildPool(1, 2, 1)
 	for _, vm := range []VMView{{Name: "packmule-build-1", N: 1, Status: lima.StatusBroken},
 		{Name: "packmule-build-1", N: 1, Status: lima.StatusBroken, BrokenFor: brokenAfter},
-		{Name: "packmule-build-1", N: 1, Status: lima.StatusBroken, BrokenFor: brokenAfter, InFlight: true}} {
+		{Name: "packmule-build-1", N: 1, Status: lima.StatusBroken, BrokenFor: brokenAfter, InFlight: true, Leaving: true}} {
 		if plan := Decide(Input{Pool: wide, Verdict: allow, VMs: []VMView{vm}}); len(plan.Create) != 0 {
 			t.Fatalf("a Broken VM that may come back: no new VM, got %+v", plan)
 		}
@@ -325,6 +325,17 @@ func TestBrokenVMIsCheckedStoppedThenDeleted(t *testing.T) {
 		VMs: []VMView{vm, runnerVM(2, "empty")}})
 	if !reflect.DeepEqual(plan.Stop, []string{"packmule-ci-1"}) || !reflect.DeepEqual(plan.Delete, []string{"packmule-ci-2"}) {
 		t.Fatalf("busy host with recycle: vm: stop the Broken VM, delete the idle one; got %+v", plan)
+	}
+}
+
+// Lima shows a VM that still boots as Broken. While its start runs, it counts
+// as a VM that will take jobs: no second VM starts for the same work.
+func TestBootingVMCountsAsCapacity(t *testing.T) {
+	pool := runnerPool(0, 2, 2)
+	pool.Runner.Coordinated = true
+	booting := VMView{Name: "packmule-ci-1", N: 1, Status: lima.StatusBroken, InFlight: true}
+	if plan := Decide(Input{Pool: pool, Verdict: allow, Queued: 1, VMs: []VMView{booting}}); len(plan.Create)+len(plan.Start) != 0 {
+		t.Fatalf("a booting VM covers the queued job: no new VM, got %+v", plan)
 	}
 }
 

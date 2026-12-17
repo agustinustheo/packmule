@@ -2,6 +2,7 @@ package fleet
 
 import (
 	"context"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -186,11 +187,9 @@ func (m *Manager) passCoordinatedPools(ctx context.Context, inputs []coordPoolIn
 		res.Plans[cs.pool.Name] = plan
 
 		acted := map[string]bool{}
-		for _, n := range plan.Delete {
-			acted[n] = true
-		}
-		for _, n := range plan.Stop {
-			acted[n] = true
+		leaving := map[string]bool{}
+		for _, n := range slices.Concat(plan.Delete, plan.Stop) {
+			acted[n], leaving[n] = true, true
 		}
 		for _, n := range plan.Recycle {
 			acted[n] = true
@@ -198,6 +197,7 @@ func (m *Manager) passCoordinatedPools(ctx context.Context, inputs []coordPoolIn
 		for i := range cs.views {
 			if acted[cs.views[i].Name] {
 				cs.views[i].InFlight = true
+				cs.views[i].Leaving = leaving[cs.views[i].Name]
 			}
 		}
 		startedAny := m.provisionPendingReservations(ctx, cs, acted, plan, cs.verdict)
@@ -442,8 +442,9 @@ func (m *Manager) buildPoolReport(cs *coordPoolState, includeUpdates bool) (coor
 
 	for _, vm := range cs.views {
 		switch {
-		case vm.Status == lima.StatusBroken:
-			// Also while its stop or delete runs: it takes no jobs.
+		case vm.Status == lima.StatusBroken && (!vm.InFlight || vm.Leaving):
+			// Also while its stop or delete runs: it takes no jobs. A VM
+			// that still boots shows as Broken too; it counts below.
 			unavailableSlots += limit
 			brokenVMs++
 		case vm.InFlight:

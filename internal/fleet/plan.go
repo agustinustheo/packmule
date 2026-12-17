@@ -112,12 +112,14 @@ func Decide(in Input) Plan {
 		switch {
 		case vm.InFlight:
 			switch {
+			case !vm.Leaving:
+				// A create or start: Lima shows a VM that still boots as
+				// Broken, so this counts whatever the status.
+				capacity++
 			case vm.Status == lima.StatusBroken:
-				// Its stop or delete is still running: it does no work yet.
+				// The stop a Broken VM gets: it does no work yet.
 				capacity++
 				recovering++
-			case !vm.Leaving:
-				capacity++
 			}
 		case vm.Status == lima.StatusBroken:
 			acted[vm.Name] = true

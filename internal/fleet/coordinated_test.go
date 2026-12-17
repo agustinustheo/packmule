@@ -590,8 +590,13 @@ func TestCoordinatedBrokenVMDuringBaseBackoff(t *testing.T) {
 	if r.UnavailableSlots != 1 || r.WarmIdleSlots != 1 {
 		t.Fatalf("want 1 unavailable (the Broken VM) and 1 warm slot, got %+v", r)
 	}
-	// While its stop runs, the Broken VM still takes no jobs.
+	// A VM that still boots shows as Broken too: its slots will take jobs.
 	cs.views[0].InFlight = true
+	if r, _ = m.buildPoolReport(cs, false); r.UnavailableSlots != 0 || r.InFlightVMs != 1 {
+		t.Fatalf("a booting VM: want no unavailable slots and 1 VM in flight, got %+v", r)
+	}
+	// While its stop runs, the Broken VM still takes no jobs.
+	cs.views[0].Leaving = true
 	if r, _ = m.buildPoolReport(cs, false); r.UnavailableSlots != 1 || r.WarmIdleSlots != 1 || r.InFlightVMs != 0 {
 		t.Fatalf("a Broken VM being stopped: want 1 unavailable and 1 warm slot, got %+v", r)
 	}
