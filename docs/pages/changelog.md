@@ -8,6 +8,8 @@ User-visible changes in each packmule release, newest first.
 
 ## Unreleased (main)
 
+## v0.4.0
+
 - **`runner.keep_cache`.** Keep the job work folder (`_work`), the tool cache and the pnpm store of each runner slot between jobs, so CI does not download them again. Everything else in the slot user's home is still deleted. Use it only for trusted repositories. With it, runner slots also set `npm_config_store_dir` to the slot's pnpm store. packmule deletes a link in place of a kept folder and gives files that a job made as root back to the slot user.
 - **`slots_when_active` for runner pools.** A runner pool, coordinated or not, can keep taking jobs on fewer slots per VM while the owner uses the host, instead of stopping completely. New jobs go only to the first `slots_when_active` slots of each VM, idle runners above them are removed, and jobs already running finish.
 - **`stop_vms_when_busy` grace.** When only the owner uses the host, idle VMs stop after 5 minutes of use, not at once. One key press is not 5 minutes of use. Low memory or high CPU still stop them at once.
