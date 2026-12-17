@@ -525,10 +525,10 @@ func (m *Manager) buildPoolReport(cs *coordPoolState, includeUpdates bool) (coor
 		cold = max(0, cold-creatable)
 	}
 	// Cold VMs need memory to start: the slots of those that do not fit now
-	// are unavailable, so the coordinator sends the job elsewhere. Each pool
-	// offers what fits on its own; when jobs for two pools need the same
-	// memory, the second one's reservation fails at once and the coordinator
-	// sends it to another host.
+	// are unavailable, so the coordinator places the job on another host.
+	// Each pool offers what fits on its own; when jobs for two pools need the
+	// same memory, the second one's reservation fails at once, and the routing
+	// action falls back (packmule-preferred) or reserves again (packmule-only).
 	if room, limited, _ := m.memRoom(&pool); limited {
 		unavailableSlots += (cold - min(cold, room)) * limit
 	}
@@ -761,7 +761,8 @@ func (m *Manager) processPoolCancellations(ctx context.Context, cs *coordPoolSta
 
 func (m *Manager) validatePendingReservations(cs *coordPoolState, verdict hostload.Verdict) {
 	// A pool with no VM that runs or starts needs a new one, and when none
-	// fits in memory the job is better sent to another host at once.
+	// fits in memory the reservation fails at once, so the routing action can
+	// fall back or reserve again instead of waiting for the provision timeout.
 	noMem := ""
 	if room, limited, why := m.memRoom(&cs.pool); limited && room == 0 {
 		noMem = why

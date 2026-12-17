@@ -64,8 +64,10 @@ it, not what the VM uses at that moment:
   VMs of the host may have together, counted by their configured `memory`. A
   pool whose VM does not fit waits, and logs why. A coordinated pool reports
   the slots of such VMs as unavailable, so the coordinator sends the job to
-  another host. When two pools get jobs that need the same memory, the job
-  whose VM cannot start fails at once and the coordinator sends it elsewhere.
+  another host. When two pools get jobs that need the same memory, the
+  reservation whose VM cannot start fails at once. The routing action then
+  runs the job on `fallback_runner` (`packmule-preferred`), or makes a new
+  reservation, which may land on another host (`packmule-only`).
 
 ```yaml
 host:

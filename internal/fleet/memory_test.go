@@ -213,7 +213,6 @@ func TestPendingReservationWaitsForItsOwnCreate(t *testing.T) {
 	}
 }
 
-
 // Two idle pools both offer the VM that fits: neither starves the other. If
 // both get a job, the one that cannot start fails at once.
 func TestCoordinatedPoolsOfferWhatFitsOnTheirOwn(t *testing.T) {
