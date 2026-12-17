@@ -243,7 +243,7 @@ func Decide(in Input) Plan {
 	sort.Slice(closed, func(i, j int) bool { return closed[i].N < closed[j].N })
 	// A box known to stay, busy or not idle long enough, counts first, so
 	// it is never kept beside an idle one. A box whose status cannot be read
-	// never restarts, so it counts only in the walk below.
+	// never restarts and does no work, so it never fills what the pool needs.
 	canStop := func(vm VMView) bool {
 		return vm.Guest != nil && !vm.activeWork() && (in.Pinned || vm.IdleFor >= pool.IdleTimeout.D())
 	}
@@ -265,7 +265,7 @@ func Decide(in Input) Plan {
 			recovering--
 			continue
 		}
-		if stoppable || vm.Guest == nil {
+		if stoppable {
 			spare++
 		}
 		switch {
