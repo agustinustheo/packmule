@@ -75,7 +75,7 @@ func TestStartWaitsForALockProbe(t *testing.T) {
 	}
 	fd := int(f.Fd())
 	released := make(chan struct{})
-	time.AfterFunc(30*time.Millisecond, func() {
+	time.AfterFunc(10*time.Millisecond, func() {
 		_ = syscall.Flock(fd, syscall.LOCK_UN)
 		close(released)
 	})
