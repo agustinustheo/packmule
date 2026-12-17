@@ -19,17 +19,17 @@ This step checks the requirements, installs the `packmule` binary, and checks th
 
 1. Install the binary. Pick one way:
 
-   - **With Go**, from the v0.4.0 release:
+   - **With Go**, from the v0.4.1 release:
 
      ```sh
-     go install github.com/agustinustheo/packmule/cmd/packmule@v0.4.0
+     go install github.com/agustinustheo/packmule/cmd/packmule@v0.4.1
      ```
 
      Add your Go bin directory (`$(go env GOPATH)/bin`) to `PATH`.
 
    - **Prebuilt**, for macOS or Linux on amd64 or arm64: download the archive for
      your platform from the
-     [v0.4.0 release](https://github.com/agustinustheo/packmule/releases/tag/v0.4.0),
+     [v0.4.1 release](https://github.com/agustinustheo/packmule/releases/tag/v0.4.1),
      check it against `checksums.txt`, unpack it, and put `packmule` on `PATH`.
 
    - **From a checkout**, to work on packmule itself:
