@@ -157,11 +157,10 @@ func TestRunnerEnv(t *testing.T) {
 		t.Fatalf("without keep_cache: %q", got)
 	}
 	os.WriteFile(filepath.Join(dir, "keep_cache"), nil, 0o600)
-	got := env()
-	for _, want := range []string{"npm_config_store_dir=/home/runner1/pnpm-store\n", "pnpm_config_store_dir=/home/runner1/pnpm-store\n",
-		"npm_config_side_effects_cache=false\n", "pnpm_config_side_effects_cache=false\n"} {
-		if !strings.Contains(got, want) {
-			t.Errorf("with keep_cache, .env lacks %q:\n%s", want, got)
-		}
+	want := "RUNNER_TOOL_CACHE=/home/runner1/toolcache\n" +
+		"npm_config_store_dir=/home/runner1/pnpm-store\npnpm_config_store_dir=/home/runner1/pnpm-store\n" +
+		"npm_config_side_effects_cache=false\npnpm_config_side_effects_cache=false\n"
+	if got := env(); got != want {
+		t.Fatalf("with keep_cache: %q, want %q", got, want)
 	}
 }
