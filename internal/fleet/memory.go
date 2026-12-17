@@ -139,8 +139,10 @@ func (m *Manager) newMemBudget(load hostload.Load, loadOK bool, insts []lima.Ins
 	}
 	if b.limited {
 		for _, in := range insts {
-			pool, ok := strings.CutSuffix(strings.TrimPrefix(in.Name, vmspec.Prefix), "-base")
+			name, packmule := strings.CutPrefix(in.Name, vmspec.Prefix)
+			pool, ok := strings.CutSuffix(name, "-base")
 			switch {
+			case !packmule:
 			case !ok:
 			case m.baseBuilding(&in):
 				b.bases = append(b.bases, fmt.Sprintf("the base image of pool %s is being built", pool))
