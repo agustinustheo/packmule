@@ -14,6 +14,9 @@ import (
 // cannot cap disk use.
 var ErrNoQMP = errors.New("disk caps need QEMU VMs (lima.vm_type: qemu); this VM has no QEMU monitor")
 
+// ErrNoQEMUProcess means the VM has no QEMU process (qemu.pid) yet.
+var ErrNoQEMUProcess = errors.New("the VM has no QEMU process yet")
+
 // DiskState is the disk limits a running VM has now.
 type DiskState struct {
 	// QEMU is false for VMs without a QEMU monitor.
@@ -61,6 +64,10 @@ func (l *Limactl) SetDiskIO(name string, lim diskio.Limits, priority string) ([]
 		if ok {
 			changed = append(changed, "priority "+priority)
 		}
+	} else if priority != "" && priority != "normal" {
+		// The priority goes on the QEMU process: a VM that starts has none
+		// yet, and the caller tries again.
+		errs = append(errs, ErrNoQEMUProcess)
 	}
 	return changed, errors.Join(errs...)
 }

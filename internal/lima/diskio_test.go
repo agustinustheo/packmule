@@ -21,6 +21,9 @@ func TestSetDiskIOWithoutAMonitor(t *testing.T) {
 	if _, err := l.SetDiskIO("vz", diskio.Limits{ReadBps: 1 << 20}, "normal"); !errors.Is(err, ErrNoQMP) {
 		t.Errorf("caps on a vz VM: want ErrNoQMP, got %v", err)
 	}
+	if _, err := l.SetDiskIO("vz", diskio.Limits{}, "low"); !errors.Is(err, ErrNoQEMUProcess) {
+		t.Errorf("a priority before QEMU runs: want ErrNoQEMUProcess so the start keeps trying, got %v", err)
+	}
 	os.MkdirAll(filepath.Join(home, "hung"), 0o755)
 	os.WriteFile(filepath.Join(home, "hung", "qmp.sock"), nil, 0o600)
 	if _, err := l.SetDiskIO("hung", diskio.Limits{}, "normal"); err == nil {
