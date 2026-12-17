@@ -280,12 +280,11 @@ func (m *Manager) stopWhenBusy(v hostload.Verdict) bool {
 	return !m.ownerFirstAt.IsZero() && m.ownerLastAt.Sub(m.ownerFirstAt) >= stopIdleAfter
 }
 
-// poolVerdict lets a buildbox pool with slots_when_active keep taking jobs
-// when the only reason the host refuses work is that the owner uses it. The
-// verdict then allows work and keeps UserActive set, and settings caps the
-// slots.
+// poolVerdict lets a pool with slots_when_active keep taking jobs when the
+// only reason the host refuses work is that the owner uses it. The verdict
+// then allows work and keeps UserActive set, and activeSlots caps the slots.
 func poolVerdict(pool *config.Pool, v hostload.Verdict) hostload.Verdict {
-	if !v.Allow && v.UserActive && pool.Kind == config.KindBuildbox && pool.SlotsWhenActive > 0 {
+	if !v.Allow && v.UserActive && pool.SlotsWhenActive > 0 {
 		return hostload.Verdict{Allow: true, UserActive: true, Reason: v.Reason}
 	}
 	return v
@@ -499,9 +498,7 @@ func (m *Manager) settings(pool *config.Pool, verdict hostload.Verdict) (guest.S
 	}
 	if pool.Kind == config.KindBuildbox {
 		s.Paused = !verdict.Allow
-		if verdict.Allow && verdict.UserActive && pool.SlotsWhenActive > 0 {
-			s.Slots = min(pool.SlotsWhenActive, pool.Slots)
-		}
+		s.Slots = activeSlots(pool, verdict)
 		keys, err := m.authorizedKeys(pool)
 		if err != nil {
 			return s, err
@@ -815,6 +812,12 @@ func (m *Manager) apply(ctx context.Context, pool *config.Pool, plan Plan, views
 			m.mu.Unlock()
 			return m.Lima.Delete(ctx, name)
 		})
+	}
+	for _, ref := range plan.Drain {
+		s, _ := byName[ref.VM].Guest.Slot(ref.Slot)
+		if m.teardownIdleSlot(ctx, pool.Runner.Scope(), views, ref.VM, ref.Slot, s.RunnerID, "slots_when_active") {
+			m.Log.Printf("%s: slot %d: removed the idle runner while the owner uses the host", ref.VM, ref.Slot)
+		}
 	}
 	for _, name := range plan.Stop {
 		v := byName[name]

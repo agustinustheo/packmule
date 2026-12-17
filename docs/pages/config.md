@@ -68,7 +68,7 @@ pools:
     kind: buildbox
     vms: {min: 1, max: 2}
     slots: 3
-    slots_when_active: 1     # jobs per VM while the owner uses the host (idle_seconds). Default 0: none
+    slots_when_active: 1     # jobs per VM while the owner uses the host (idle_seconds); also for runner pools. Default 0: none
     cpus: 6
     memory: 12GiB
     disk: 80GiB

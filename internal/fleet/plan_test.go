@@ -283,3 +283,31 @@ func TestUnreachableVMIsLeftAlone(t *testing.T) {
 		t.Fatalf("a VM that did not answer may run a job; nothing may happen to it: %+v", plan)
 	}
 }
+
+// While the owner uses the host, a runner pool with slots_when_active fills
+// only the first slots of each VM and removes idle runners above them. Jobs
+// that run go on.
+func TestRunnerSlotsWhenActive(t *testing.T) {
+	pool := runnerPool(1, 1, 4)
+	pool.SlotsWhenActive = 2
+	vm := runnerVM(1, "empty", "idle", "idle", "busy")
+	vm.Guest.SlotStates[1].RunnerID = 6
+	vm.Guest.SlotStates[2].RunnerID = 7
+	vm.Guest.SlotStates[3].RunnerID = 8
+	active := poolVerdict(&pool, hostload.Verdict{Reason: "someone used this machine", UserActive: true})
+	if !active.Allow {
+		t.Fatalf("owner activity alone must not stop a pool with slots_when_active: %+v", active)
+	}
+	plan := Decide(Input{Pool: pool, Verdict: active, StopWhenBusy: true, VMs: []VMView{vm}})
+	one := []SlotRef{{VM: vm.Name, Slot: 1}}
+	if !reflect.DeepEqual(plan.Fill, one) || !reflect.DeepEqual(plan.Drain, []SlotRef{{VM: vm.Name, Slot: 3}}) || len(plan.Stop) != 0 {
+		t.Fatalf("owner active: fill slot 1, drain idle slot 3, stop nothing; got %+v", plan)
+	}
+	plan = Decide(Input{Pool: pool, Verdict: allow, VMs: []VMView{vm}})
+	if !reflect.DeepEqual(plan.Fill, one) || len(plan.Drain) != 0 {
+		t.Fatalf("owner away: all slots, got %+v", plan)
+	}
+	if v := poolVerdict(&pool, hostload.Verdict{Reason: "memory pressure is critical"}); v.Allow {
+		t.Fatal("memory pressure must still stop the pool")
+	}
+}

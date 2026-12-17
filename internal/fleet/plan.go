@@ -71,6 +71,9 @@ type Plan struct {
 	Delete  []string
 	Recycle []string
 	Fill    []SlotRef
+	// Drain holds idle runners above slots_when_active, to remove while the
+	// owner uses the host.
+	Drain []SlotRef
 	// Pause holds build boxes whose paused flag must change, and the new value.
 	Pause map[string]bool
 	Notes []string
@@ -78,7 +81,7 @@ type Plan struct {
 
 // Empty reports whether the plan changes nothing.
 func (p Plan) Empty() bool {
-	return len(p.Create)+len(p.Start)+len(p.Stop)+len(p.Delete)+len(p.Recycle)+len(p.Fill)+len(p.Pause) == 0
+	return len(p.Create)+len(p.Start)+len(p.Stop)+len(p.Delete)+len(p.Recycle)+len(p.Fill)+len(p.Drain)+len(p.Pause) == 0
 }
 
 func (p *Plan) note(format string, args ...any) {
@@ -241,12 +244,16 @@ func Decide(in Input) Plan {
 		return plan
 	}
 	coordinated := pool.IsCoordinatedRunner()
+	limit := activeSlots(&pool, in.Verdict)
 	for _, vm := range running {
 		if acted[vm.Name] || vm.Guest == nil || !vm.Guest.Ready {
 			continue
 		}
 		for slot := 1; slot <= pool.Slots; slot++ {
 			s, _ := vm.Guest.Slot(slot)
+			if slot > limit && !coordinated && s.Listener && !s.Worker && s.RunnerID != 0 {
+				plan.Drain = append(plan.Drain, SlotRef{VM: vm.Name, Slot: slot})
+			}
 			if s.Listener {
 				continue
 			}
@@ -266,13 +273,22 @@ func Decide(in Input) Plan {
 				// reservations, never generic idle runners.
 				continue
 			}
-			if in.InBackoff != nil && in.InBackoff(vm.Name, slot) {
+			if slot > limit || in.InBackoff != nil && in.InBackoff(vm.Name, slot) {
 				continue
 			}
 			plan.Fill = append(plan.Fill, SlotRef{VM: vm.Name, Slot: slot})
 		}
 	}
 	return plan
+}
+
+// activeSlots is how many slots of each VM may take a job: slots_when_active
+// while the owner uses the host, else all.
+func activeSlots(pool *config.Pool, v hostload.Verdict) int {
+	if v.Allow && v.UserActive && pool.SlotsWhenActive > 0 {
+		return min(pool.SlotsWhenActive, pool.Slots)
+	}
+	return pool.Slots
 }
 
 func ceilDiv(a, b int) int {

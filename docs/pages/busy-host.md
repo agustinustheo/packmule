@@ -17,11 +17,11 @@ While the host refuses new work:
 - Running jobs finish normally.
 - With `host.stop_vms_when_busy: true`, VMs with no running jobs stop (or are deleted with `recycle: vm`), so the host gets its memory back. Low memory or high CPU stop them at once. When only the owner uses the host, they stop after 5 minutes of use: the first and the last activity that packmule sees must be 5 minutes apart. A short visit, such as one key press, does not stop them.
 
-## Smaller build boxes while the owner works
+## Fewer jobs while the owner works
 
-On a machine that someone uses every day, a build box can keep taking a few
-jobs while the owner is at the keyboard. Set `slots_when_active` on the build
-box pool:
+On a machine that someone uses every day, a pool can keep taking a few jobs
+while the owner is at the keyboard. Set `slots_when_active` on the pool. It
+works for build box and runner pools:
 
 ```yaml
 host:
@@ -34,10 +34,17 @@ pools:
 ```
 
 When the only reason the host refuses work is that the owner is active, each VM
-of this pool runs at most `slots_when_active` jobs at once, and its other
-slots refuse new jobs, so `packmule run` moves on to the next build box. Low
-memory or high CPU use still pause the pool completely. Running jobs always
-finish. Runner pools do not have this setting.
+of this pool runs at most `slots_when_active` jobs at once:
+
+- A build box refuses new jobs on its other slots, so `packmule run` moves on
+  to the next build box.
+- A runner pool registers runners only in the first `slots_when_active` slots
+  of each VM and removes the idle runners above them. A coordinated pool
+  reports only those slots to the coordinator. The number of VMs does not grow
+  to make up for the slots.
+
+Low memory or high CPU use still stop the pool completely. Running jobs always
+finish, also in the slots above the limit.
 
 ## AirDrop off while a job runs (macOS)
 

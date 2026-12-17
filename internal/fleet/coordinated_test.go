@@ -513,13 +513,13 @@ func TestCoordinatedBusyBeforeGuestRefreshAndDrain(t *testing.T) {
 	h := newCoordHarness(t)
 	m, _, gh, _ := newCoordinatedManager(t, h, coordinatedYAML(h.agent.BaseURL))
 	pass(t, m)
-	cs := &coordPoolState{pool: runnerPool(0, 1, 1), views: []VMView{runnerVM(1, "empty")}}
+	cs := &coordPoolState{pool: runnerPool(0, 1, 1), views: []VMView{runnerVM(1, "empty")}, verdict: allow}
 	lr := &localReservation{ID: "r", Pool: "ci", VM: cs.views[0].Name, Slot: 1, RunnerID: 1, State: coordinator.StateRunning, NeedsReport: true}
 	m.reservations[lr.ID] = lr
 	if !m.HasActiveCoordination() {
 		t.Fatal("unsent update must trigger fast retry")
 	}
-	r, _ := m.buildPoolReport(cs, allow, true)
+	r, _ := m.buildPoolReport(cs, true)
 	if r.BusySlots != 1 || r.WarmIdleSlots != 0 {
 		t.Fatalf("stale guest snapshot advertised busy slot: %+v", r)
 	}
@@ -533,5 +533,26 @@ func TestCoordinatedBusyBeforeGuestRefreshAndDrain(t *testing.T) {
 	m.DrainCoordinator()
 	if _, code, _ := h.router.Reserve(t.Context(), coordinator.ReserveRequest{IdempotencyKey: "drained", Repo: "acme/app", Labels: []string{"packmule"}}); code != 409 {
 		t.Fatalf("drained host still accepts reservations: %d", code)
+	}
+}
+
+// While the owner uses the host, a coordinated pool with slots_when_active
+// reports only those slots per VM, counts a job above them as busy, and gives
+// reservations only slots within them.
+func TestCoordinatedSlotsWhenActive(t *testing.T) {
+	h := newCoordHarness(t)
+	m, _, _, _ := newCoordinatedManager(t, h, coordinatedYAML(h.agent.BaseURL))
+	pass(t, m)
+	pool := runnerPool(1, 2, 4)
+	pool.SlotsWhenActive = 2
+	active := poolVerdict(&pool, hostload.Verdict{Reason: "someone used this machine", UserActive: true})
+	cs := &coordPoolState{pool: pool, views: []VMView{runnerVM(1, "empty", "empty", "empty", "busy")}, verdict: active}
+	r, _ := m.buildPoolReport(cs, false)
+	if !r.AcceptingWork || r.SlotsPerVM != 2 || r.BusySlots != 1 || r.WarmIdleSlots != 2 || r.UnavailableSlots != 0 {
+		t.Fatalf("owner active: want 2 slots per VM, 1 busy, 2 warm; got %+v", r)
+	}
+	cs.verdict = allow
+	if r, _ = m.buildPoolReport(cs, false); r.SlotsPerVM != 4 || r.WarmIdleSlots != 3 {
+		t.Fatalf("owner away: want 4 slots per VM, 3 warm; got %+v", r)
 	}
 }
