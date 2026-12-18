@@ -11,6 +11,8 @@ lint:
 	command -v shellcheck
 	shellcheck scripts/smoke.sh
 	go test -count=1 -run TestShellcheck ./internal/guest
+	command -v vale
+	vale --minAlertLevel=error README.md AGENTS.md docs/pages
 
 smoke: build
 	bash scripts/smoke.sh

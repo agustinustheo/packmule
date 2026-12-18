@@ -52,7 +52,7 @@ Reference: [Commands](https://docs.packmule.run/commands) · [Config](https://do
 
 ```sh
 make test    # unit tests
-make lint    # go vet + shellcheck
+make lint    # go vet + shellcheck + Vale
 make build   # bin/packmule
 make smoke   # real Lima VM end-to-end test (needs Python 3 + internet)
 ```

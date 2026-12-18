@@ -6,7 +6,7 @@ title: Development
 
 ```sh
 make test    # unit tests (includes fake build box running real worker script)
-make lint    # go vet and shellcheck
+make lint    # go vet, shellcheck and Vale (prose lint of the docs)
 make build   # bin/packmule
 make smoke   # opt-in end-to-end test with a real Lima build box
 ```

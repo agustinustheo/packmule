@@ -8,7 +8,7 @@ boxes for `packmule run`, and an optional coordinator. Read `README.md` and
 
 ```sh
 make test    # go test ./...
-make lint    # go vet, shellcheck of scripts/smoke.sh and the guest scripts
+make lint    # go vet, shellcheck of scripts/smoke.sh and the guest scripts, Vale
 make build   # bin/packmule
 ```
 
@@ -92,7 +92,8 @@ Every release must update the docs site. Do these steps in this order:
 
 Run Vale on each Markdown file that you add or change: `vale <files>`. The
 rules are in `.vale/styles/Plain`. Fix every error before you finish. A
-warning is advice: fix it when the plain version reads better.
+warning is advice: fix it when the plain version reads better. `make lint`
+and CI fail on any Vale error in `README.md`, `AGENTS.md` and `docs/pages`.
 
 Vale checks words, not structure. Also:
 
