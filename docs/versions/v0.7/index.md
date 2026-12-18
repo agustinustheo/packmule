@@ -1,11 +1,11 @@
 ---
 title: packmule documentation
-range: v0.7.0
+range: v0.7.0-v0.7.1
 ---
 
 # packmule documentation
 
-> Covers packmule **v0.7.0**.
+> Covers packmule **v0.7.0** through **v0.7.1** (this page describes v0.7.1).
 
 packmule turns spare Macs and Linux hosts into [Lima](https://lima-vm.io) VM pools:
 
@@ -38,7 +38,7 @@ New work pauses when the host is busy.
    GitHub Actions ┴─────────┘   packmule run (any machine)
 ```
 
-Each pool clones VMs (`packmule-<pool>-1`, `-2`, …) from one stopped base (`packmule-<pool>-base`), which shows as `building` in `packmule status` while provisioning. Every base writes CI sysctls to `/etc/sysctl.d/60-packmule.conf` (`vm.overcommit_memory = 1`, `fs.inotify.max_user_watches = 655360`, `max_user_instances = 1280`). Override them in `provision` with a file sorting later, like `/etc/sysctl.d/70-local.conf`.
+Each pool clones VMs (`packmule-<pool>-1`, `-2`, …) from one stopped base (`packmule-<pool>-base`), which shows in `packmule status` as `building` while provisioning, `ready` when stopped and valid, or `incomplete` / `leftover` if an interrupted build left it behind. Every base writes CI sysctls to `/etc/sysctl.d/60-packmule.conf` (`vm.overcommit_memory = 1`, `fs.inotify.max_user_watches = 655360`, `max_user_instances = 1280`). Override them in `provision` with a file sorting later, like `/etc/sysctl.d/70-local.conf`.
 
 When base settings or a packmule upgrade change, the agent rebuilds the base in the background while existing VMs keep taking jobs. It replaces idle VMs once ready (or replaces idle VMs first if memory is tight; stopped VMs always replace). Builds start only while the host accepts work and retry after 10m on failure. With `recycle: vm`, an old VM runs one more job before waiting. VM and slot counts apply immediately.
 

@@ -8,6 +8,8 @@ User-visible changes in each packmule release, newest first.
 
 ## Unreleased (main)
 
+## v0.7.1
+
 - **Clean up leftover base image VMs and protect provisioning VMs.** An unfinished base VM left behind by an agent restart, `SIGKILL`, or reboot is never marked `ready` in `packmule status`. On shutdown, the agent deletes aborted base and pool VMs with a fresh timeout context and skips failure backoff. On each pass, before checking `host.max_vm_memory`, the agent stops valid running base VMs and deletes incomplete or broken ones so the pool rebuilds and starts right away. `packmule status` and `packmule doctor` both report leftover base VMs, and `status` also lists stray base VMs from removed pools. Provisioning VMs are skipped by `stop_vms_when_busy`, automatic idle stops, and closed-port restarts until `lima.start_timeout` passes, after which a stuck unready VM is stopped or deleted.
 - **Minimal `PATH` and clean macOS reload in `packmule service install`.** Both macOS launchd and Linux systemd service installs now build a minimal `PATH` from required tool directories plus system directories instead of copying your shell's `PATH`. On macOS, this includes Homebrew paths even over non-login SSH. Re-running `service install` keeps an existing unit's `PATH` and warns if it looks wrong. Pass `--path auto` once on existing hosts to replace an old session `PATH`, or pass `--path DIR:...` to override it. `packmule doctor` warns when an installed unit's `PATH` has missing, duplicate, unneeded, or absent required tool directories. On macOS, `service install` waits for `launchctl bootout` to unload before running `launchctl bootstrap`.
 

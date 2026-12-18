@@ -9,8 +9,8 @@ Pass `--config FILE` (`-c FILE`) before the command. Default lookup: `$PACKMULE_
 | Command | Action |
 | --- | --- |
 | `init [--repo owner/name] [--force]` | Write starter config (`--force` starts a new fleet, keeping old VMs). |
-| `doctor` | Check Lima, virtualization, tools, ports, keys, GitHub, VM memory budget, and `disk_io` settings. |
-| `service install\|uninstall\|status` | Manage `packmule agent` as a login service (systemd or launchd). |
+| `doctor` | Check Lima, virtualization, tools, ports, keys, service `PATH`, leftover base VMs, GitHub, memory budget, and `disk_io`. |
+| `service install [--path PATH\|auto]\|uninstall\|status` | Manage `packmule agent` as a login service (systemd or launchd). |
 | `disable-sharing [--print]` | Open macOS profile disabling Handoff, Universal Control, and AirDrop. |
 | `up [--verbose]` | Match pools to config once in the foreground and print status. |
 | `agent [--verbose]` | Run continuously, scaling pools with queues and host load. |
@@ -19,7 +19,7 @@ Pass `--config FILE` (`-c FILE`) before the command. Default lookup: `$PACKMULE_
 | `down [POOL...]` | Scale all or named pools to `0` VMs and hold them there. |
 | `destroy [--yes] [POOL...]` | Unregister runners, then delete VMs, base images, and pool cache disks. |
 | `run [flags] -- CMD...` | Run `CMD` in a build box on a Git checkout snapshot. |
-| `status [--json]` | Show pools, VMs, slots, jobs, memory, disk caps/pressure, and host capacity (`"PortClosed": true` when SSH refuses). |
+| `status [--json]` | Show pools, VMs, slots, jobs, memory, leftover base VMs, stray VMs and disks, disk caps/pressure, and host capacity (`"PortClosed": true` when SSH refuses). |
 | `targets [--address HOST]` | Print `remote.targets` YAML for other machines. |
 | `key` | Print this machine's build box SSH public key. |
 | `shell VM [CMD...]` | Open a shell or run a command inside a VM. |
