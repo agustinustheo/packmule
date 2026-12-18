@@ -2,6 +2,7 @@ package fleet
 
 import (
 	"context"
+	"net"
 	"os"
 	"sort"
 	"strconv"
@@ -193,12 +194,22 @@ func (m *Manager) Status(ctx context.Context) (*Report, error) {
 		if load.MemPSI >= 0 {
 			maxPSI = m.Cfg.Host.EffectiveMaxMemoryPSI()
 		}
+		ownedPIDs := map[int]bool{}
+		for _, in := range insts {
+			if in.DriverPID > 0 {
+				ownedPIDs[in.DriverPID] = true
+			}
+		}
+		limaHome := m.Cfg.Lima.Home
+		if m.Cfg.IsIncus() {
+			limaHome = ""
+		}
 		rep.Memory = &MemoryReport{
 			Total: load.MemTotal, Available: load.MemAvailable, Reserve: int64(m.Cfg.Host.ReserveMemory),
 			MinAvailable: int64(m.Cfg.Host.MinAvailableMemory),
 			VMs:          running, Budget: int64(m.Cfg.Host.MaxVMMemory),
 			Pressure: load.MemPressure, PSI: load.MemPSI, MaxPSI: maxPSI,
-			Other: hostload.OtherVMs("/proc", m.Cfg.Lima.Home),
+			Other: hostload.OtherVMs("/proc", limaHome, ownedPIDs),
 		}
 	}
 	known := map[string]bool{}
@@ -220,7 +231,15 @@ func (m *Manager) Status(ctx context.Context) (*Report, error) {
 			in := vms[v.N]
 			r := VMReport{VMView: v, CPUs: in.CPUs, Memory: in.Memory}
 			if pool.Kind == config.KindBuildbox {
-				r.Endpoint = pool.Buildbox.Listen + ":" + strconv.Itoa(vmspec.BuilderPort(&pool, v.N))
+				if ip := net.ParseIP(pool.Buildbox.Listen); ip != nil && ip.IsLoopback() {
+					if in.Address != "" {
+						r.Endpoint = net.JoinHostPort(in.Address, strconv.Itoa(vmspec.BuilderGuestPort))
+					} else if !m.Cfg.IsIncus() {
+						r.Endpoint = net.JoinHostPort(pool.Buildbox.Listen, strconv.Itoa(vmspec.BuilderPort(&pool, v.N)))
+					}
+				} else {
+					r.Endpoint = net.JoinHostPort(pool.Buildbox.Listen, strconv.Itoa(vmspec.BuilderPort(&pool, v.N)))
+				}
 			}
 			if v.Status != vm.StatusRunning && !v.InFlight {
 				// Lima reports a VM that is still booting as Broken.

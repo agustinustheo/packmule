@@ -18,6 +18,7 @@ import (
 	"github.com/agustinustheo/packmule/internal/diskio"
 	"github.com/agustinustheo/packmule/internal/fleet"
 	"github.com/agustinustheo/packmule/internal/hostload"
+	"github.com/agustinustheo/packmule/internal/incus"
 	"github.com/agustinustheo/packmule/internal/lima"
 	"github.com/agustinustheo/packmule/internal/state"
 	"github.com/agustinustheo/packmule/internal/vm"
@@ -28,6 +29,9 @@ var initTemplate = template.Must(template.New("init").Parse(`# packmule config. 
 id: "{{.ID}}"  # Keep this ID to keep managing the same VMs.
 host:
   # name: {{.Host}}          # goes into runner names; defaults to the host name
+{{- if .Incus}}
+  backend: incus             # primary Linux backend; use lima to run Lima instead
+{{- end}}
   reserve_memory: 3GiB       # no new work while less memory than this is free
   max_cpu_percent: 75        # no new work while the host is busier than this outside packmule VMs
 {{- if .Mac}}
@@ -35,8 +39,15 @@ host:
   stop_vms_when_busy: true   # stop idle VMs while the owner uses the Mac
 {{- end}}
 
+{{- if .Incus}}
+
+incus:
+  image: ubuntu-24.04
+{{- else}}
+
 lima:
   template: ubuntu-24.04
+{{- end}}
 
 pools:
   # Build boxes: run any command on a snapshot of your checkout with
@@ -92,12 +103,29 @@ pools:
 #   fallback: fail           # or local: run here when no build box is free
 `))
 
+func defaultInitBackend(goos string) string {
+	if goos == "linux" {
+		return config.BackendIncus
+	}
+	return config.BackendLima
+}
+
 func (a *app) cmdInit(args []string) (int, error) {
-	fs := newFlags("init", "init [--force] [--repo owner/name]")
+	fs := newFlags("init", "init [--force] [--repo owner/name] [--backend incus|lima]")
 	force := fs.Bool("force", false, "replace the config and start a separate fleet, leaving old VMs in place")
 	repo := fs.String("repo", "", "GitHub repository for a runner pool")
+	backend := fs.String("backend", defaultInitBackend(runtime.GOOS), "VM backend: incus (default on Linux) or lima (macOS, or secondary on Linux)")
 	if ok, code := parseFlags(fs, args); !ok {
 		return code, nil
+	}
+	switch *backend {
+	case config.BackendIncus:
+		if runtime.GOOS != "linux" {
+			return 2, fmt.Errorf("--backend incus works only on Linux; use lima on %s", runtime.GOOS)
+		}
+	case config.BackendLima:
+	default:
+		return 2, fmt.Errorf("--backend must be incus or lima, not %q", *backend)
 	}
 	if _, err := os.Stat(a.configPath); err == nil && !*force {
 		return 1, fmt.Errorf("%s exists. Pass --force to replace it", a.configPath)
@@ -108,6 +136,7 @@ func (a *app) cmdInit(args []string) (int, error) {
 		"ID":     rand.Text(),
 		"Host":   strings.SplitN(host, ".", 2)[0],
 		"Mac":    runtime.GOOS == "darwin",
+		"Incus":  *backend == config.BackendIncus,
 		"CPUs":   cpus,
 		"Memory": "6GiB",
 		"Repo":   *repo,
@@ -159,41 +188,124 @@ func (a *app) cmdDoctor(ctx context.Context, args []string) (int, error) {
 			hint = ""
 		}
 	}
-	lc := &lima.Limactl{Path: "limactl"}
-	if cfg != nil {
-		lc = limactlFor(cfg, io.Discard)
-	}
-	ver, err := lc.Version(ctx)
-	switch {
-	case err != nil:
-		add(false, "Lima: %v", err)
-		sshFailed()
-	case lima.MajorVersion(ver) < 2:
-		add(false, "Lima: version %s is too old. packmule needs Lima 2.0 or newer", ver)
-	default:
-		add(true, "Lima: version %s", ver)
+	useIncus := (cfg != nil && cfg.IsIncus()) || (cfg == nil && runtime.GOOS == "linux")
+	var (
+		drv         vm.Driver
+		incusInfo   *incus.ServerInfo
+		storagePath string
+	)
+	if useIncus {
+		incusDrv := &incus.Driver{}
+		if cfg != nil {
+			incusDrv = incusFor(cfg, io.Discard)
+		}
+		drv = incusDrv
+		info, err := incusDrv.Inspect(ctx)
+		if err != nil {
+			add(false, "Incus: %v", err)
+		} else {
+			incusInfo = info
+			if lima.MajorVersion(info.Version) < 6 {
+				add(false, "Incus: version %s is too old. packmule needs Incus 6.0 or newer", info.Version)
+			} else {
+				add(true, "Incus: version %s (project %s)", info.Version, info.Project)
+			}
+			if info.QEMUAvailable {
+				add(true, "Incus VM driver: qemu available")
+			} else {
+				add(false, "Incus VM driver: qemu is not active in incusd. Install qemu-system and OVMF/AAVMF (or the upstream Zabbly Incus package) and restart incusd")
+			}
+			if info.StoragePool == "" {
+				add(false, "Incus storage pool: none found. Run `sudo incus admin init` or set incus.storage_pool")
+			} else {
+				if filepath.IsAbs(info.StorageSource) {
+					storagePath = info.StorageSource
+				}
+				poolDesc := info.StorageDriver
+				if info.StorageSource != "" {
+					poolDesc += " (" + info.StorageSource + ")"
+				}
+				if info.StorageTotal > 0 {
+					poolDesc += fmt.Sprintf(", %s free of %s", sizeText(info.StorageFree), sizeText(info.StorageTotal))
+				}
+				add(true, "Incus storage pool %s: %s", info.StoragePool, poolDesc)
+				if info.StorageDriver == "dir" {
+					warn("Incus storage pool %s uses the dir driver (full copies on clone). Use lvm thin, zfs, or btrfs on a real block device for instant copy-on-write VM clones", info.StoragePool)
+				}
+				if isLoopStorageSource(info.StorageSource) {
+					warn("Incus storage pool %s is backed by a loop image file (%s). Running VMs pause or hit I/O errors if the pool fills up, and loop-backed btrfs adds write overhead on slow SSDs; prefer a dedicated partition, LVM thin pool, or ZFS pool", info.StoragePool, info.StorageSource)
+				}
+				if cfg != nil && info.StorageTotal > 0 {
+					var maxFootprint int64
+					for _, p := range cfg.Pools {
+						maxFootprint += int64(p.Disk) * int64(p.VMs.Max)
+						if p.Kind == config.KindRunner && p.Runner != nil && p.Runner.CacheDisk > 0 {
+							maxFootprint += int64(p.Runner.CacheDisk) * int64(p.VMs.Max)
+						}
+					}
+					if maxFootprint > 0 && info.StorageTotal < maxFootprint {
+						warn("Incus storage pool %s has %s total (%s free), less than the %s configured across pool disks and cache volumes: thin-provisioned VMs can hit ENOSPC under heavy builds", info.StoragePool, sizeText(info.StorageTotal), sizeText(info.StorageFree), sizeText(maxFootprint))
+					} else if maxFootprint > 0 && info.StorageFree < int64(10*config.GiB) {
+						warn("Incus storage pool %s has only %s free of %s", info.StoragePool, sizeText(info.StorageFree), sizeText(info.StorageTotal))
+					}
+				}
+			}
+			if info.Network == "" {
+				add(false, "Incus network: none found. Run `sudo incus admin init` or set incus.network")
+			} else {
+				add(true, "Incus network %s: %s", info.Network, info.NetworkSubnet)
+			}
+		}
+	} else {
+		lc := &lima.Limactl{Path: "limactl"}
+		if cfg != nil {
+			lc = limactlFor(cfg, io.Discard)
+			storagePath = cfg.Lima.Home
+		}
+		drv = lc
+		ver, err := lc.Version(ctx)
+		switch {
+		case err != nil:
+			add(false, "Lima: %v", err)
+			sshFailed()
+		case lima.MajorVersion(ver) < 2:
+			add(false, "Lima: version %s is too old. packmule needs Lima 2.0 or newer", ver)
+		default:
+			add(true, "Lima: version %s", ver)
+		}
 	}
 	for _, tool := range []string{"ssh", "ssh-keygen", "git"} {
 		_, err := exec.LookPath(tool)
 		add(err == nil, "%s: %s", tool, errText(err, "found"))
 	}
 	if runtime.GOOS == "linux" {
-		f, err := os.OpenFile("/dev/kvm", os.O_RDWR, 0)
-		if err == nil {
-			f.Close()
-		}
-		add(err == nil, "KVM: %s", errText(err, "/dev/kvm is usable"))
-		if err != nil {
-			warn("add yourself to the kvm group (`sudo usermod -aG kvm $USER`) and log in again")
-		}
-		if _, err := exec.LookPath("qemu-system-" + qemuArch()); err != nil {
-			add(false, "QEMU: qemu-system-%s is missing. Install the qemu-system package", qemuArch())
+		if useIncus {
+			_, err := os.Stat("/dev/kvm")
+			add(err == nil, "KVM: %s", errText(err, "/dev/kvm present"))
+			if incusInfo == nil {
+				// Could not inspect incusd; check host QEMU/OVMF as a fallback hint.
+				if _, err := exec.LookPath("qemu-system-" + qemuArch()); err != nil {
+					warn("QEMU: qemu-system-%s not on PATH (ignore if using upstream Zabbly Incus packages under /opt/incus)", qemuArch())
+				}
+			}
 		} else {
-			add(true, "QEMU: found")
-			if lima.QEMUBalloonSupported() {
-				add(true, "QEMU memory reclaim: virtio-balloon free-page-reporting supported")
+			f, err := os.OpenFile("/dev/kvm", os.O_RDWR, 0)
+			if err == nil {
+				f.Close()
+			}
+			add(err == nil, "KVM: %s", errText(err, "/dev/kvm is usable"))
+			if err != nil {
+				warn("add yourself to the kvm group (`sudo usermod -aG kvm $USER`) and log in again")
+			}
+			if _, err := exec.LookPath("qemu-system-" + qemuArch()); err != nil {
+				add(false, "QEMU: qemu-system-%s is missing. Install the qemu-system package", qemuArch())
 			} else {
-				warn("QEMU memory reclaim: qemu-system-%s does not report virtio-balloon free-page-reporting (needs QEMU 5.1+)", qemuArch())
+				add(true, "QEMU: found")
+				if lima.QEMUBalloonSupported() {
+					add(true, "QEMU memory reclaim: virtio-balloon free-page-reporting supported")
+				} else {
+					warn("QEMU memory reclaim: qemu-system-%s does not report virtio-balloon free-page-reporting (needs QEMU 5.1+)", qemuArch())
+				}
 			}
 		}
 	}
@@ -231,19 +343,38 @@ func (a *app) cmdDoctor(ctx context.Context, args []string) (int, error) {
 		}
 	}
 
-	insts, err := lc.List(ctx)
-	add(err == nil, "Lima home %s: %s", lc.Home, errText(err, "ready"))
-	if err != nil {
-		sshFailed()
+	insts, err := drv.List(ctx)
+	if useIncus {
+		proj := cfg.Incus.Project
+		if incusInfo != nil && incusInfo.Project != "" {
+			proj = incusInfo.Project
+		}
+		add(err == nil, "Incus VMs (project %s): %s", proj, errText(err, "ready"))
+	} else {
+		add(err == nil, "Lima home %s: %s", cfg.Lima.Home, errText(err, "ready"))
+		if err != nil {
+			sshFailed()
+		}
 	}
 	if err == nil && st != nil {
-		for _, lb := range fleet.CheckLeftoverBases(cfg, st, lc, insts) {
+		for _, lb := range fleet.CheckLeftoverBases(cfg, st, drv, insts) {
 			warn("pool %s: leftover base image VM %s (%s). Start the agent or run `packmule up` to clean it up", lb.Pool, lb.VM, lb.Reason)
 		}
 	}
 	running := map[string]bool{}
+	ownedPIDs := map[int]bool{}
+	anyVMIP := false
 	for _, in := range insts {
 		running[in.Name] = in.Status == vm.StatusRunning
+		if in.DriverPID > 0 {
+			ownedPIDs[in.DriverPID] = true
+		}
+		if in.Address != "" {
+			anyVMIP = true
+		}
+	}
+	if useIncus && incusInfo != nil && incusInfo.Network != "" {
+		checkIncusUFW(ctx, incusInfo.Network, anyVMIP, warn)
 	}
 
 	// The minimum VMs that do not run yet must fit; running ones already
@@ -261,10 +392,18 @@ func (a *app) cmdDoctor(ctx context.Context, args []string) (int, error) {
 	if need > 0 && load.MemAvailable > 0 && int64(need+cfg.Host.ReserveMemory) > load.MemAvailable {
 		warn("memory: the minimum VMs that do not run yet ask for %s and the reserve is %s, but %s is available now: some of them will wait", need, cfg.Host.ReserveMemory, config.Size(load.MemAvailable))
 	}
-	memoryChecks(cfg, load, hostload.OtherVMs("/proc", cfg.Lima.Home), add, warn)
+	limaHomeForScan := cfg.Lima.Home
+	if useIncus {
+		limaHomeForScan = ""
+	}
+	memoryChecks(cfg, load, hostload.OtherVMs("/proc", limaHomeForScan, ownedPIDs), add, warn)
 	for i := range cfg.Pools {
 		p := &cfg.Pools[i]
 		if p.Kind == config.KindBuildbox {
+			if ip := net.ParseIP(p.Buildbox.Listen); useIncus && ip != nil && ip.IsLoopback() {
+				add(true, "pool %s: build boxes use the Incus bridge directly for local SSH", p.Name)
+				continue
+			}
 			for n := 1; n <= p.VMs.Max; n++ {
 				if running[vmspec.VMName(p.Name, n)] {
 					continue
@@ -302,7 +441,7 @@ func (a *app) cmdDoctor(ctx context.Context, args []string) (int, error) {
 			}
 		}
 	}
-	diskChecks(cfg, add, warn)
+	diskChecks(cfg, storagePath, ownedPIDs, add, warn)
 	if cfg.HasCoordinatedPools() {
 		cc := coordinatorFor(cfg)
 		if err := cc.Healthz(ctx); err != nil {
@@ -377,10 +516,13 @@ func memoryChecks(cfg *config.Config, load hostload.Load, others []hostload.Othe
 
 // diskChecks looks at the host settings that the disk caps and priority
 // depend on. It runs only when the config sets them.
-func diskChecks(cfg *config.Config, add func(bool, string, ...any), warn func(string, ...any)) {
+func diskChecks(cfg *config.Config, storagePath string, ownedPIDs map[int]bool, add func(bool, string, ...any), warn func(string, ...any)) {
 	capped, priority := cfg.DiskLimits()
 	if !capped && priority == "normal" {
 		return
+	}
+	if cfg.IsIncus() && priority != "normal" {
+		warn("disk caps: disk_io.priority (%s) is ignored by Incus QEMU VMs (Incus applies limits.disk.priority only to containers); set read_bandwidth and write_bandwidth instead", priority)
 	}
 	if cfg.HasIOPSCaps() {
 		warn("disk caps: read_iops or write_iops caps are set. Small-file workloads such as pnpm install and Docker builds slow down sharply under IOPS caps; prefer read_bandwidth and write_bandwidth instead")
@@ -388,13 +530,118 @@ func diskChecks(cfg *config.Config, add func(bool, string, ...any), warn func(st
 	if capped && runtime.GOOS == "darwin" && cfg.Lima.VMType != "qemu" {
 		warn("disk caps: VMs on vz have no QEMU monitor, so packmule cannot cap their disks. Set lima.vm_type: qemu; VMs made after that get the caps")
 	}
-	findings := diskio.Host{LimaHome: cfg.Lima.Home, Priority: priority}.Check()
+	hostLimaHome := cfg.Lima.Home
+	hostPriority := priority
+	if cfg.IsIncus() {
+		hostLimaHome = ""
+		hostPriority = "normal"
+	}
+	findings := diskio.Host{
+		LimaHome:    hostLimaHome,
+		StoragePath: storagePath,
+		OwnedPIDs:   ownedPIDs,
+		Priority:    hostPriority,
+	}.Check()
 	for _, f := range findings {
 		warn("disk: %s. Fix:\n        %s", f.Message, strings.ReplaceAll(f.Fix, "\n", "\n        "))
 	}
 	if len(findings) == 0 && runtime.GOOS == "linux" {
 		add(true, "disk: the host settings let the disk caps and priority work")
 	}
+}
+
+func isLoopStorageSource(src string) bool {
+	src = strings.TrimSpace(src)
+	if src == "" {
+		return false
+	}
+	return strings.HasPrefix(src, "/var/lib/incus/disks/") || strings.HasSuffix(src, ".img")
+}
+
+// checkIncusUFW warns when a host firewall (UFW, firewalld, or Docker's
+// FORWARD DROP policy) may block traffic on the Incus bridge.
+func checkIncusUFW(ctx context.Context, bridge string, anyVMHasIP bool, warn func(string, ...any)) {
+	if runtime.GOOS != "linux" || bridge == "" {
+		return
+	}
+	const ufwFix = "sudo ufw allow in on %[1]s to any port 67 proto udp && sudo ufw route allow in on %[1]s && sudo ufw route allow out on %[1]s"
+	confBytes, err := os.ReadFile("/etc/ufw/ufw.conf")
+	if err == nil && ufwEnabled(string(confBytes)) {
+		// /etc/ufw/user.rules holds user-added rules and is root-only (0640) on
+		// Ubuntu, while before.rules may be 0644; only skip sudo fallback when
+		// user.rules itself was readable.
+		if userRules, uerr := os.ReadFile("/etc/ufw/user.rules"); uerr == nil {
+			combined := string(userRules)
+			if before, berr := os.ReadFile("/etc/ufw/before.rules"); berr == nil {
+				combined += "\n" + string(before)
+			}
+			if ufwBlocksBridge(string(confBytes), combined, bridge) {
+				warn("firewall (UFW): UFW is active and does not allow DHCP and routing on %[1]s (VMs may get no IP or internet). Allow it with:\n        "+ufwFix, bridge)
+			}
+			return
+		}
+		if out, serr := exec.CommandContext(ctx, "sudo", "-n", "ufw", "status").Output(); serr == nil {
+			if ufwBlocksBridge(string(confBytes), string(out), bridge) {
+				warn("firewall (UFW): UFW is active and does not allow DHCP and routing on %[1]s (VMs may get no IP or internet). Allow it with:\n        "+ufwFix, bridge)
+			}
+			return
+		}
+		if !anyVMHasIP {
+			warn("firewall (UFW): UFW is active (rules need root to inspect). If VMs fail to get an IP or reach the internet, allow %[1]s with:\n        "+ufwFix, bridge)
+		}
+		return
+	}
+	// Check for other common Linux firewalls that drop bridge forwarding.
+	if !anyVMHasIP {
+		if _, err := os.Stat("/sys/class/net/docker0"); err == nil {
+			warn("firewall (Docker): Docker is present on this host and sets the iptables FORWARD policy to DROP, which can block Incus VM internet access. If VMs lack internet, allow %[1]s in DOCKER-USER:\n        sudo iptables -I DOCKER-USER -i %[1]s -j ACCEPT && sudo iptables -I DOCKER-USER -o %[1]s -j ACCEPT", bridge)
+		}
+		if _, err := os.Stat("/run/firewalld/firewalld.pid"); err == nil {
+			warn("firewall (firewalld): firewalld is active on this host; ensure %[1]s is in the trusted zone (`sudo firewall-cmd --zone=trusted --change-interface=%[1]s --permanent && sudo firewall-cmd --reload`)", bridge)
+		}
+	}
+}
+
+func ufwEnabled(ufwConf string) bool {
+	enabled := false
+	for _, line := range strings.Split(ufwConf, "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "#") {
+			continue
+		}
+		if k, v, ok := strings.Cut(line, "="); ok && strings.TrimSpace(k) == "ENABLED" {
+			enabled = strings.EqualFold(strings.Trim(strings.TrimSpace(v), `"'`), "yes")
+		}
+	}
+	return enabled
+}
+
+// ufwBlocksBridge reports whether an active UFW configuration is missing
+// either an input allow rule or a route/forward allow rule for bridge.
+func ufwBlocksBridge(ufwConf, rules, bridge string) bool {
+	if bridge == "" || !ufwEnabled(ufwConf) {
+		return false
+	}
+	if strings.TrimSpace(rules) == "" {
+		return false
+	}
+	hasIn := false
+	hasRoute := false
+	for _, raw := range strings.Split(rules, "\n") {
+		line := strings.TrimSpace(raw)
+		if line == "" || strings.HasPrefix(line, "#") || !strings.Contains(line, bridge) {
+			continue
+		}
+		upper := strings.ToUpper(line)
+		// Match both `ufw status` output ("ALLOW IN ... on incusbr0", "ALLOW FWD ...")
+		// and `/etc/ufw/user.rules` iptables rules ("ufw-user-input -i incusbr0", "ufw-user-forward ...").
+		if strings.Contains(upper, "ALLOW FWD") || strings.Contains(line, "ufw-user-forward") || strings.Contains(line, "ufw-before-forward") {
+			hasRoute = true
+		} else if strings.Contains(upper, "ALLOW IN") || strings.Contains(upper, " ALLOW ") || strings.Contains(line, "ufw-user-input") || strings.Contains(line, "ufw-before-input") {
+			hasIn = true
+		}
+	}
+	return !(hasIn && hasRoute)
 }
 
 func (a *app) printChecks(checks []check) (int, error) {
@@ -430,7 +677,7 @@ func qemuArch() string {
 }
 
 const systemdUnit = `[Unit]
-Description=packmule agent: Lima VMs for CI runners and build boxes
+Description=packmule agent: VMs for CI runners and build boxes
 After=network-online.target
 
 [Service]
@@ -438,9 +685,9 @@ ExecStart={{.Exe}} --config {{.Config}} agent
 Restart=on-failure
 RestartSec=10
 TimeoutStopSec=15min
-# The Lima host agents and QEMU of the VMs run in this unit's cgroup. Stop
-# only the agent, so a restart or an upgrade leaves the VMs running: killing
-# QEMU can corrupt a guest's disk.
+# With Lima, host agents and QEMU run in this unit's cgroup (with Incus,
+# incusd owns the VMs). Stop only the agent, so a restart or upgrade leaves
+# running VMs intact.
 KillMode=process
 Environment={{.Path}}
 

@@ -1,6 +1,8 @@
 package config
 
 import (
+	"os"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
@@ -407,5 +409,151 @@ pools:
 		if err == nil || !strings.Contains(err.Error(), want) {
 			t.Errorf("error lacks %q: %v", want, err)
 		}
+	}
+}
+
+func TestIncusBackendConfig(t *testing.T) {
+	origOS := hostOS
+	t.Cleanup(func() { hostOS = origOS })
+
+	// Existing configs without host.backend default to lima for backward compatibility.
+	def, err := Parse([]byte("host: {name: box}\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if def.Backend() != BackendLima || def.IsIncus() {
+		t.Fatalf("omitted backend = %q, want %q", def.Backend(), BackendLima)
+	}
+
+	// Incus is rejected outside Linux.
+	hostOS = "darwin"
+	if _, err := Parse([]byte("host: {backend: incus}\n")); err == nil || !strings.Contains(err.Error(), "works only on Linux") {
+		t.Fatalf("incus on darwin must fail, got %v", err)
+	}
+
+	// Incus defaults and image/pool overrides on Linux.
+	hostOS = "linux"
+	cfg, err := Parse([]byte(`
+host:
+  name: t480
+  backend: incus
+incus:
+  project: packmule
+  storage_pool: fast
+  network: incusbr0
+  image: images:ubuntu/24.04/cloud
+  dns: [1.1.1.1, 9.9.9.9]
+  start_timeout: 20m
+pools:
+  - name: build
+    kind: buildbox
+    vms: {min: 1, max: 1}
+  - name: ci
+    kind: runner
+    template: debian-12
+    vms: {min: 0, max: 1}
+    runner: {repo: acme/app}
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.IsIncus() || cfg.Backend() != BackendIncus {
+		t.Fatalf("backend = %q, want incus", cfg.Backend())
+	}
+	if cfg.Pools[0].Template != "images:ubuntu/24.04/cloud" {
+		t.Errorf("pool build inherited template = %q", cfg.Pools[0].Template)
+	}
+	if cfg.Pools[1].Template != "debian-12" {
+		t.Errorf("pool ci override template = %q", cfg.Pools[1].Template)
+	}
+	if cfg.StartTimeout() != 20*time.Minute {
+		t.Errorf("StartTimeout = %v, want 20m", cfg.StartTimeout())
+	}
+
+	// Bad backend, project, image, DNS fail validation.
+	_, err = Parse([]byte(`
+host: {backend: kvm}
+incus:
+  project: ../bad
+  storage_pool: bad/pool
+  network: bad net
+  image: ../escape
+  dns: [not-an-ip]
+`))
+	for _, want := range []string{
+		"host.backend must be incus or lima",
+		"incus.project",
+		"incus.storage_pool",
+		"incus.network",
+		"incus.image",
+		"incus.dns",
+	} {
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("error lacks %q: %v", want, err)
+		}
+	}
+
+	// Incus rejects wildcard buildbox.listen, non-loopback IPv6 listen,
+	// non-cloud images, and combined bandwidth+IOPS per direction (reported once).
+	_, err = Parse([]byte(`
+host:
+  backend: incus
+  disk_io: {read_bandwidth: 60M, read_iops: 1500}
+incus:
+  image: images:ubuntu/24.04
+pools:
+  - name: build
+    kind: buildbox
+    buildbox: {listen: 0.0.0.0}
+  - name: v6
+    kind: buildbox
+    buildbox: {listen: "2001:db8::1", port: 2230}
+`))
+	for _, want := range []string{
+		"cannot be a wildcard address with host.backend incus",
+		"must be an IPv4 address",
+		"incus.image",
+		"Incus supports either read_bandwidth or read_iops, not both",
+	} {
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("error lacks %q: %v", want, err)
+		}
+	}
+	if err != nil && strings.Count(err.Error(), "Incus supports either read_bandwidth or read_iops") != 1 {
+		t.Errorf("host.disk_io conflict must not duplicate per pool: %v", err)
+	}
+	for _, badImg := range []string{"default", "ubuntu-lts", "images:ubuntu/24.04", "ubuntu/24.04"} {
+		if validIncusImage(badImg) {
+			t.Errorf("validIncusImage(%q) = true, want false", badImg)
+		}
+	}
+	for _, goodImg := range []string{"ubuntu-24.04", "debian-12", "images:ubuntu/24.04/cloud", "ubuntu/24.04/cloud", "local:custom-vm"} {
+		if !validIncusImage(goodImg) {
+			t.Errorf("validIncusImage(%q) = false, want true", goodImg)
+		}
+	}
+
+	// Independent Incus configs must get distinct Owner, StateDir, and Lima.Home.
+	dir := t.TempDir()
+	t.Setenv("HOME", dir)
+	t.Setenv("XDG_STATE_HOME", dir)
+	pA, pB := filepath.Join(dir, "a.yaml"), filepath.Join(dir, "b.yaml")
+	body := []byte("id: same\nhost: {backend: incus}\n")
+	if err := os.WriteFile(pA, body, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(pB, body, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cA, err := Load(pA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cB, err := Load(pB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cA.Owner == cB.Owner || cA.Lima.Home == "" || cA.Lima.Home == cB.Lima.Home || cA.Host.StateDir == cB.Host.StateDir {
+		t.Fatalf("independent Incus configs shared identity: A=%+v B=%+v", cA.Lima, cB.Lima)
 	}
 }

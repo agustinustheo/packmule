@@ -54,9 +54,11 @@ func localTargets(ctx context.Context, cfg *config.Config, st *state.Store) ([]r
 	if err != nil {
 		return nil, err
 	}
-	running := map[string]bool{}
+	running := map[string]vm.Instance{}
 	for _, in := range insts {
-		running[in.Name] = in.Status == vm.StatusRunning
+		if in.Status == vm.StatusRunning {
+			running[in.Name] = in
+		}
 	}
 	var out []remoterun.Target
 	for _, p := range pools {
@@ -65,18 +67,32 @@ func localTargets(ctx context.Context, cfg *config.Config, st *state.Store) ([]r
 			return nil, err
 		}
 		host := p.Buildbox.Listen
+		listenIP := net.ParseIP(host)
 		if host == "0.0.0.0" || host == "::" {
 			host = "127.0.0.1"
 		}
 		for n := 1; n <= 50; n++ {
 			name := vmspec.VMName(p.Name, n)
-			if !running[name] {
+			in, ok := running[name]
+			if !ok {
 				continue
+			}
+			targetHost := host
+			targetPort := vmspec.BuilderPort(p, n)
+			if listenIP != nil && listenIP.IsLoopback() {
+				if in.Address != "" {
+					targetHost = in.Address
+					targetPort = vmspec.BuilderGuestPort
+				} else if cfg.IsIncus() {
+					// On Incus, nothing listens on 127.0.0.1:port; skip until
+					// the VM reports its bridge IP.
+					continue
+				}
 			}
 			out = append(out, remoterun.Target{
 				Name:    name,
-				Host:    host,
-				Port:    vmspec.BuilderPort(p, n),
+				Host:    targetHost,
+				Port:    targetPort,
 				User:    "builder",
 				Key:     key,
 				HostKey: pub,
@@ -307,7 +323,11 @@ func (a *app) cmdTargets(ctx context.Context, args []string) (int, error) {
 			host = *address
 		}
 		if host == "127.0.0.1" || host == "::1" {
-			fmt.Fprintf(a.stderr, "packmule: pool %s listens on %s, so other machines cannot reach it. Set buildbox.listen to a LAN or Tailscale address, or pass --address after you forward the ports.\n", p.Name, host)
+			if cfg.IsIncus() {
+				fmt.Fprintf(a.stderr, "packmule: pool %s listens on %s (local Incus bridge only), so other machines cannot reach it. Set buildbox.listen to a host LAN or Tailscale IPv4 address.\n", p.Name, host)
+			} else {
+				fmt.Fprintf(a.stderr, "packmule: pool %s listens on %s, so other machines cannot reach it. Set buildbox.listen to a LAN or Tailscale address, or pass --address after you forward the ports.\n", p.Name, host)
+			}
 		}
 		for n := 1; n <= p.VMs.Max; n++ {
 			fmt.Fprintf(a.stdout, "    - name: %s-%s\n      host: %s\n      address: %q\n      host_key: %s\n",

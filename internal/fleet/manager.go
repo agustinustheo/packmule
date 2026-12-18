@@ -79,8 +79,11 @@ type Manager struct {
 	// diskErr is the last disk limit error logged per VM, so it is logged once.
 	diskErr map[string]string
 	// diskSet holds the VMs this agent gave disk limits, so it removes them
-	// when the config drops disk_io.
+	// when the config drops disk_io. diskSynced tracks VMs whose persisted
+	// disk limits have been verified clear after an agent restart on backends
+	// that store limits on the VM (such as Incus).
 	diskSet        map[string]bool
+	diskSynced     map[string]bool
 	nextStandalone time.Time
 	lastPrune      map[string]time.Time
 	versionAt      time.Time
@@ -158,6 +161,7 @@ func (m *Manager) init() {
 	m.lastNotes = map[string]string{}
 	m.diskErr = map[string]string{}
 	m.diskSet = map[string]bool{}
+	m.diskSynced = map[string]bool{}
 	m.lastPrune = map[string]time.Time{}
 	m.updating = map[string]bool{}
 	m.cleaning = map[string]int{}
@@ -597,12 +601,19 @@ func (m *Manager) applyDiskIO(ctx context.Context, pool *config.Pool, views []VM
 		names = append(names, base.Name)
 	}
 	lim, prio, configured := m.poolLimits(pool)
+	poller, polls := m.VM.(vm.LiveDiskIOPoller)
+	persistedLimits := !polls || !poller.PollsDiskIODuringStart()
 	for _, name := range names {
 		m.mu.Lock()
 		set := m.diskSet[name]
+		synced := m.diskSynced[name]
 		m.mu.Unlock()
-		if configured || set {
-			m.setDiskIO(ctx, pool.Name, name, lim, prio, configured, true)
+		if configured || set || (persistedLimits && !synced) {
+			if err := m.setDiskIO(ctx, pool.Name, name, lim, prio, configured, true); err == nil && !configured && persistedLimits {
+				m.mu.Lock()
+				m.diskSynced[name] = true
+				m.mu.Unlock()
+			}
 		}
 	}
 }
@@ -624,6 +635,9 @@ func (m *Manager) setDiskIO(ctx context.Context, pool, name string, lim diskio.L
 	// them without an error.
 	if configured || err == nil {
 		m.diskSet[name] = configured
+	}
+	if configured {
+		delete(m.diskSynced, name)
 	}
 	m.mu.Unlock()
 	if err != nil && logErr && !same {
@@ -685,28 +699,38 @@ func (m *Manager) bootFailed(ctx context.Context, name string, be *vm.BootError)
 // saveLogs keeps the backend's logs of a VM in the broken folder.
 func (m *Manager) saveLogs(ctx context.Context, name string) {
 	if dir, err := m.VM.SaveLogs(ctx, name); err != nil {
-		m.Log.Printf("%s: cannot save its Lima logs: %v", name, err)
+		m.Log.Printf("%s: cannot save its VM logs: %v", name, err)
 	} else if dir != "" {
-		m.Log.Printf("%s: saved its Lima logs in %s", name, dir)
+		m.Log.Printf("%s: saved its VM logs in %s", name, dir)
 	}
 }
 
 // startWithDiskIO starts the VM. With disk_io set, backends that implement
 // vm.LiveDiskIOPoller poll limits into the booting VM during Start so boot and
-// provisioning are capped too; other backends apply declarative limits before
-// boot and sync them once Start finishes.
+// provisioning are capped too; backends with declarative persisted limits
+// (such as Incus) sync their limits before Start so boot I/O is capped and
+// removed caps are cleared before QEMU launches.
 func (m *Manager) startWithDiskIO(ctx context.Context, pool *config.Pool, name string) error {
 	lim, prio, configured := m.poolLimits(pool)
-	if !configured {
-		return m.VM.Start(ctx, name)
-	}
 	poller, polls := m.VM.(vm.LiveDiskIOPoller)
 	if !polls || !poller.PollsDiskIODuringStart() {
+		// Apply or clear persisted limits before boot so changed or removed
+		// disk_io takes effect from the start of QEMU. If the backend only
+		// accepts live limits after Start, fall back to applying right after.
+		preErr := m.setDiskIO(ctx, pool.Name, name, lim, prio, configured, false)
+		if preErr == nil && !configured {
+			m.mu.Lock()
+			m.diskSynced[name] = true
+			m.mu.Unlock()
+		}
 		err := m.VM.Start(ctx, name)
-		if err == nil {
+		if err == nil && preErr != nil && configured {
 			m.setDiskIO(ctx, pool.Name, name, lim, prio, true, true)
 		}
 		return err
+	}
+	if !configured {
+		return m.VM.Start(ctx, name)
 	}
 	pollCtx, cancelPoll := context.WithCancel(ctx)
 	finished := make(chan struct{})
@@ -784,7 +808,7 @@ func (m *Manager) observe(ctx context.Context, pool *config.Pool, insts []vm.Ins
 		in := vms[n]
 		cacheDisk := in.Meta(vmspec.ParamCacheDisk)
 		outdated := in.Meta(vmspec.ParamSpec) != spec || cacheDisk != vmspec.CacheDiskFor(pool, n)
-		v := VMView{Name: in.Name, N: n, Status: in.Status, Outdated: outdated, CacheDisk: cacheDisk}
+		v := VMView{Name: in.Name, N: n, Status: in.Status, Outdated: outdated, CacheDisk: cacheDisk, Address: in.Address}
 		m.mu.Lock()
 		action, inFlight := m.inflight[in.Name]
 		if !inFlight {
@@ -1303,8 +1327,9 @@ func (m *Manager) apply(ctx context.Context, pool *config.Pool, plan Plan, views
 		})
 	}
 	for _, name := range plan.Restart {
+		addr := buildboxAddr(m.Cfg != nil && m.Cfg.IsIncus(), pool, name, byName[name].Address)
 		m.long(ctx, name, "restart", func(ctx context.Context) error {
-			m.Log.Printf("%s: its port %s has refused connections for %.0f minutes; restarting it", name, buildboxAddr(pool, name), portClosedAfter.Minutes())
+			m.Log.Printf("%s: its port %s has refused connections for %.0f minutes; restarting it", name, addr, portClosedAfter.Minutes())
 			if err := m.VM.Stop(ctx, name); err != nil {
 				m.Log.Printf("%s: %v; stopping it with --force", name, err)
 				if err := m.VM.ForceStop(ctx, name); err != nil {
@@ -1601,8 +1626,8 @@ func (m *Manager) baseValid(pool, spec string, base *vm.Instance) bool {
 }
 
 func (m *Manager) provisionGrace() time.Duration {
-	if m.Cfg != nil && m.Cfg.Lima.StartTimeout.D() > 0 {
-		return m.Cfg.Lima.StartTimeout.D()
+	if m.Cfg != nil && m.Cfg.StartTimeout() > 0 {
+		return m.Cfg.StartTimeout()
 	}
 	return defaultProvisionGrace
 }
@@ -1851,7 +1876,7 @@ func (m *Manager) markBaseFailed(pool string) {
 func (m *Manager) provisionError(ctx context.Context, name string) string {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	out, _ := m.VM.Shell(ctx, name, nil, "sudo", "sh", "-c", "cat /run/packmule/failed 2>/dev/null; tail -n 15 /var/log/cloud-init-output.log 2>/dev/null")
+	out, _ := m.VM.Shell(ctx, name, nil, "sudo", "sh", "-c", "cat /run/packmule/failed 2>/dev/null; if [ -f /etc/systemd/system/packmule-boot.service ]; then journalctl -u packmule-boot.service -n 20 --no-pager 2>/dev/null; else tail -n 15 /var/log/cloud-init-output.log 2>/dev/null; fi")
 	s := strings.TrimSpace(string(out))
 	if s == "" {
 		return ""
@@ -1981,6 +2006,11 @@ func (m *Manager) forgetGone(insts []vm.Instance) {
 		if !have[name] {
 			delete(m.diskSet, name)
 			delete(m.diskErr, name)
+		}
+	}
+	for name := range m.diskSynced {
+		if !have[name] {
+			delete(m.diskSynced, name)
 		}
 	}
 	running := map[string]bool{}

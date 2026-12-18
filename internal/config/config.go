@@ -45,12 +45,22 @@ const (
 	EgressOpen     = "open"
 )
 
+// VM backends.
+const (
+	BackendLima  = "lima"
+	BackendIncus = "incus"
+)
+
+// hostOS is runtime.GOOS; tests override it to verify cross-OS validation.
+var hostOS = runtime.GOOS
+
 // Config is the whole packmule.yaml file.
 type Config struct {
 	// ID changes on init, including when a deleted config is recreated.
 	ID          string      `yaml:"id"`
 	Host        Host        `yaml:"host"`
 	Lima        Lima        `yaml:"lima"`
+	Incus       Incus       `yaml:"incus"`
 	GitHub      GitHub      `yaml:"github"`
 	Coordinator Coordinator `yaml:"coordinator"`
 	Pools       []Pool      `yaml:"pools"`
@@ -58,12 +68,18 @@ type Config struct {
 
 	// Path is the file the config was read from.
 	Path string `yaml:"-"`
+	// Owner uniquely identifies this config's fleet across VM backends.
+	Owner string `yaml:"-"`
 }
 
 // Host describes this machine and when it accepts new work.
 type Host struct {
 	// Name goes into VM runner names. Defaults to the short host name.
 	Name string `yaml:"name"`
+	// Backend selects the VM backend: "incus" (recommended on Linux) or
+	// "lima" (required on macOS; secondary on Linux). Empty defaults to
+	// "lima" so existing configs keep their running fleet on upgrade.
+	Backend string `yaml:"backend"`
 	// ReserveMemory is the memory the host keeps for its owner. A VM starts
 	// only if this much stays available after its own memory, and no new work
 	// starts below it unless min_available_memory sets a separate job limit.
@@ -183,6 +199,32 @@ type Lima struct {
 	VMType string   `yaml:"vm_type"`
 	DNS    []string `yaml:"dns"`
 	// StartTimeout bounds how long creating and provisioning one VM may take.
+	StartTimeout Duration `yaml:"start_timeout"`
+}
+
+// Incus settings shared by all pools when host.backend is "incus".
+type Incus struct {
+	// Socket is the path to the local incusd Unix socket. Empty uses
+	// $INCUS_SOCKET or Incus's default (/var/lib/incus/unix.socket).
+	Socket string `yaml:"socket"`
+	// Project is the Incus project holding this fleet's VMs and cache volumes.
+	// Defaults to "default".
+	Project string `yaml:"project"`
+	// StoragePool is the Incus storage pool for VM disks and cache volumes.
+	// Empty uses the pool from the project's default profile root disk.
+	StoragePool string `yaml:"storage_pool"`
+	// Network is the Incus bridge network for VMs. Empty uses the network
+	// from the project's default profile.
+	Network string `yaml:"network"`
+	// Image is the default Incus VM image (for example "ubuntu-24.04",
+	// "debian-12", or a SimpleStreams alias such as "images:ubuntu/24.04/cloud").
+	// Defaults to "ubuntu-24.04".
+	Image string `yaml:"image"`
+	// DNS is the list of public DNS resolvers configured inside VMs.
+	// Defaults to [1.1.1.1, 8.8.8.8].
+	DNS []string `yaml:"dns"`
+	// StartTimeout bounds how long creating and provisioning one VM may take.
+	// Defaults to 30m.
 	StartTimeout Duration `yaml:"start_timeout"`
 }
 
@@ -330,16 +372,41 @@ type Target struct {
 }
 
 var (
-	poolName    = regexp.MustCompile(`^[a-z][a-z0-9]{0,15}$`)
-	hostName    = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9-]{0,30}$`)
-	nonHostChar = regexp.MustCompile(`[^a-z0-9-]`)
-	repoName    = regexp.MustCompile(`^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$`)
-	ownerName   = regexp.MustCompile(`^[A-Za-z0-9-]+$`)
-	labelName   = regexp.MustCompile(`^[A-Za-z0-9_.:-]{1,64}$`)
-	versionNum  = regexp.MustCompile(`^[0-9]+\.[0-9]+\.[0-9]+$`)
-	templateRe  = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]*$`)
-	packageRe   = regexp.MustCompile(`^[a-z0-9][a-z0-9+.:=~-]*$`)
+	poolName          = regexp.MustCompile(`^[a-z][a-z0-9]{0,15}$`)
+	hostName          = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9-]{0,30}$`)
+	nonHostChar       = regexp.MustCompile(`[^a-z0-9-]`)
+	repoName          = regexp.MustCompile(`^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$`)
+	ownerName         = regexp.MustCompile(`^[A-Za-z0-9-]+$`)
+	labelName         = regexp.MustCompile(`^[A-Za-z0-9_.:-]{1,64}$`)
+	versionNum        = regexp.MustCompile(`^[0-9]+\.[0-9]+\.[0-9]+$`)
+	templateRe        = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]*$`)
+	incusImageRe      = regexp.MustCompile(`^[a-z0-9][a-z0-9._:/-]*$`)
+	incusShortImageRe = regexp.MustCompile(`^[a-z]+-[a-z0-9.]+$`)
+	incusNameRe       = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$`)
+	packageRe         = regexp.MustCompile(`^[a-z0-9][a-z0-9+.:=~-]*$`)
 )
+
+func validIncusImage(s string) bool {
+	if !incusImageRe.MatchString(s) || strings.Contains(s, "..") {
+		return false
+	}
+	if strings.HasSuffix(s, "/") || strings.HasSuffix(s, ":") {
+		return false
+	}
+	if alias, ok := strings.CutPrefix(s, "local:"); ok {
+		return alias != "" && !strings.HasPrefix(alias, "/")
+	}
+	if alias, ok := strings.CutPrefix(s, "images:"); ok {
+		return strings.HasSuffix(alias, "/cloud") && strings.Count(alias, "/") >= 2
+	}
+	if strings.Contains(s, "/") {
+		return strings.HasSuffix(s, "/cloud") && strings.Count(s, "/") >= 2
+	}
+	if s == "ubuntu-lts" {
+		return false
+	}
+	return incusShortImageRe.MatchString(s)
+}
 
 // DefaultPath is where packmule looks for its config.
 func DefaultPath() string {
@@ -390,11 +457,13 @@ func Load(path string) (*Config, error) {
 		return nil, err
 	}
 	sum := sha256.Sum256([]byte(cfg.Path + "\x00" + root + "\x00" + cfg.ID))
-	cfg.Lima.Owner = fmt.Sprintf("%x", sum)
-	short := cfg.Lima.Owner[:16]
+	cfg.Owner = fmt.Sprintf("%x", sum)
+	cfg.Lima.Owner = cfg.Owner
+	short := cfg.Owner[:16]
 	cfg.Host.StateDir = filepath.Join(root, short)
 	// Lima puts Unix sockets below the instance directory. Keep paths short
-	// even when the state root is deep.
+	// even when the state root is deep. Always derive it as part of the fleet
+	// identity; the Incus driver never creates or reads this directory.
 	cfg.Lima.Home = filepath.Join(home, ".packmule", short)
 	return cfg, nil
 }
@@ -436,6 +505,9 @@ func (c *Config) applyDefaults() {
 		}
 		c.Host.Name = h
 	}
+	if c.Host.Backend == "" {
+		c.Host.Backend = BackendLima
+	}
 	if c.Host.ReserveMemory == 0 {
 		c.Host.ReserveMemory = 2 * GiB
 	}
@@ -461,6 +533,19 @@ func (c *Config) applyDefaults() {
 	if c.Lima.StartTimeout == 0 {
 		c.Lima.StartTimeout = Duration(30 * time.Minute)
 	}
+	if c.Incus.Project == "" {
+		c.Incus.Project = "default"
+	}
+	if c.Incus.Image == "" {
+		c.Incus.Image = "ubuntu-24.04"
+	}
+	if len(c.Incus.DNS) == 0 {
+		c.Incus.DNS = []string{"1.1.1.1", "8.8.8.8"}
+	}
+	if c.Incus.StartTimeout == 0 {
+		c.Incus.StartTimeout = Duration(30 * time.Minute)
+	}
+	c.Incus.Socket = ExpandHome(c.Incus.Socket)
 	if c.GitHub.APIURL == "" {
 		c.GitHub.APIURL = "https://api.github.com"
 	}
@@ -490,7 +575,11 @@ func (c *Config) applyDefaults() {
 			p.Disk = 40 * GiB
 		}
 		if p.Template == "" {
-			p.Template = c.Lima.Template
+			if c.IsIncus() {
+				p.Template = c.Incus.Image
+			} else {
+				p.Template = c.Lima.Template
+			}
 		}
 		if p.Egress == "" {
 			p.Egress = EgressInternet
@@ -561,17 +650,25 @@ func withDefaultLabels(labels []string) []string {
 	return append(out, labels...)
 }
 
-func validateDiskIO(where string, d DiskIO, add func(string, ...any)) {
+func validateDiskIO(where string, d DiskIO, isIncus bool, add func(string, ...any)) {
 	if d.ReadIOPS < 0 || d.WriteIOPS < 0 {
 		add("%s: read_iops and write_iops must not be negative", where)
+	}
+	if isIncus {
+		if d.ReadBandwidth > 0 && d.ReadIOPS > 0 {
+			add("%s: Incus supports either read_bandwidth or read_iops, not both; prefer read_bandwidth", where)
+		}
+		if d.WriteBandwidth > 0 && d.WriteIOPS > 0 {
+			add("%s: Incus supports either write_bandwidth or write_iops, not both; prefer write_bandwidth", where)
+		}
 	}
 	switch d.Priority {
 	case "", "normal", "low", "idle":
 	default:
 		add("%s: priority must be normal, low or idle, not %q", where, d.Priority)
 	}
-	if d.Priority != "" && d.Priority != "normal" && runtime.GOOS != "linux" {
-		add("%s: priority works only on Linux; remove it on %s", where, runtime.GOOS)
+	if d.Priority != "" && d.Priority != "normal" && hostOS != "linux" {
+		add("%s: priority works only on Linux; remove it on %s", where, hostOS)
 	}
 }
 
@@ -582,6 +679,15 @@ func (c *Config) Validate() error {
 
 	if !hostName.MatchString(c.Host.Name) {
 		add("host.name %q must be letters, digits and dashes, at most 31 characters", c.Host.Name)
+	}
+	switch c.Host.Backend {
+	case BackendLima:
+	case BackendIncus:
+		if hostOS != "linux" {
+			add("host.backend %q works only on Linux; use %q on %s", c.Host.Backend, BackendLima, hostOS)
+		}
+	default:
+		add("host.backend must be %s or %s, not %q", BackendIncus, BackendLima, c.Host.Backend)
 	}
 	if c.Host.MaxCPUPercent < 0 || c.Host.MaxCPUPercent > 100 {
 		add("host.max_cpu_percent must be between 0 and 100")
@@ -595,16 +701,16 @@ func (c *Config) Validate() error {
 	if c.Host.IdleSeconds < 0 {
 		add("host.idle_seconds must not be negative")
 	}
-	if c.Host.IdleSeconds > 0 && runtime.GOOS != "darwin" {
-		add("host.idle_seconds works only on macOS; set it to 0 on %s", runtime.GOOS)
+	if c.Host.IdleSeconds > 0 && hostOS != "darwin" {
+		add("host.idle_seconds works only on macOS; set it to 0 on %s", hostOS)
 	}
-	if c.Host.AWDLOffWhileBusy && runtime.GOOS != "darwin" {
-		add("host.awdl_off_while_busy works only on macOS; remove it on %s", runtime.GOOS)
+	if c.Host.AWDLOffWhileBusy && hostOS != "darwin" {
+		add("host.awdl_off_while_busy works only on macOS; remove it on %s", hostOS)
 	}
 	if c.Host.Interval.D() < 5*time.Second {
 		add("host.interval must be at least 5s")
 	}
-	validateDiskIO("host.disk_io", c.Host.DiskIO, add)
+	validateDiskIO("host.disk_io", c.Host.DiskIO, c.IsIncus(), add)
 	if !templateRe.MatchString(c.Lima.Template) {
 		add("lima.template %q is not a Lima template name such as ubuntu-24.04", c.Lima.Template)
 	}
@@ -616,6 +722,23 @@ func (c *Config) Validate() error {
 	for _, d := range c.Lima.DNS {
 		if net.ParseIP(d) == nil {
 			add("lima.dns entry %q is not an IP address", d)
+		}
+	}
+	if !incusNameRe.MatchString(c.Incus.Project) {
+		add("incus.project %q is not a valid Incus project name", c.Incus.Project)
+	}
+	if c.Incus.StoragePool != "" && !incusNameRe.MatchString(c.Incus.StoragePool) {
+		add("incus.storage_pool %q is not a valid Incus storage pool name", c.Incus.StoragePool)
+	}
+	if c.Incus.Network != "" && !incusNameRe.MatchString(c.Incus.Network) {
+		add("incus.network %q is not a valid Incus network name", c.Incus.Network)
+	}
+	if !validIncusImage(c.Incus.Image) {
+		add("incus.image %q is not a valid Incus image name such as ubuntu-24.04 or images:ubuntu/24.04/cloud", c.Incus.Image)
+	}
+	for _, d := range c.Incus.DNS {
+		if net.ParseIP(d) == nil {
+			add("incus.dns entry %q is not an IP address", d)
 		}
 	}
 	if c.Coordinator.URL != "" {
@@ -657,7 +780,16 @@ func (c *Config) Validate() error {
 			if o.WriteIOPS != nil {
 				d.WriteIOPS = *o.WriteIOPS
 			}
-			validateDiskIO(where+": disk_io", d, add)
+			validateDiskIO(where+": disk_io", d, false, add)
+		}
+		if c.IsIncus() && p.DiskIO != nil {
+			eff := c.PoolDiskIO(&p)
+			if eff.ReadBandwidth > 0 && eff.ReadIOPS > 0 {
+				add("%s: disk_io: Incus supports either read_bandwidth or read_iops, not both; prefer read_bandwidth", where)
+			}
+			if eff.WriteBandwidth > 0 && eff.WriteIOPS > 0 {
+				add("%s: disk_io: Incus supports either write_bandwidth or write_iops, not both; prefer write_bandwidth", where)
+			}
 		}
 		if p.SlotsWhenActive < 0 || p.SlotsWhenActive > p.Slots {
 			add("%s: slots_when_active must be between 0 and slots", where)
@@ -674,7 +806,11 @@ func (c *Config) Validate() error {
 		if p.Disk < 10*GiB {
 			add("%s: disk must be at least 10GiB", where)
 		}
-		if !templateRe.MatchString(p.Template) {
+		if c.IsIncus() {
+			if !validIncusImage(p.Template) {
+				add("%s: template %q is not a valid Incus image name", where, p.Template)
+			}
+		} else if !templateRe.MatchString(p.Template) {
 			add("%s: template %q is not a Lima template name", where, p.Template)
 		}
 		if p.Egress != EgressInternet && p.Egress != EgressOpen {
@@ -771,8 +907,12 @@ func (c *Config) Validate() error {
 				add("%s: a buildbox pool must not have a runner section", where)
 			}
 			b := p.Buildbox
-			if net.ParseIP(b.Listen) == nil {
+			if ip := net.ParseIP(b.Listen); ip == nil {
 				add("%s: buildbox.listen %q must be an IP address", where, b.Listen)
+			} else if c.IsIncus() && ip.IsUnspecified() {
+				add("%s: buildbox.listen %q cannot be a wildcard address with host.backend incus; use 127.0.0.1 for local-only access or a specific host LAN/Tailscale IP", where, b.Listen)
+			} else if c.IsIncus() && !ip.IsLoopback() && ip.To4() == nil {
+				add("%s: buildbox.listen %q must be an IPv4 address (or ::1 for local-only access) with host.backend incus; Incus NAT proxy forwarding uses IPv4", where, b.Listen)
 			}
 			if b.Port < 1024 || b.Port+p.VMs.Max > 65535 {
 				add("%s: buildbox.port must leave room for one port per VM between 1024 and 65535", where)
@@ -827,6 +967,34 @@ func (c *Config) Validate() error {
 		return errors.New("config is not valid:\n  - " + strings.Join(errs, "\n  - "))
 	}
 	return nil
+}
+
+// Backend returns the effective VM backend ("lima" or "incus").
+func (c *Config) Backend() string {
+	if c.Host.Backend == "" {
+		return BackendLima
+	}
+	return c.Host.Backend
+}
+
+// IsIncus reports whether this config uses the Incus VM backend.
+func (c *Config) IsIncus() bool { return c.Backend() == BackendIncus }
+
+// FleetOwner returns the unique owner hash identifying this config's fleet.
+func (c *Config) FleetOwner() string {
+	if c.Owner != "" {
+		return c.Owner
+	}
+	return c.Lima.Owner
+}
+
+// StartTimeout returns the configured VM creation and provisioning timeout for
+// the active backend.
+func (c *Config) StartTimeout() time.Duration {
+	if c.IsIncus() {
+		return c.Incus.StartTimeout.D()
+	}
+	return c.Lima.StartTimeout.D()
 }
 
 // Pool returns the pool with this name.

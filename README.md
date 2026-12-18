@@ -15,12 +15,12 @@
   <img src="https://img.shields.io/github/go-mod/go-version/agustinustheo/packmule" alt="Go version">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache%202.0-blue" alt="License: Apache 2.0"></a>
   <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Linux-black" alt="macOS and Linux">
-  <img src="https://img.shields.io/badge/powered%20by-Lima%202.0%2B-00ADD8" alt="Powered by Lima 2.0+">
+  <img src="https://img.shields.io/badge/backends-Incus%206%2B%20%7C%20Lima%202.0%2B-00ADD8" alt="Incus 6+ and Lima 2.0+">
 </p>
 
 </div>
 
-packmule turns spare Macs and Linux hosts into [Lima](https://lima-vm.io) VM pools:
+packmule turns spare Macs and Linux hosts into VM pools using [Incus](https://linuxcontainers.org/incus/) on Linux and [Lima](https://lima-vm.io) on macOS (and as a secondary backend on Linux):
 
 - **GitHub Actions runners:** single-use JIT runners that scale with queued jobs.
 - **Build boxes:** `packmule run -- make test` runs commands on a Git snapshot in a local or remote VM, with auto-installed dependencies, local secret exclusion (`.env`), and `--staged` for pre-commit hooks.
@@ -32,12 +32,12 @@ New work pauses when the host is busy. Standalone pools need no Kubernetes, publ
 
 ## Quick start
 
-Needs [Lima](https://lima-vm.io/docs/installation/) 2.0+ and Go 1.27.5+ (or a [release binary](https://github.com/agustinustheo/packmule/releases/latest)).
+Needs [Incus](https://linuxcontainers.org/incus/docs/main/installing/) 6.0+ on Linux (recommended; Lima 2.0+ also works) or [Lima](https://lima-vm.io/docs/installation/) 2.0+ on macOS, plus Go 1.27.5+ (or a [release binary](https://github.com/agustinustheo/packmule/releases/latest)).
 
 ```sh
 go install github.com/agustinustheo/packmule/cmd/packmule@latest
-packmule init        # write ~/.config/packmule/packmule.yaml (macOS: set idle_seconds: 0 to test now)
-packmule doctor      # check Lima, keys, ports, and GitHub access
+packmule init        # write ~/.config/packmule/packmule.yaml (Incus on Linux, Lima on macOS)
+packmule doctor      # check Incus/Lima, keys, ports, and GitHub access
 packmule up          # build base image and start VMs
 cd ~/your-repo && packmule run -- hostname
 ```

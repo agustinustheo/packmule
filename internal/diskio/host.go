@@ -9,13 +9,25 @@ type Finding struct {
 
 // Host describes what the checks need to know about this host.
 type Host struct {
-	// LimaHome holds the VM disks.
+	// LimaHome holds Lima's VM disks (empty for non-Lima backends).
 	LimaHome string
+	// StoragePath holds the VM disks when different from LimaHome (for example
+	// an Incus storage pool path).
+	StoragePath string
+	// OwnedPIDs lists the hypervisor PIDs of VMs owned by this packmule config.
+	OwnedPIDs map[int]bool
 	// Priority is the lowest disk priority a pool asks for: normal, low or
 	// idle.
 	Priority string
 	// ProcRoot and SysRoot default to /proc and /sys; tests set them.
 	ProcRoot, SysRoot string
+}
+
+func (h Host) storagePath() string {
+	if h.StoragePath != "" {
+		return h.StoragePath
+	}
+	return h.LimaHome
 }
 
 func (h Host) proc() string {
