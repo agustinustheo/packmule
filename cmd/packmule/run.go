@@ -12,9 +12,9 @@ import (
 	"strings"
 
 	"github.com/agustinustheo/packmule/internal/config"
-	"github.com/agustinustheo/packmule/internal/lima"
 	"github.com/agustinustheo/packmule/internal/remoterun"
 	"github.com/agustinustheo/packmule/internal/state"
+	"github.com/agustinustheo/packmule/internal/vm"
 	"github.com/agustinustheo/packmule/internal/vmspec"
 )
 
@@ -50,13 +50,13 @@ func localTargets(ctx context.Context, cfg *config.Config, st *state.Store) ([]r
 	if err != nil {
 		return nil, err
 	}
-	insts, err := limactlFor(cfg, io.Discard).List(ctx)
+	insts, err := vmDriverFor(cfg, io.Discard).List(ctx)
 	if err != nil {
 		return nil, err
 	}
 	running := map[string]bool{}
 	for _, in := range insts {
-		running[in.Name] = in.Status == lima.StatusRunning
+		running[in.Name] = in.Status == vm.StatusRunning
 	}
 	var out []remoterun.Target
 	for _, p := range pools {

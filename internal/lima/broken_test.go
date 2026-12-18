@@ -36,7 +36,7 @@ func TestSaveLogsKeepsTheNewest(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	dir, err := l.SaveLogs("packmule-build-1")
+	dir, err := l.SaveLogs(t.Context(), "packmule-build-1")
 	if err != nil || !strings.HasPrefix(dir, filepath.Join(st, "broken", "packmule-build-1-")) {
 		t.Fatalf("%q %v", dir, err)
 	}
@@ -53,13 +53,13 @@ func TestSaveLogsKeepsTheNewest(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if _, err := l.SaveLogs("packmule-build-1"); err != nil {
+	if _, err := l.SaveLogs(t.Context(), "packmule-build-1"); err != nil {
 		t.Fatal(err)
 	}
 	if entries, _ := os.ReadDir(filepath.Join(st, "broken")); len(entries) != keepLogs {
 		t.Fatalf("kept %d folders, want %d", len(entries), keepLogs)
 	}
-	if dir, err := l.SaveLogs("packmule-build-9"); dir != "" || err != nil {
+	if dir, err := l.SaveLogs(t.Context(), "packmule-build-9"); dir != "" || err != nil {
 		t.Fatalf("nothing to save: %q %v", dir, err)
 	}
 }

@@ -9,7 +9,7 @@ import (
 	"github.com/agustinustheo/packmule/internal/config"
 	"github.com/agustinustheo/packmule/internal/guest"
 	"github.com/agustinustheo/packmule/internal/hostload"
-	"github.com/agustinustheo/packmule/internal/lima"
+	"github.com/agustinustheo/packmule/internal/vm"
 )
 
 func runnerPool(minVMs, maxVMs, slots int) config.Pool {
@@ -45,16 +45,16 @@ func runnerVM(n int, slots ...string) VMView {
 		}
 		st.SlotStates = append(st.SlotStates, sl)
 	}
-	return VMView{Name: "packmule-ci-" + itoa(n), N: n, Status: lima.StatusRunning, Guest: st}
+	return VMView{Name: "packmule-ci-" + itoa(n), N: n, Status: vm.StatusRunning, Guest: st}
 }
 
 func buildVM(n, jobs, slots int) VMView {
-	return VMView{Name: "packmule-build-" + itoa(n), N: n, Status: lima.StatusRunning,
+	return VMView{Name: "packmule-build-" + itoa(n), N: n, Status: vm.StatusRunning,
 		Guest: &guest.Status{Kind: "buildbox", Slots: slots, Jobs: jobs, Ready: true}}
 }
 
 func stoppedVM(prefix string, n int) VMView {
-	return VMView{Name: prefix + itoa(n), N: n, Status: lima.StatusStopped}
+	return VMView{Name: prefix + itoa(n), N: n, Status: vm.StatusStopped}
 }
 
 func itoa(n int) string { return string(rune('0' + n)) }
@@ -90,7 +90,7 @@ func TestRunnerKeepsMinimum(t *testing.T) {
 
 func TestInFlightVMCountsAsCapacity(t *testing.T) {
 	plan := Decide(Input{Pool: runnerPool(0, 3, 1), Queued: 1, Verdict: allow,
-		VMs: []VMView{{Name: "packmule-ci-1", N: 1, Status: lima.StatusStopped, InFlight: true}}})
+		VMs: []VMView{{Name: "packmule-ci-1", N: 1, Status: vm.StatusStopped, InFlight: true}}})
 	if len(plan.Create)+len(plan.Start) != 0 {
 		t.Fatalf("a VM that is starting already covers the queued job: %+v", plan)
 	}
@@ -275,7 +275,7 @@ func TestOutdatedIdleVMIsReplaced(t *testing.T) {
 // agent waits a minute, stops the VM once, and deletes it only when it is
 // still Broken after that.
 func TestBrokenVMIsCheckedStoppedThenDeleted(t *testing.T) {
-	broken := VMView{Name: "packmule-build-1", N: 1, Status: lima.StatusBroken}
+	broken := VMView{Name: "packmule-build-1", N: 1, Status: vm.StatusBroken}
 	decide := func(vm VMView) Plan {
 		return Decide(Input{Pool: buildPool(0, 1, 1), Verdict: allow, VMs: []VMView{vm}})
 	}
@@ -292,31 +292,31 @@ func TestBrokenVMIsCheckedStoppedThenDeleted(t *testing.T) {
 	}
 	// While it waits or gets its stop, it counts: no new VM takes its place.
 	wide := buildPool(1, 2, 1)
-	for _, vm := range []VMView{{Name: "packmule-build-1", N: 1, Status: lima.StatusBroken},
-		{Name: "packmule-build-1", N: 1, Status: lima.StatusBroken, BrokenFor: brokenAfter},
-		{Name: "packmule-build-1", N: 1, Status: lima.StatusBroken, BrokenFor: brokenAfter, InFlight: true, Leaving: true}} {
-		if plan := Decide(Input{Pool: wide, Verdict: allow, VMs: []VMView{vm}}); len(plan.Create) != 0 {
+	for _, v := range []VMView{{Name: "packmule-build-1", N: 1, Status: vm.StatusBroken},
+		{Name: "packmule-build-1", N: 1, Status: vm.StatusBroken, BrokenFor: brokenAfter},
+		{Name: "packmule-build-1", N: 1, Status: vm.StatusBroken, BrokenFor: brokenAfter, InFlight: true, Leaving: true}} {
+		if plan := Decide(Input{Pool: wide, Verdict: allow, VMs: []VMView{v}}); len(plan.Create) != 0 {
 			t.Fatalf("a Broken VM that may come back: no new VM, got %+v", plan)
 		}
 		// It does no work, so the healthy idle VM next to it stays.
-		vm.Name = "packmule-ci-1"
+		v.Name = "packmule-ci-1"
 		healthy := runnerVM(2, "idle")
 		healthy.IdleFor = time.Hour
-		if plan := Decide(Input{Pool: runnerPool(1, 2, 1), Verdict: allow, VMs: []VMView{vm, healthy}}); slices.Contains(plan.Stop, healthy.Name) || len(plan.Delete)+len(plan.Create) != 0 {
+		if plan := Decide(Input{Pool: runnerPool(1, 2, 1), Verdict: allow, VMs: []VMView{v, healthy}}); slices.Contains(plan.Stop, healthy.Name) || len(plan.Delete)+len(plan.Create) != 0 {
 			t.Fatalf("a Broken VM must not let the only healthy VM go, got %+v", plan)
 		}
 		// Work that waits needs a healthy VM: the coordinator already counts
 		// the Broken VM's slots as unavailable.
 		coord := runnerPool(0, 2, 1)
 		coord.Runner.Coordinated = true
-		if plan := Decide(Input{Pool: coord, Verdict: allow, Queued: 1, VMs: []VMView{vm}}); !reflect.DeepEqual(plan.Create, []int{2}) {
+		if plan := Decide(Input{Pool: coord, Verdict: allow, Queued: 1, VMs: []VMView{v}}); !reflect.DeepEqual(plan.Create, []int{2}) {
 			t.Fatalf("a queued reservation next to a Broken VM: start VM 2, got %+v", plan)
 		}
 		// With recycle: vm, the used healthy VM is recycled, not deleted.
 		coord.VMs.Min = 1
 		coord.Runner.Recycle = config.RecycleVM
 		used := runnerVM(2, "used")
-		if plan := Decide(Input{Pool: coord, Verdict: allow, VMs: []VMView{vm, used}}); !reflect.DeepEqual(plan.Recycle, []string{used.Name}) || len(plan.Delete) != 0 {
+		if plan := Decide(Input{Pool: coord, Verdict: allow, VMs: []VMView{v, used}}); !reflect.DeepEqual(plan.Recycle, []string{used.Name}) || len(plan.Delete) != 0 {
 			t.Fatalf("recycle: vm beside a Broken VM: recycle the used VM, got %+v", plan)
 		}
 		// Two used VMs and vms.min 1: one goes, the other is recycled.
@@ -335,9 +335,9 @@ func TestBrokenVMIsCheckedStoppedThenDeleted(t *testing.T) {
 	// VM its stop first.
 	pool := runnerPool(0, 2, 1)
 	pool.Runner.Recycle = config.RecycleVM
-	vm := VMView{Name: "packmule-ci-1", N: 1, Status: lima.StatusBroken, BrokenFor: brokenAfter}
+	v := VMView{Name: "packmule-ci-1", N: 1, Status: vm.StatusBroken, BrokenFor: brokenAfter}
 	plan := Decide(Input{Pool: pool, Verdict: hostload.Verdict{Reason: "memory pressure is critical"}, StopWhenBusy: true,
-		VMs: []VMView{vm, runnerVM(2, "empty")}})
+		VMs: []VMView{v, runnerVM(2, "empty")}})
 	if !reflect.DeepEqual(plan.Stop, []string{"packmule-ci-1"}) || !reflect.DeepEqual(plan.Delete, []string{"packmule-ci-2"}) {
 		t.Fatalf("busy host with recycle: vm: stop the Broken VM, delete the idle one; got %+v", plan)
 	}
@@ -348,7 +348,7 @@ func TestBrokenVMIsCheckedStoppedThenDeleted(t *testing.T) {
 func TestBootingVMCountsAsCapacity(t *testing.T) {
 	pool := runnerPool(0, 2, 2)
 	pool.Runner.Coordinated = true
-	booting := VMView{Name: "packmule-ci-1", N: 1, Status: lima.StatusBroken, InFlight: true}
+	booting := VMView{Name: "packmule-ci-1", N: 1, Status: vm.StatusBroken, InFlight: true}
 	if plan := Decide(Input{Pool: pool, Verdict: allow, Queued: 1, VMs: []VMView{booting}}); len(plan.Create)+len(plan.Start) != 0 {
 		t.Fatalf("a booting VM covers the queued job: no new VM, got %+v", plan)
 	}
@@ -357,20 +357,20 @@ func TestBootingVMCountsAsCapacity(t *testing.T) {
 // The guest sees the listener and the worker apart: a slot whose job still
 // runs without its listener is neither refilled nor recycled.
 func TestWorkerWithoutListenerIsLeftAlone(t *testing.T) {
-	vm := runnerVM(1, "used")
-	vm.Guest.SlotStates[0].Worker = true
+	v := runnerVM(1, "used")
+	v.Guest.SlotStates[0].Worker = true
 	for _, recycle := range []string{config.RecycleSlot, config.RecycleVM} {
 		pool := runnerPool(1, 1, 1)
 		pool.Runner.Recycle = recycle
-		if plan := Decide(Input{Pool: pool, Verdict: allow, VMs: []VMView{vm}}); len(plan.Fill)+len(plan.Recycle)+len(plan.Delete) != 0 {
+		if plan := Decide(Input{Pool: pool, Verdict: allow, VMs: []VMView{v}}); len(plan.Fill)+len(plan.Recycle)+len(plan.Delete) != 0 {
 			t.Fatalf("recycle %s: a running job must be left alone, got %+v", recycle, plan)
 		}
 	}
 }
 
 func TestUnreachableVMIsLeftAlone(t *testing.T) {
-	vm := VMView{Name: "packmule-ci-1", N: 1, Status: lima.StatusRunning, IdleFor: time.Hour}
-	plan := Decide(Input{Pool: runnerPool(0, 1, 1), Pinned: true, Verdict: allow, VMs: []VMView{vm}})
+	v := VMView{Name: "packmule-ci-1", N: 1, Status: vm.StatusRunning, IdleFor: time.Hour}
+	plan := Decide(Input{Pool: runnerPool(0, 1, 1), Pinned: true, Verdict: allow, VMs: []VMView{v}})
 	if !plan.Empty() {
 		t.Fatalf("a VM that did not answer may run a job; nothing may happen to it: %+v", plan)
 	}

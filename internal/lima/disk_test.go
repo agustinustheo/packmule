@@ -17,7 +17,7 @@ func TestParseDiskList(t *testing.T) {
 	if disks[0].Name != "ci-1" || disks[0].Size != 42949672960 || disks[0].Instance != "packmule-ci-1" {
 		t.Errorf("first disk = %+v", disks[0])
 	}
-	if disks[1].Name != "ci-2" || disks[1].Instance != "" || disks[1].Format != "raw" {
+	if disks[1].Name != "ci-2" || disks[1].Size != 21474836480 || disks[1].Instance != "" {
 		t.Errorf("second disk = %+v", disks[1])
 	}
 	if _, err := ParseDiskList([]byte("not json\n")); err == nil {

@@ -8,7 +8,7 @@ import (
 	"github.com/agustinustheo/packmule/internal/config"
 	"github.com/agustinustheo/packmule/internal/guest"
 	"github.com/agustinustheo/packmule/internal/hostload"
-	"github.com/agustinustheo/packmule/internal/lima"
+	"github.com/agustinustheo/packmule/internal/vm"
 )
 
 // Tunable intervals for guest page-cache reclaim on QEMU VMs with virtio-balloon.
@@ -28,11 +28,19 @@ type balloonInfo struct {
 	has bool
 }
 
-// hasBalloon reports whether a running QEMU VM has an active virtio-balloon
-// device with free-page-reporting enabled, caching the probe result per QEMU PID.
-func (m *Manager) hasBalloon(in lima.Instance) bool {
-	if in.VMType != "qemu" || in.Status != lima.StatusRunning {
+// hasBalloon reports whether a running VM has an active virtio-balloon device
+// with free-page-reporting enabled. Backends implementing vm.BalloonProber
+// (such as Lima) are probed and cached per DriverPID; other RSS-tracking
+// backends rely on the guest's reported virtio_balloon feature flag directly.
+func (m *Manager) hasBalloon(in vm.Instance) bool {
+	if !in.TracksRSS || in.Status != vm.StatusRunning {
 		return false
+	}
+	prober, ok := m.VM.(vm.BalloonProber)
+	if !ok {
+		// Without a host-side monitor prober, reclaimPoolMemory still gates on
+		// v.Guest.Balloon (the guest kernel's virtio_balloon feature flag).
+		return true
 	}
 	m.mu.Lock()
 	cached, ok := m.balloonState[in.Name]
@@ -40,7 +48,7 @@ func (m *Manager) hasBalloon(in lima.Instance) bool {
 	if ok && (in.DriverPID == 0 || cached.pid == in.DriverPID) {
 		return cached.has
 	}
-	has, err := m.Lima.HasBalloon(in.Name)
+	has, err := prober.HasBalloon(in.Name)
 	if err != nil {
 		return false
 	}
@@ -78,7 +86,7 @@ func (m *Manager) processRSS(pid int) int64 {
 //
 // Callers must pass acted with any VMs scheduled for Stop/Delete/Recycle/Restart
 // in this pass so reclaim never races a lifecycle action.
-func (m *Manager) reclaimPoolMemory(ctx context.Context, views []VMView, insts []lima.Instance, acted map[string]bool) {
+func (m *Manager) reclaimPoolMemory(ctx context.Context, views []VMView, insts []vm.Instance, acted map[string]bool) {
 	if m.Foreground {
 		return
 	}
@@ -92,13 +100,13 @@ func (m *Manager) reclaimPoolMemory(ctx context.Context, views []VMView, insts [
 	hostTight := load.MemAvailable < int64(m.Cfg.Host.JobMemoryFloor()) || memDenied
 	idleTight := load.MemAvailable < int64(m.Cfg.Host.ReclaimThreshold()) || memDenied
 
-	byName := make(map[string]lima.Instance, len(insts))
+	byName := make(map[string]vm.Instance, len(insts))
 	for _, in := range insts {
 		byName[in.Name] = in
 	}
 	now := m.Now()
 	for _, v := range views {
-		if acted[v.Name] || v.InFlight || v.Leaving || v.Status != lima.StatusRunning || v.Guest == nil || v.Guest.Version != guest.Version || !v.Guest.Balloon {
+		if acted[v.Name] || v.InFlight || v.Leaving || v.Status != vm.StatusRunning || v.Guest == nil || v.Guest.Version != guest.Version || !v.Guest.Balloon {
 			continue
 		}
 		in, ok := byName[v.Name]
@@ -168,7 +176,7 @@ func (m *Manager) reclaimPoolMemory(ctx context.Context, views []VMView, insts [
 			}()
 			rctx, cancel := context.WithTimeout(ctx, reclaimTimeout)
 			defer cancel()
-			_, err := m.Lima.Shell(rctx, name, nil, args...)
+			_, err := m.VM.Shell(rctx, name, nil, args...)
 			m.mu.Lock()
 			m.lastReclaim[name] = m.Now()
 			if err == nil {

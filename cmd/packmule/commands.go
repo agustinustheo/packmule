@@ -18,8 +18,8 @@ import (
 	"github.com/agustinustheo/packmule/internal/fleet"
 	"github.com/agustinustheo/packmule/internal/guest"
 	"github.com/agustinustheo/packmule/internal/hostload"
-	"github.com/agustinustheo/packmule/internal/lima"
 	"github.com/agustinustheo/packmule/internal/state"
+	"github.com/agustinustheo/packmule/internal/vm"
 	"github.com/agustinustheo/packmule/internal/vmspec"
 )
 
@@ -141,7 +141,7 @@ func (a *app) cmdAgent(ctx context.Context, args []string) (int, error) {
 		} else {
 			cfg = fresh
 			m.Cfg = cfg
-			m.Lima = limactlFor(cfg, limaLog)
+			m.VM = vmDriverFor(cfg, limaLog)
 			if cfg.HasRunnerPools() && m.GH == nil {
 				m.GH = githubFor(cfg)
 			}
@@ -351,7 +351,7 @@ func otherKind(o hostload.OtherVM) string {
 // vmDisk shows the caps a running VM has now: read/write bandwidth per
 // second, read/write IOPS and the disk priority, such as
 // "60MiB/30MiB 1500/600 low".
-func vmDisk(d *lima.DiskState) string {
+func vmDisk(d *vm.DiskState) string {
 	switch {
 	case d == nil:
 		return "-"
@@ -377,14 +377,14 @@ func vmState(v fleet.VMView) string {
 	switch {
 	case v.InFlight:
 		return "changing"
-	case v.Status == lima.StatusRunning && v.Guest == nil:
+	case v.Status == vm.StatusRunning && v.Guest == nil:
 		return "running, not answering"
-	case v.Status == lima.StatusRunning && v.PortClosed:
+	case v.Status == vm.StatusRunning && v.PortClosed:
 		// No client reaches it; the agent restarts it after a few minutes.
 		return "running, port closed"
-	case v.Status == lima.StatusRunning && v.Guest.Paused:
+	case v.Status == vm.StatusRunning && v.Guest.Paused:
 		return "running, paused"
-	case v.Status == lima.StatusRunning:
+	case v.Status == vm.StatusRunning:
 		return "running"
 	default:
 		return strings.ToLower(v.Status)
@@ -606,8 +606,8 @@ func (a *app) cmdDestroy(ctx context.Context, args []string) (int, error) {
 	if err != nil {
 		return 2, err
 	}
-	lc := limactlFor(cfg, io.Discard)
-	insts, err := lc.List(ctx)
+	drv := vmDriverFor(cfg, io.Discard)
+	insts, err := drv.List(ctx)
 	if err != nil {
 		return 1, err
 	}
@@ -626,11 +626,11 @@ func (a *app) cmdDestroy(ctx context.Context, args []string) (int, error) {
 			}
 		}
 	}
-	disks, err := lc.ListDisks(ctx)
+	disks, err := drv.ListDisks(ctx)
 	if err != nil {
 		return 1, err
 	}
-	var doomedDisks []lima.Disk
+	var doomedDisks []vm.Disk
 	for _, d := range disks {
 		for n := range want {
 			if vmspec.CacheDiskBelongsToPool(d.Name, n) {
@@ -666,10 +666,10 @@ func (a *app) cmdDestroy(ctx context.Context, args []string) (int, error) {
 			return 1, nil
 		}
 		// A VM or disk may have changed while the prompt waited: check again.
-		if insts, err = lc.List(ctx); err != nil {
+		if insts, err = drv.List(ctx); err != nil {
 			return 1, err
 		}
-		if disks, err = lc.ListDisks(ctx); err != nil {
+		if disks, err = drv.ListDisks(ctx); err != nil {
 			return 1, err
 		}
 		doomedDisks = doomedDisks[:0]
@@ -696,13 +696,13 @@ func (a *app) cmdDestroy(ctx context.Context, args []string) (int, error) {
 		fmt.Fprintf(a.stdout, "Deleted %s.\n", name)
 	}
 	if len(doomedDisks) > 0 {
-		remaining, listErr := lc.List(ctx)
+		remaining, listErr := drv.List(ctx)
 		if listErr != nil {
 			return 1, listErr
 		}
 		protected := map[string]string{}
 		for _, in := range remaining {
-			if d := in.Params()[vmspec.ParamCacheDisk]; d != "" {
+			if d := in.Meta(vmspec.ParamCacheDisk); d != "" {
 				protected[d] = in.Name
 			}
 			if p, n, ok := vmspec.ParseVMName(in.Name); ok {
@@ -711,7 +711,7 @@ func (a *app) cmdDestroy(ctx context.Context, args []string) (int, error) {
 		}
 		live := map[string]bool{}
 		for _, in := range remaining {
-			if in.Status == lima.StatusRunning || in.DriverPID > 0 {
+			if in.Status == vm.StatusRunning || in.DriverPID > 0 {
 				live[in.Name] = true
 			}
 		}
@@ -728,9 +728,11 @@ func (a *app) cmdDestroy(ctx context.Context, args []string) (int, error) {
 			}
 			// A crashed VM deleted earlier may have left a stale disk lock.
 			if d.Instance != "" {
-				_ = lc.UnlockDisk(ctx, d.Name)
+				if u, ok := drv.(vm.DiskUnlocker); ok {
+					_ = u.UnlockDisk(ctx, d.Name)
+				}
 			}
-			if err := lc.DeleteDisk(ctx, d.Name); err != nil {
+			if err := drv.DeleteDisk(ctx, d.Name); err != nil {
 				fmt.Fprintf(a.stderr, "packmule: cache disk %s: %v\n", d.Name, err)
 				failed++
 				continue
@@ -752,18 +754,25 @@ func (a *app) cmdDestroy(ctx context.Context, args []string) (int, error) {
 }
 
 // User-supplied VM names must refer to an instance in this fleet.
-func shellDriver(ctx context.Context, cfg *config.Config, name string) (*lima.Limactl, error) {
-	lc := limactlFor(cfg, io.Discard)
-	insts, err := lc.List(ctx)
+func shellDriver(ctx context.Context, cfg *config.Config, name string) (vm.Driver, error) {
+	drv := vmDriverFor(cfg, io.Discard)
+	insts, err := drv.List(ctx)
 	if err != nil {
 		return nil, err
 	}
 	for _, in := range insts {
 		if in.Name == name {
-			return lc, nil
+			return drv, nil
 		}
 	}
 	return nil, fmt.Errorf("no VM named %q in this config", name)
+}
+
+func shellCommandArgs(args []string) []string {
+	if len(args) > 0 && args[0] == "--" {
+		return args[1:]
+	}
+	return args
 }
 
 func (a *app) cmdShell(ctx context.Context, args []string) (int, error) {
@@ -774,11 +783,11 @@ func (a *app) cmdShell(ctx context.Context, args []string) (int, error) {
 	if err != nil {
 		return 1, err
 	}
-	lc, err := shellDriver(ctx, cfg, args[0])
+	drv, err := shellDriver(ctx, cfg, args[0])
 	if err != nil {
 		return 1, err
 	}
-	return passthrough(lc.InteractiveShell(ctx, args))
+	return drv.InteractiveShell(ctx, args[0], shellCommandArgs(args[1:]), os.Stdin, os.Stdout, os.Stderr)
 }
 
 func (a *app) cmdLogs(ctx context.Context, args []string) (int, error) {
@@ -793,11 +802,11 @@ func (a *app) cmdLogs(ctx context.Context, args []string) (int, error) {
 	if len(args) == 2 {
 		slot = args[1]
 	}
-	lc, err := shellDriver(ctx, cfg, args[0])
+	drv, err := shellDriver(ctx, cfg, args[0])
 	if err != nil {
 		return 1, err
 	}
-	out, err := lc.Shell(ctx, args[0], nil, "sudo", guest.GuestPath, "slot-log", slot, "300")
+	out, err := drv.Shell(ctx, args[0], nil, "sudo", guest.GuestPath, "slot-log", slot, "300")
 	a.stdout.Write(out)
 	if err != nil {
 		return 1, err

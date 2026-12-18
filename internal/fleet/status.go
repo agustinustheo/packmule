@@ -9,8 +9,8 @@ import (
 	"github.com/agustinustheo/packmule/internal/config"
 	"github.com/agustinustheo/packmule/internal/diskio"
 	"github.com/agustinustheo/packmule/internal/hostload"
-	"github.com/agustinustheo/packmule/internal/lima"
 	"github.com/agustinustheo/packmule/internal/state"
+	"github.com/agustinustheo/packmule/internal/vm"
 	"github.com/agustinustheo/packmule/internal/vmspec"
 )
 
@@ -21,7 +21,7 @@ type VMReport struct {
 	Memory   int64  `json:"memory"`
 	Endpoint string `json:"endpoint,omitempty"`
 	// Disk is the disk caps and priority the running VM has now.
-	Disk *lima.DiskState `json:"disk,omitempty"`
+	Disk *vm.DiskState `json:"disk,omitempty"`
 }
 
 // StatusStarting is the VM status `packmule status` shows while the agent
@@ -75,7 +75,7 @@ type BaseLeftover struct {
 // BaseStatus returns the human-readable base image state for a pool and, if
 // the base VM is a leftover running, broken, or half-provisioned VM with no
 // build in progress, describes it.
-func BaseStatus(stateDir, pool, spec string, base *lima.Instance, building bool) (string, *BaseLeftover) {
+func BaseStatus(stateDir, pool, spec string, base *vm.Instance, building bool) (string, *BaseLeftover) {
 	if base == nil {
 		return "none", nil
 	}
@@ -89,12 +89,12 @@ func BaseStatus(stateDir, pool, spec string, base *lima.Instance, building bool)
 		_, err := os.Stat(baseMarkerPath(stateDir, pool, s))
 		return err == nil
 	}
-	baseSpec := base.Params()[vmspec.ParamSpec]
+	baseSpec := base.Meta(vmspec.ParamSpec)
 	if baseSpec == spec && hasMarker(spec) {
 		switch {
-		case base.Status == lima.StatusStopped && base.DriverPID == 0:
+		case base.Status == vm.StatusStopped && base.DriverPID == 0:
 			return "ready", nil
-		case base.Status == lima.StatusRunning || base.DriverPID > 0:
+		case base.Status == vm.StatusRunning || base.DriverPID > 0:
 			return "leftover (running)", &BaseLeftover{
 				Pool: pool, VM: base.Name, Status: base.Status,
 				Reason: "ready base image VM is still running",
@@ -106,10 +106,10 @@ func BaseStatus(stateDir, pool, spec string, base *lima.Instance, building bool)
 			}
 		}
 	}
-	if base.Status == lima.StatusStopped && base.DriverPID == 0 && baseSpec != "" && baseSpec != spec && hasMarker(baseSpec) {
+	if base.Status == vm.StatusStopped && base.DriverPID == 0 && baseSpec != "" && baseSpec != spec && hasMarker(baseSpec) {
 		return "old (rebuilt on next scale-up)", nil
 	}
-	if base.Status == lima.StatusRunning || base.DriverPID > 0 {
+	if base.Status == vm.StatusRunning || base.DriverPID > 0 {
 		return "incomplete (running leftover)", &BaseLeftover{
 			Pool: pool, VM: base.Name, Status: base.Status,
 			Reason: "unfinished base build is still running",
@@ -123,11 +123,14 @@ func BaseStatus(stateDir, pool, spec string, base *lima.Instance, building bool)
 
 // CheckLeftoverBases reports any pool base image VMs left running, broken, or
 // half-provisioned when no build is currently running.
-func CheckLeftoverBases(cfg *config.Config, st *state.Store, insts []lima.Instance) []BaseLeftover {
+func CheckLeftoverBases(cfg *config.Config, st *state.Store, drv vm.Driver, insts []vm.Instance) []BaseLeftover {
 	var out []BaseLeftover
 	stateDir := ""
 	if st != nil {
 		stateDir = st.Dir
+	}
+	if drv == nil {
+		return nil
 	}
 	for i := range cfg.Pools {
 		pool := &cfg.Pools[i]
@@ -135,7 +138,7 @@ func CheckLeftoverBases(cfg *config.Config, st *state.Store, insts []lima.Instan
 		if base == nil {
 			continue
 		}
-		_, spec, err := vmspec.Base(cfg, pool)
+		spec, err := drv.SpecHash(cfg, pool)
 		if err != nil {
 			continue
 		}
@@ -173,7 +176,7 @@ func (m *Manager) Status(ctx context.Context) (*Report, error) {
 	if err != nil {
 		return nil, err
 	}
-	insts, err := m.Lima.List(ctx)
+	insts, err := m.VM.List(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -202,7 +205,7 @@ func (m *Manager) Status(ctx context.Context) (*Report, error) {
 	for i := range m.Cfg.Pools {
 		pool, pinned := EffectivePool(m.Cfg.Pools[i], overrides[m.Cfg.Pools[i].Name])
 		known[pool.Name] = true
-		_, spec, err := vmspec.Base(m.Cfg, &pool)
+		spec, err := m.specHash(&pool)
 		if err != nil {
 			return nil, err
 		}
@@ -219,18 +222,18 @@ func (m *Manager) Status(ctx context.Context) (*Report, error) {
 			if pool.Kind == config.KindBuildbox {
 				r.Endpoint = pool.Buildbox.Listen + ":" + strconv.Itoa(vmspec.BuilderPort(&pool, v.N))
 			}
-			if v.Status != lima.StatusRunning && !v.InFlight {
+			if v.Status != vm.StatusRunning && !v.InFlight {
 				// Lima reports a VM that is still booting as Broken.
-				if starting, _ := m.Store.Locked(lima.StartLock(in.Name)); starting {
+				if starting, _ := m.Store.Locked(vm.StartLock(in.Name)); starting {
 					r.Status = StatusStarting
 				}
 			}
-			if capped, prio := m.Cfg.DiskLimits(); v.Status == lima.StatusRunning && (capped || prio != "normal") {
-				if d, err := m.Lima.DiskIO(in.Name); err == nil {
+			if capped, prio := m.Cfg.DiskLimits(); v.Status == vm.StatusRunning && (capped || prio != "normal") {
+				if d, err := m.VM.DiskIO(ctx, in.Name); err == nil {
 					r.Disk = &d
 				}
 			}
-			if v.Status == lima.StatusRunning {
+			if v.Status == vm.StatusRunning {
 				pr.Running++
 				// The guest's slots, because slots_when_active can lower them.
 				// A runner guest keeps all slots, so its pool's limit counts.
@@ -257,7 +260,7 @@ func (m *Manager) Status(ctx context.Context) (*Report, error) {
 		}
 	}
 	sort.Strings(rep.Strays)
-	if disks, err := m.Lima.ListDisks(ctx); err == nil && len(disks) > 0 {
+	if disks, err := m.VM.ListDisks(ctx); err == nil && len(disks) > 0 {
 		expected := map[string]bool{}
 		for i := range m.Cfg.Pools {
 			p := &m.Cfg.Pools[i]

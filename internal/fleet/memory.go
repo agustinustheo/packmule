@@ -6,8 +6,8 @@ import (
 
 	"github.com/agustinustheo/packmule/internal/config"
 	"github.com/agustinustheo/packmule/internal/hostload"
-	"github.com/agustinustheo/packmule/internal/lima"
 	"github.com/agustinustheo/packmule/internal/state"
+	"github.com/agustinustheo/packmule/internal/vm"
 	"github.com/agustinustheo/packmule/internal/vmspec"
 )
 
@@ -35,7 +35,7 @@ type memBudget struct {
 // A start that ended after the VMs were listed still counts: the list shows
 // it as stopped. unused is known only for QEMU VMs, whose process holds the
 // VM's memory.
-func (m *Manager) vmMemory(insts []lima.Instance) (running, starting, unused int64) {
+func (m *Manager) vmMemory(insts []vm.Instance) (running, starting, unused int64) {
 	m.mu.Lock()
 	inflight := make(map[string]string, len(m.inflight)+len(m.listedInflight))
 	for k, v := range m.listedInflight {
@@ -55,14 +55,14 @@ func (m *Manager) vmMemory(insts []lima.Instance) (running, starting, unused int
 	for _, in := range insts {
 		listed[in.Name] = true
 		switch a := inflight[in.Name]; {
-		case in.Status != lima.StatusRunning && in.VMType != "qemu" && (a == "start" || a == "restart" || a == "create" || a == "recycle"):
+		case in.Status != vm.StatusRunning && !in.TracksRSS && (a == "start" || a == "restart" || a == "create" || a == "recycle"):
 			// A vz VM that boots has a process but its memory is unknown:
 			// count it as starting until it runs.
 			starting += m.poolMemory(in.Name)
-		case in.Status == lima.StatusRunning || in.DriverPID > 0:
+		case in.Status == vm.StatusRunning || in.DriverPID > 0:
 			// Also a Broken VM whose process still lives.
 			var used int64
-			if in.VMType == "qemu" && in.DriverPID > 0 {
+			if in.TracksRSS && in.DriverPID > 0 {
 				used = rss(in.DriverPID)
 			}
 			if pool, ok := baseNamePool(in.Name); ok {
@@ -148,7 +148,7 @@ func (m *Manager) poolMemory(vm string) int64 {
 
 // newMemBudget works out how much memory new VMs may take: what is available
 // above host.reserve_memory, and what host.max_vm_memory still allows.
-func (m *Manager) newMemBudget(load hostload.Load, loadOK bool, insts []lima.Instance) memBudget {
+func (m *Manager) newMemBudget(load hostload.Load, loadOK bool, insts []vm.Instance) memBudget {
 	running, starting, unused := m.vmMemory(insts)
 	var b memBudget
 	// The notes name the limit but no live numbers, so the planner logs
@@ -176,7 +176,7 @@ func (m *Manager) newMemBudget(load hostload.Load, loadOK bool, insts []lima.Ins
 			switch {
 			case m.baseBuilding(&in):
 				b.bases = append(b.bases, fmt.Sprintf("the base image of pool %s is being built", pool))
-			case in.Status == lima.StatusRunning || in.DriverPID > 0:
+			case in.Status == vm.StatusRunning || in.DriverPID > 0:
 				b.bases = append(b.bases, fmt.Sprintf("the base image VM of pool %s runs", pool))
 			}
 		}
@@ -185,13 +185,13 @@ func (m *Manager) newMemBudget(load hostload.Load, loadOK bool, insts []lima.Ins
 }
 
 // baseBuilding says whether a base image VM is being built: ensureBase holds
-// BaseBuildLock for the full build, and limactl start also holds StartLock.
-func (m *Manager) baseBuilding(base *lima.Instance) bool {
+// BaseBuildLock for the full build, and Start also holds StartLock.
+func (m *Manager) baseBuilding(base *vm.Instance) bool {
 	return BaseBuilding(m.Store, base)
 }
 
 // BaseBuilding reports whether a base image VM currently holds a build or start lock.
-func BaseBuilding(st *state.Store, base *lima.Instance) bool {
+func BaseBuilding(st *state.Store, base *vm.Instance) bool {
 	if st == nil || st.Dir == "" || base == nil {
 		return false
 	}
@@ -200,7 +200,7 @@ func BaseBuilding(st *state.Store, base *lima.Instance) bool {
 			return true
 		}
 	}
-	locked, _ := st.Locked(lima.StartLock(base.Name))
+	locked, _ := st.Locked(vm.StartLock(base.Name))
 	return locked
 }
 

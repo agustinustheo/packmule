@@ -7,7 +7,7 @@ import (
 	"github.com/agustinustheo/packmule/internal/config"
 	"github.com/agustinustheo/packmule/internal/coordinator"
 	"github.com/agustinustheo/packmule/internal/hostload"
-	"github.com/agustinustheo/packmule/internal/lima"
+	"github.com/agustinustheo/packmule/internal/vm"
 	"github.com/agustinustheo/packmule/internal/vmspec"
 )
 
@@ -133,7 +133,7 @@ func TestCoordinatedReportSaysWhyMemoryMakesSlotsUnavailable(t *testing.T) {
 
 	m.Cfg.Host.MaxVMMemory = 15 * config.GiB
 	mem = m.newMemBudget(hostload.Load{MemAvailable: int64(64 * config.GiB)}, true,
-		[]lima.Instance{{Name: "packmule-ci-1", Status: lima.StatusRunning, Memory: int64(10 * config.GiB)}})
+		[]vm.Instance{{Name: "packmule-ci-1", Status: vm.StatusRunning, Memory: int64(10 * config.GiB)}})
 	m.mu.Lock()
 	m.mem = mem
 	m.mu.Unlock()
@@ -171,7 +171,7 @@ func TestCoordinatedReportSaysWhyMemoryMakesSlotsUnavailable(t *testing.T) {
 	cs.pool.Memory = 6 * config.GiB
 	m.Cfg.Host.MaxVMMemory = 10 * config.GiB
 	mem = m.newMemBudget(hostload.Load{MemAvailable: int64(64 * config.GiB)}, true,
-		[]lima.Instance{{Name: "packmule-ci-base", Status: lima.StatusRunning, Memory: int64(6 * config.GiB)}})
+		[]vm.Instance{{Name: "packmule-ci-base", Status: vm.StatusRunning, Memory: int64(6 * config.GiB)}})
 	m.mu.Lock()
 	m.mem = mem
 	m.mu.Unlock()
@@ -182,7 +182,7 @@ func TestCoordinatedReportSaysWhyMemoryMakesSlotsUnavailable(t *testing.T) {
 	}
 	// A stopped base VM does not count against max_vm_memory.
 	mem = m.newMemBudget(hostload.Load{MemAvailable: int64(64 * config.GiB)}, true,
-		[]lima.Instance{{Name: "packmule-ci-base", Status: lima.StatusStopped, Memory: int64(6 * config.GiB)}})
+		[]vm.Instance{{Name: "packmule-ci-base", Status: vm.StatusStopped, Memory: int64(6 * config.GiB)}})
 	if mem.taken != 0 || mem.left != int64(10*config.GiB) {
 		t.Fatalf("stopped base VM must not count against max_vm_memory: %+v", mem)
 	}
@@ -194,7 +194,7 @@ func TestCoordinatedReportSaysWhyMemoryMakesSlotsUnavailable(t *testing.T) {
 	}
 	defer lock.Release()
 	mem = m.newMemBudget(hostload.Load{MemAvailable: int64(64 * config.GiB)}, true,
-		[]lima.Instance{{Name: "packmule-ci-base", Status: lima.StatusRunning, Memory: int64(6 * config.GiB)}})
+		[]vm.Instance{{Name: "packmule-ci-base", Status: vm.StatusRunning, Memory: int64(6 * config.GiB)}})
 	m.mu.Lock()
 	m.mem = mem
 	m.mu.Unlock()
@@ -205,7 +205,7 @@ func TestCoordinatedReportSaysWhyMemoryMakesSlotsUnavailable(t *testing.T) {
 	}
 	// While its start downloads the OS image, the base VM is still Stopped.
 	mem = m.newMemBudget(hostload.Load{MemAvailable: int64(64 * config.GiB)}, true,
-		[]lima.Instance{{Name: "packmule-ci-base", Status: lima.StatusStopped, Memory: int64(6 * config.GiB)}})
+		[]vm.Instance{{Name: "packmule-ci-base", Status: vm.StatusStopped, Memory: int64(6 * config.GiB)}})
 	mem.taken += int64(6 * config.GiB) // the create in flight
 	mem.left -= int64(6 * config.GiB)
 	m.mu.Lock()
@@ -224,7 +224,7 @@ func TestStoppedVMsAboveMaxAreNotColdCapacity(t *testing.T) {
 	pass(t, m)
 	p := runnerPool(0, 1, 1)
 	p.Memory = 4 * config.GiB
-	stopped := func(n int) VMView { return VMView{Name: vmspec.VMName("ci", n), N: n, Status: lima.StatusStopped} }
+	stopped := func(n int) VMView { return VMView{Name: vmspec.VMName("ci", n), N: n, Status: vm.StatusStopped} }
 	cs := &coordPoolState{pool: p, views: []VMView{stopped(1), stopped(2), stopped(3)}, verdict: allow, baseValid: true}
 	m.mu.Lock()
 	m.mem = memBudget{limited: true, left: int64(4 * config.GiB)}
@@ -238,7 +238,7 @@ func TestMemoryCountsAStartThatEndedAfterTheList(t *testing.T) {
 	m, _, _, _ := newManager(t, memYAML)
 	m.init()
 	m.listedInflight = map[string]string{"packmule-build-1": "start"}
-	_, starting, _ := m.vmMemory([]lima.Instance{{Name: "packmule-build-1", Status: lima.StatusStopped}})
+	_, starting, _ := m.vmMemory([]vm.Instance{{Name: "packmule-build-1", Status: vm.StatusStopped}})
 	if starting != int64(4*config.GiB) {
 		t.Fatalf("starting = %d, want the 4 GiB of the VM whose start ended after the list", starting)
 	}
@@ -246,7 +246,7 @@ func TestMemoryCountsAStartThatEndedAfterTheList(t *testing.T) {
 	// is stopped.
 	m.listedInflight = map[string]string{}
 	m.inflight = map[string]string{"packmule-build-1": "restart"}
-	if _, starting, _ = m.vmMemory([]lima.Instance{{Name: "packmule-build-1", Status: lima.StatusStopped}}); starting != int64(4*config.GiB) {
+	if _, starting, _ = m.vmMemory([]vm.Instance{{Name: "packmule-build-1", Status: vm.StatusStopped}}); starting != int64(4*config.GiB) {
 		t.Fatalf("starting = %d, want the 4 GiB of the VM that restarts", starting)
 	}
 }
@@ -273,7 +273,7 @@ pools:
 	}
 	// The VM runs on QEMU and uses 1 GiB so far: available hardly drops.
 	fl.mu.Lock()
-	vm.inst.VMType, vm.inst.DriverPID = "qemu", 4242
+	vm.inst.VMType, vm.inst.TracksRSS, vm.inst.DriverPID = "qemu", true, 4242
 	fl.mu.Unlock()
 	m.Sampler = fixedLoad{hostload.Load{CPUPercent: 5, MemAvailable: int64(6.5 * float64(config.GiB))}}
 	pass(t, m)
@@ -312,15 +312,15 @@ func TestBaseBuildCoversOneCreateOnly(t *testing.T) {
 	m.init()
 	m.inflight = map[string]string{"packmule-build-1": "create", "packmule-build-2": "create"}
 	m.RSS = func(int) int64 { return int64(1 * config.GiB) }
-	base := lima.Instance{Name: vmspec.BaseName("build"), Status: lima.StatusRunning, Memory: int64(4 * config.GiB), VMType: "qemu", DriverPID: 42}
-	running, starting, unused := m.vmMemory([]lima.Instance{base})
+	base := vm.Instance{Name: vmspec.BaseName("build"), Status: vm.StatusRunning, Memory: int64(4 * config.GiB), VMType: "qemu", TracksRSS: true, DriverPID: 42}
+	running, starting, unused := m.vmMemory([]vm.Instance{base})
 	if running != int64(4*config.GiB) || starting != int64(4*config.GiB) || unused != int64(3*config.GiB) {
 		t.Fatalf("the base VM stands for one create, the other still counts: running %d, starting %d, unused %d", running, starting, unused)
 	}
 	// On vz what the base VM still takes is unknown: both creates count as
 	// starting, so the reserve stays.
-	base.VMType, base.DriverPID = "vz", 0
-	running, starting, _ = m.vmMemory([]lima.Instance{base})
+	base.VMType, base.TracksRSS, base.DriverPID = "vz", false, 0
+	running, starting, _ = m.vmMemory([]vm.Instance{base})
 	if running != 0 || starting != int64(8*config.GiB) {
 		t.Fatalf("a vz base VM leaves its creates counted: running %d, starting %d", running, starting)
 	}
@@ -328,12 +328,12 @@ func TestBaseBuildCoversOneCreateOnly(t *testing.T) {
 	// failed or before cleanup runs), it still counts so max_vm_memory is never
 	// exceeded; once stopped, it counts as 0.
 	m.inflight = map[string]string{}
-	running, starting, _ = m.vmMemory([]lima.Instance{base})
+	running, starting, _ = m.vmMemory([]vm.Instance{base})
 	if running != int64(4*config.GiB) || starting != 0 {
 		t.Fatalf("a running vz base VM with no create counts as running until stopped: running %d, starting %d", running, starting)
 	}
-	base.Status = lima.StatusStopped
-	running, starting, _ = m.vmMemory([]lima.Instance{base})
+	base.Status = vm.StatusStopped
+	running, starting, _ = m.vmMemory([]vm.Instance{base})
 	if running != 0 || starting != 0 {
 		t.Fatalf("stopped base VM must not count: running %d, starting %d", running, starting)
 	}
@@ -344,14 +344,14 @@ func TestBaseBuildCoversOneCreateOnly(t *testing.T) {
 func TestBackgroundBaseBuildCountsAsStarting(t *testing.T) {
 	m, _, _, _ := newManager(t, memYAML)
 	m.init()
-	base := lima.Instance{Name: vmspec.BaseName("build"), Status: lima.StatusRunning, Memory: int64(4 * config.GiB), VMType: "vz"}
+	base := vm.Instance{Name: vmspec.BaseName("build"), Status: vm.StatusRunning, Memory: int64(4 * config.GiB), VMType: "vz"}
 	m.inflight = map[string]string{base.Name: "create"}
-	if running, starting, _ := m.vmMemory([]lima.Instance{base}); running != 0 || starting != int64(4*config.GiB) {
+	if running, starting, _ := m.vmMemory([]vm.Instance{base}); running != 0 || starting != int64(4*config.GiB) {
 		t.Fatalf("running %d, starting %d; want the base's 4 GiB as starting", running, starting)
 	}
 	// A VM create that waits for the build clones once the base stops.
 	m.inflight["packmule-build-1"] = "create"
-	if running, starting, _ := m.vmMemory([]lima.Instance{base}); running != 0 || starting != int64(4*config.GiB) {
+	if running, starting, _ := m.vmMemory([]vm.Instance{base}); running != 0 || starting != int64(4*config.GiB) {
 		t.Fatalf("running %d, starting %d; want 4 GiB starting in all", running, starting)
 	}
 }
@@ -401,8 +401,8 @@ func TestBootingVZVMCountsAsStarting(t *testing.T) {
 	m, _, _, _ := newManager(t, memYAML)
 	m.init()
 	m.inflight = map[string]string{"packmule-build-1": "start"}
-	vm := lima.Instance{Name: "packmule-build-1", Status: lima.StatusBroken, VMType: "vz", DriverPID: 99, Memory: int64(4 * config.GiB)}
-	if _, starting, _ := m.vmMemory([]lima.Instance{vm}); starting != int64(4*config.GiB) {
+	inst := vm.Instance{Name: "packmule-build-1", Status: vm.StatusBroken, VMType: "vz", DriverPID: 99, Memory: int64(4 * config.GiB)}
+	if _, starting, _ := m.vmMemory([]vm.Instance{inst}); starting != int64(4*config.GiB) {
 		t.Fatalf("a vz VM that boots has a process but unknown memory use: want it starting, got %d", starting)
 	}
 }

@@ -20,6 +20,7 @@ import (
 	"github.com/agustinustheo/packmule/internal/hostload"
 	"github.com/agustinustheo/packmule/internal/lima"
 	"github.com/agustinustheo/packmule/internal/state"
+	"github.com/agustinustheo/packmule/internal/vm"
 	"github.com/agustinustheo/packmule/internal/vmspec"
 )
 
@@ -236,13 +237,13 @@ func (a *app) cmdDoctor(ctx context.Context, args []string) (int, error) {
 		sshFailed()
 	}
 	if err == nil && st != nil {
-		for _, lb := range fleet.CheckLeftoverBases(cfg, st, insts) {
+		for _, lb := range fleet.CheckLeftoverBases(cfg, st, lc, insts) {
 			warn("pool %s: leftover base image VM %s (%s). Start the agent or run `packmule up` to clean it up", lb.Pool, lb.VM, lb.Reason)
 		}
 	}
 	running := map[string]bool{}
 	for _, in := range insts {
-		running[in.Name] = in.Status == lima.StatusRunning
+		running[in.Name] = in.Status == vm.StatusRunning
 	}
 
 	// The minimum VMs that do not run yet must fit; running ones already

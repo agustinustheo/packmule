@@ -14,19 +14,21 @@ import (
 	"text/template"
 
 	"github.com/agustinustheo/packmule/internal/config"
+	"github.com/agustinustheo/packmule/internal/vm"
 	"gopkg.in/yaml.v3"
 )
 
 // Prefix starts the name of every VM packmule manages.
 const Prefix = "packmule-"
 
-// Template parameters stored in each Lima instance.
+// Template parameters stored in each Lima instance. They alias the canonical
+// metadata keys defined in package vm.
 const (
-	ParamOwner     = "PackmuleOwner"
-	ParamPool      = "PackmulePool"
-	ParamKind      = "PackmuleKind"
-	ParamSpec      = "PackmuleSpec"
-	ParamCacheDisk = "PackmuleCacheDisk"
+	ParamOwner     = vm.MetaOwner
+	ParamPool      = vm.MetaPool
+	ParamKind      = vm.MetaKind
+	ParamSpec      = vm.MetaSpec
+	ParamCacheDisk = vm.MetaCacheDisk
 )
 
 // BuilderGuestPort is the guest SSH port of build boxes.
