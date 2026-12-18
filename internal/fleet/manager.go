@@ -685,9 +685,9 @@ func (m *Manager) bootFailed(ctx context.Context, name string, be *vm.BootError)
 // saveLogs keeps the backend's logs of a VM in the broken folder.
 func (m *Manager) saveLogs(ctx context.Context, name string) {
 	if dir, err := m.VM.SaveLogs(ctx, name); err != nil {
-		m.Log.Printf("%s: cannot save its Lima logs: %v", name, err)
+		m.Log.Printf("%s: cannot save its VM logs: %v", name, err)
 	} else if dir != "" {
-		m.Log.Printf("%s: saved its Lima logs in %s", name, dir)
+		m.Log.Printf("%s: saved its VM logs in %s", name, dir)
 	}
 }
 
@@ -784,7 +784,7 @@ func (m *Manager) observe(ctx context.Context, pool *config.Pool, insts []vm.Ins
 		in := vms[n]
 		cacheDisk := in.Meta(vmspec.ParamCacheDisk)
 		outdated := in.Meta(vmspec.ParamSpec) != spec || cacheDisk != vmspec.CacheDiskFor(pool, n)
-		v := VMView{Name: in.Name, N: n, Status: in.Status, Outdated: outdated, CacheDisk: cacheDisk}
+		v := VMView{Name: in.Name, N: n, Status: in.Status, Outdated: outdated, CacheDisk: cacheDisk, Address: in.Address}
 		m.mu.Lock()
 		action, inFlight := m.inflight[in.Name]
 		if !inFlight {
@@ -1303,8 +1303,9 @@ func (m *Manager) apply(ctx context.Context, pool *config.Pool, plan Plan, views
 		})
 	}
 	for _, name := range plan.Restart {
+		addr := buildboxAddr(pool, name, byName[name].Address)
 		m.long(ctx, name, "restart", func(ctx context.Context) error {
-			m.Log.Printf("%s: its port %s has refused connections for %.0f minutes; restarting it", name, buildboxAddr(pool, name), portClosedAfter.Minutes())
+			m.Log.Printf("%s: its port %s has refused connections for %.0f minutes; restarting it", name, addr, portClosedAfter.Minutes())
 			if err := m.VM.Stop(ctx, name); err != nil {
 				m.Log.Printf("%s: %v; stopping it with --force", name, err)
 				if err := m.VM.ForceStop(ctx, name); err != nil {
@@ -1601,8 +1602,8 @@ func (m *Manager) baseValid(pool, spec string, base *vm.Instance) bool {
 }
 
 func (m *Manager) provisionGrace() time.Duration {
-	if m.Cfg != nil && m.Cfg.Lima.StartTimeout.D() > 0 {
-		return m.Cfg.Lima.StartTimeout.D()
+	if m.Cfg != nil && m.Cfg.StartTimeout() > 0 {
+		return m.Cfg.StartTimeout()
 	}
 	return defaultProvisionGrace
 }

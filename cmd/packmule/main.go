@@ -1,5 +1,5 @@
-// Command packmule manages Lima VMs that serve as GitHub Actions runners and as
-// build boxes for remote builds.
+// Command packmule manages Incus and Lima VMs that serve as GitHub Actions
+// runners and as build boxes for remote builds.
 package main
 
 import (
@@ -19,6 +19,7 @@ import (
 	"github.com/agustinustheo/packmule/internal/fleet"
 	"github.com/agustinustheo/packmule/internal/github"
 	"github.com/agustinustheo/packmule/internal/hostload"
+	"github.com/agustinustheo/packmule/internal/incus"
 	"github.com/agustinustheo/packmule/internal/lima"
 	"github.com/agustinustheo/packmule/internal/state"
 	"github.com/agustinustheo/packmule/internal/vm"
@@ -37,14 +38,14 @@ func init() {
 	}
 }
 
-const usage = `packmule runs GitHub Actions runners and build boxes in Lima VMs.
+const usage = `packmule runs GitHub Actions runners and build boxes in Incus (Linux) or Lima VMs.
 
 Usage:
   packmule [--config FILE] <command> [arguments]
 
 Set up:
   init       Write a starting config file
-  doctor     Check Lima, virtualization, keys, GitHub access and the config
+  doctor     Check Incus/Lima, virtualization, keys, GitHub access and the config
   disable-sharing  Open a macOS profile to disable Handoff, Universal Control and AirDrop
   service    Install or remove the agent as a login service (install, uninstall, status)
 
@@ -197,7 +198,24 @@ func parseFlags(fs *flag.FlagSet, args []string) (ok bool, code int) {
 
 // vmDriverFor returns the configured VM driver.
 func vmDriverFor(cfg *config.Config, logw io.Writer) vm.Driver {
+	if cfg.IsIncus() {
+		return incusFor(cfg, logw)
+	}
 	return limactlFor(cfg, logw)
+}
+
+// incusFor returns the Incus driver for a config.
+func incusFor(cfg *config.Config, logw io.Writer) *incus.Driver {
+	return &incus.Driver{
+		Socket:       cfg.Incus.Socket,
+		Project:      cfg.Incus.Project,
+		StoragePool:  cfg.Incus.StoragePool,
+		Network:      cfg.Incus.Network,
+		StateDir:     cfg.Host.StateDir,
+		Owner:        cfg.FleetOwner(),
+		StartTimeout: cfg.Incus.StartTimeout.D(),
+		Log:          logw,
+	}
 }
 
 // limactlFor returns the Lima driver for a config.
@@ -206,7 +224,7 @@ func limactlFor(cfg *config.Config, logw io.Writer) *lima.Limactl {
 		Path:         cfg.Lima.Limactl,
 		Home:         cfg.Lima.Home,
 		StateDir:     cfg.Host.StateDir,
-		Owner:        cfg.Lima.Owner,
+		Owner:        cfg.FleetOwner(),
 		StartTimeout: cfg.Lima.StartTimeout.D().String(),
 		Log:          logw,
 	}

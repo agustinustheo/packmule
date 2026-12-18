@@ -46,8 +46,10 @@ type VMView struct {
 	// UnreadyFor is how long a running VM has reported ready=false in a row
 	// while not InFlight.
 	UnreadyFor time.Duration
-	// CacheDisk is the Lima disk attached to this VM, or "" without one.
+	// CacheDisk is the persistent cache disk/volume attached to this VM, or "" without one.
 	CacheDisk string
+	// Address is the direct bridge IPv4 of the VM when available (Incus).
+	Address string `json:"-"`
 }
 
 // brokenAfter is how long Lima must report a VM as Broken before the agent
@@ -169,17 +171,17 @@ func Decide(in Input) Plan {
 				// It may come back: no new VM takes its place yet.
 				capacity++
 				recovering++
-				plan.note("%s is broken in Lima; checking it again in a minute", v.Name)
+				plan.note("%s is broken; checking it again in a minute", v.Name)
 			case !v.BrokenStopped:
 				// A stopped VM starts again from its own disk, which is
 				// faster than a new clone.
 				capacity++
 				recovering++
 				plan.Stop = append(plan.Stop, v.Name)
-				plan.note("%s is still broken in Lima; stopping it", v.Name)
+				plan.note("%s is still broken; stopping it", v.Name)
 			default:
 				plan.Delete = append(plan.Delete, v.Name)
-				plan.note("%s is still broken in Lima after a stop; deleting it", v.Name)
+				plan.note("%s is still broken after a stop; deleting it", v.Name)
 			}
 		case v.Status == vm.StatusRunning:
 			if v.Outdated && v.Guest != nil && !v.activeWork() {
@@ -319,7 +321,7 @@ func Decide(in Input) Plan {
 			plan.note("%s: its port has refused connections for %.0f minutes, but a job runs in it; restarting it after the job", vm.Name, portClosedAfter.Minutes())
 		case in.Verdict.Allow:
 			plan.Restart = append(plan.Restart, vm.Name)
-			plan.note("%s: its port has refused connections for %.0f minutes; restarting it so Lima opens the port again", vm.Name, portClosedAfter.Minutes())
+			plan.note("%s: its port has refused connections for %.0f minutes; restarting it to reopen the port", vm.Name, portClosedAfter.Minutes())
 		}
 	}
 	if !in.Verdict.Allow {

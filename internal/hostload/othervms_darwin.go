@@ -7,7 +7,7 @@ import (
 )
 
 // OtherVMs finds other VMs only on Linux.
-func OtherVMs(procRoot, limaHome string) []OtherVM { return nil }
+func OtherVMs(procRoot, limaHome string, ownedPIDs map[int]bool) []OtherVM { return nil }
 
 // ProcessRSS returns the memory a process uses now, in bytes, or 0.
 func ProcessRSS(pid int) int64 {

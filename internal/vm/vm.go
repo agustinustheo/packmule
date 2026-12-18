@@ -42,6 +42,9 @@ type Instance struct {
 	// TracksRSS reports whether DriverPID holds the VM's memory directly and
 	// can be queried via hostload.ProcessRSS for memory budgeting and reclaim.
 	TracksRSS bool
+	// Address is the direct host-reachable IPv4 address of the VM on its
+	// hypervisor bridge, when available (for example Incus on incusbr0).
+	Address string
 	// Metadata holds packmule-managed labels keyed by the Meta* constants
 	// (MetaOwner, MetaPool, MetaKind, MetaSpec, MetaCacheDisk).
 	Metadata map[string]string

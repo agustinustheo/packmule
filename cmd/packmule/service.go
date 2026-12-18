@@ -109,11 +109,13 @@ func requiredToolDirs(cfg *config.Config, goos, goarch string, lookPath func(str
 		}
 	}
 
-	limaBin := "limactl"
-	if cfg != nil && cfg.Lima.Limactl != "" {
-		limaBin = cfg.Lima.Limactl
+	if cfg == nil || !cfg.IsIncus() {
+		limaBin := "limactl"
+		if cfg != nil && cfg.Lima.Limactl != "" {
+			limaBin = cfg.Lima.Limactl
+		}
+		addTool(limaBin)
 	}
-	addTool(limaBin)
 	if cfg != nil && len(cfg.GitHub.TokenCommand) > 0 {
 		addTool(cfg.GitHub.TokenCommand[0])
 	} else {
@@ -125,7 +127,7 @@ func requiredToolDirs(cfg *config.Config, goos, goarch string, lookPath func(str
 	for _, sysTool := range []string{"ssh", "ssh-keygen", "git"} {
 		addTool(sysTool)
 	}
-	if goos == "linux" {
+	if goos == "linux" && (cfg == nil || !cfg.IsIncus()) {
 		addTool("qemu-system-" + qemuArchFor(goarch))
 	}
 	return dirs

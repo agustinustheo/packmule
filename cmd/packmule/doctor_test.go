@@ -76,3 +76,27 @@ func TestDoctorHintsAfterAFailedCheckOverSSH(t *testing.T) {
 		t.Errorf("want the hint once, right after the Lima failure, only on macOS:\n%s", out)
 	}
 }
+
+func TestUFWBlocksBridge(t *testing.T) {
+	if ufwBlocksBridge("ENABLED=no\n", "Status: inactive", "incusbr0") {
+		t.Error("disabled UFW must not warn")
+	}
+	if !ufwBlocksBridge("ENABLED=yes\n", "22/tcp ALLOW Anywhere\n", "incusbr0") {
+		t.Error("enabled UFW without bridge rule must warn")
+	}
+	if ufwBlocksBridge("ENABLED=yes\n", "Anywhere on incusbr0 ALLOW Anywhere\n", "incusbr0") {
+		t.Error("enabled UFW with bridge rule must not warn")
+	}
+	if ufwBlocksBridge("ENABLED=yes\n", "", "incusbr0") {
+		t.Error("empty rules string must not trigger false positive")
+	}
+}
+
+func TestDefaultInitBackend(t *testing.T) {
+	if got := defaultInitBackend("linux"); got != config.BackendIncus {
+		t.Errorf("linux default backend = %q, want %q", got, config.BackendIncus)
+	}
+	if got := defaultInitBackend("darwin"); got != config.BackendLima {
+		t.Errorf("darwin default backend = %q, want %q", got, config.BackendLima)
+	}
+}

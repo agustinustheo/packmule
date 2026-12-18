@@ -4,7 +4,7 @@ title: packmule documentation
 
 # packmule documentation
 
-packmule turns spare Macs and Linux hosts into [Lima](https://lima-vm.io) VM pools:
+packmule turns spare Macs and Linux hosts into VM pools using [Incus](https://linuxcontainers.org/incus/) on Linux and [Lima](https://lima-vm.io) on macOS (Lima also works as a secondary backend on Linux):
 
 - **GitHub Actions runners:** single-use JIT runners that scale with queued jobs.
 - **Build boxes:** `packmule run -- CMD` runs a command on a Git snapshot in a VM.
@@ -25,11 +25,11 @@ New work pauses when the host is busy.
 
 ```text
               your machine
- ┌──────────────────────────────────────────┐
- │ packmule agent ──limactl──▶ base VM (off) │
- │        │            clone ▼               │
- │        │   runner-1  runner-2  build-1    │
- └────────┼───────▲─────────▲────────▲───────┘
+ ┌────────────────────────────────────────────┐
+ │ packmule agent ──Incus/Lima──▶ base VM     │
+ │        │               clone ▼  (off)      │
+ │        │   runner-1  runner-2  build-1     │
+ └────────┼───────▲─────────▲────────▲────────┘
           │       │ JIT     │ JIT    │ ssh + git push
           ▼       │         │        │
    GitHub Actions ┴─────────┘   packmule run (any machine)

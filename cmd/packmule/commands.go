@@ -69,7 +69,7 @@ func (a *app) refuseIfAgent(st *state.Store, what string) bool {
 
 func (a *app) cmdUp(ctx context.Context, args []string) (int, error) {
 	fs := newFlags("up", "up [--verbose]")
-	verbose := fs.Bool("verbose", false, "show Lima output while VMs are created")
+	verbose := fs.Bool("verbose", false, "show VM backend output while VMs are created")
 	if ok, code := parseFlags(fs, args); !ok {
 		return code, nil
 	}
@@ -88,7 +88,7 @@ func (a *app) cmdUp(ctx context.Context, args []string) (int, error) {
 
 func (a *app) cmdAgent(ctx context.Context, args []string) (int, error) {
 	fs := newFlags("agent", "agent [--verbose]")
-	verbose := fs.Bool("verbose", false, "show Lima output while VMs are created")
+	verbose := fs.Bool("verbose", false, "show VM backend output while VMs are created")
 	if ok, code := parseFlags(fs, args); !ok {
 		return code, nil
 	}
@@ -138,6 +138,8 @@ func (a *app) cmdAgent(ctx context.Context, args []string) (int, error) {
 			continue // Keep cached credentials across frequent heartbeats.
 		} else if fresh.Host.StateDir != cfg.Host.StateDir {
 			logger.Printf("config not reloaded: fleet identity or state directory changed; restart the agent to use it")
+		} else if fresh.Backend() != cfg.Backend() {
+			logger.Printf("config not reloaded: host.backend changed (%s -> %s); restart the agent to switch backends", cfg.Backend(), fresh.Backend())
 		} else {
 			cfg = fresh
 			m.Cfg = cfg
@@ -294,10 +296,26 @@ func (a *app) cmdStatus(ctx context.Context, args []string) (int, error) {
 		fmt.Fprintf(a.stdout, "\nLeftover base VMs (cleaned up automatically when the agent runs): %s.\n", strings.Join(parts, ", "))
 	}
 	if len(rep.Strays) > 0 {
-		fmt.Fprintf(a.stdout, "\nThese packmule VMs belong to no pool in the config: %s. Inspect them with LIMA_HOME=%q limactl list.\n", strings.Join(rep.Strays, ", "), cfg.Lima.Home)
+		if cfg.IsIncus() {
+			proj := ""
+			if cfg.Incus.Project != "" && cfg.Incus.Project != "default" {
+				proj = " --project " + cfg.Incus.Project
+			}
+			fmt.Fprintf(a.stdout, "\nThese packmule VMs belong to no pool in the config: %s. Inspect them with `incus list%s`.\n", strings.Join(rep.Strays, ", "), proj)
+		} else {
+			fmt.Fprintf(a.stdout, "\nThese packmule VMs belong to no pool in the config: %s. Inspect them with LIMA_HOME=%q limactl list.\n", strings.Join(rep.Strays, ", "), cfg.Lima.Home)
+		}
 	}
 	if len(rep.StrayDisks) > 0 {
-		fmt.Fprintf(a.stdout, "\nThese cache disks belong to no pool in the config: %s. Remove them with LIMA_HOME=%q limactl disk delete <name>.\n", strings.Join(rep.StrayDisks, ", "), cfg.Lima.Home)
+		if cfg.IsIncus() {
+			pool := cfg.Incus.StoragePool
+			if pool == "" {
+				pool = "default"
+			}
+			fmt.Fprintf(a.stdout, "\nThese cache volumes belong to no pool in the config: %s. Remove them with `incus storage volume delete %s <name>`.\n", strings.Join(rep.StrayDisks, ", "), pool)
+		} else {
+			fmt.Fprintf(a.stdout, "\nThese cache disks belong to no pool in the config: %s. Remove them with LIMA_HOME=%q limactl disk delete <name>.\n", strings.Join(rep.StrayDisks, ", "), cfg.Lima.Home)
+		}
 	}
 	return 0, nil
 }

@@ -54,9 +54,11 @@ func localTargets(ctx context.Context, cfg *config.Config, st *state.Store) ([]r
 	if err != nil {
 		return nil, err
 	}
-	running := map[string]bool{}
+	running := map[string]vm.Instance{}
 	for _, in := range insts {
-		running[in.Name] = in.Status == vm.StatusRunning
+		if in.Status == vm.StatusRunning {
+			running[in.Name] = in
+		}
 	}
 	var out []remoterun.Target
 	for _, p := range pools {
@@ -65,18 +67,26 @@ func localTargets(ctx context.Context, cfg *config.Config, st *state.Store) ([]r
 			return nil, err
 		}
 		host := p.Buildbox.Listen
+		listenIP := net.ParseIP(host)
 		if host == "0.0.0.0" || host == "::" {
 			host = "127.0.0.1"
 		}
 		for n := 1; n <= 50; n++ {
 			name := vmspec.VMName(p.Name, n)
-			if !running[name] {
+			in, ok := running[name]
+			if !ok {
 				continue
+			}
+			targetHost := host
+			targetPort := vmspec.BuilderPort(p, n)
+			if listenIP != nil && listenIP.IsLoopback() && in.Address != "" {
+				targetHost = in.Address
+				targetPort = vmspec.BuilderGuestPort
 			}
 			out = append(out, remoterun.Target{
 				Name:    name,
-				Host:    host,
-				Port:    vmspec.BuilderPort(p, n),
+				Host:    targetHost,
+				Port:    targetPort,
 				User:    "builder",
 				Key:     key,
 				HostKey: pub,

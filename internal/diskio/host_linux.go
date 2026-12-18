@@ -50,7 +50,7 @@ func (h Host) Disk(path string) (string, error) {
 			break
 		}
 		parent := filepath.Dir(path)
-		if err != syscall.ENOENT || parent == path {
+		if (err != syscall.ENOENT && err != syscall.EACCES) || parent == path {
 			return "", err
 		}
 		path = parent
@@ -111,15 +111,17 @@ func (h Host) Scheduler(disk string) (string, []string) {
 // owner.
 func (h Host) Check() []Finding {
 	var out []Finding
-	if disk, err := h.Disk(h.LimaHome); err != nil {
-		// btrfs, ZFS and overlay have no block device behind the number.
-		out = append(out, Finding{
-			Message: fmt.Sprintf("cannot find the disk that holds the VMs (%s): %v. The scheduler and swap checks are skipped", h.LimaHome, err),
-			Fix:     "check the I/O scheduler (/sys/block/DISK/queue/scheduler) and the swap devices (swapon --show) of that disk yourself",
-		})
-	} else {
-		out = append(out, h.checkScheduler(disk)...)
-		out = append(out, h.checkSwap(disk)...)
+	if path := h.storagePath(); path != "" {
+		if disk, err := h.Disk(path); err != nil {
+			// btrfs, ZFS and overlay have no block device behind the number.
+			out = append(out, Finding{
+				Message: fmt.Sprintf("cannot find the disk that holds the VMs (%s): %v. The scheduler and swap checks are skipped", path, err),
+				Fix:     "check the I/O scheduler (/sys/block/DISK/queue/scheduler) and the swap devices (swapon --show) of that disk yourself",
+			})
+		} else {
+			out = append(out, h.checkScheduler(disk)...)
+			out = append(out, h.checkSwap(disk)...)
+		}
 	}
 	out = append(out, h.checkDirty()...)
 	out = append(out, h.checkOtherVMs()...)
@@ -255,10 +257,10 @@ func memTotal(proc string) int64 {
 }
 
 // checkOtherVMs finds QEMU processes that are not packmule's VMs, such as an
-// Incus VM. packmule cannot see or set their caps.
+// unmanaged Incus VM. packmule cannot see or set their caps.
 func (h Host) checkOtherVMs() []Finding {
 	var out []Finding
-	for _, vm := range hostload.OtherVMs(h.proc(), h.LimaHome) {
+	for _, vm := range hostload.OtherVMs(h.proc(), h.LimaHome, h.OwnedPIDs) {
 		f := Finding{
 			Message: fmt.Sprintf("QEMU process %d (VM %s) is not a VM of this packmule config: packmule does not limit its disk use", vm.PID, vm.Name),
 			Fix:     "cap it in the tool that runs it",

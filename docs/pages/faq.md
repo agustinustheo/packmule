@@ -20,6 +20,6 @@ By default, VMs mount no host files, block LAN/Tailscale/host traffic, refuse pu
 
 - Linux VMs only (`x86_64` or `arm64`); macOS and Windows guests are not supported yet.
 - Standalone pools poll GitHub instead of using webhooks, adding up to one poll interval plus VM startup time.
-- On Linux, `limactl clone` copies the whole base disk (1–2 minutes); macOS APFS clones are near-instant.
+- On Linux with Incus on Btrfs, ZFS, or LVM thin (and on macOS APFS with Lima), cloning a VM from its base image takes less than a second. On Linux with Lima or an Incus `dir` pool, cloning copies the whole base disk.
 - Build box worktrees persist per repo and slot, so disk use grows with repos and slots.
 - `host.idle_seconds` works on macOS only.

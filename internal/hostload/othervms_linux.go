@@ -8,13 +8,17 @@ import (
 	"strings"
 )
 
-// OtherVMs lists the QEMU processes that are not VMs of the Lima home
-// limaHome. procRoot is /proc; tests change it.
-func OtherVMs(procRoot, limaHome string) []OtherVM {
+// OtherVMs lists the QEMU processes that are not VMs managed by this packmule
+// config (identified by ownedPIDs and, for Lima, limaHome). procRoot is /proc;
+// tests change it.
+func OtherVMs(procRoot, limaHome string, ownedPIDs map[int]bool) []OtherVM {
 	// Lima resolves links in LIMA_HOME, so QEMU's arguments name the real path.
-	real := limaHome
-	if r, err := filepath.EvalSymlinks(limaHome); err == nil {
-		real = r
+	real := ""
+	if limaHome != "" {
+		real = limaHome
+		if r, err := filepath.EvalSymlinks(limaHome); err == nil {
+			real = r
+		}
 	}
 	entries, _ := os.ReadDir(procRoot)
 	var out []OtherVM
@@ -23,13 +27,19 @@ func OtherVMs(procRoot, limaHome string) []OtherVM {
 		if err != nil {
 			continue
 		}
+		if ownedPIDs[pid] {
+			continue
+		}
 		b, err := os.ReadFile(filepath.Join(procRoot, e.Name(), "cmdline"))
 		if err != nil || len(b) == 0 {
 			continue
 		}
 		cmd := string(b)
 		args := strings.Split(strings.TrimRight(cmd, "\x00"), "\x00")
-		if !strings.HasPrefix(filepath.Base(args[0]), "qemu-system") || strings.Contains(cmd, limaHome) || strings.Contains(cmd, real) {
+		if !strings.HasPrefix(filepath.Base(args[0]), "qemu-system") {
+			continue
+		}
+		if limaHome != "" && (strings.Contains(cmd, limaHome) || (real != "" && strings.Contains(cmd, real))) {
 			continue
 		}
 		vm := OtherVM{PID: pid, Name: "?", RSS: rss(filepath.Join(procRoot, e.Name(), "status"))}

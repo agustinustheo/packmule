@@ -95,6 +95,30 @@ func TestMinimalServicePathDarwinAndLinux(t *testing.T) {
 	if got != want {
 		t.Fatalf("linux minimalServicePath = %q, want %q", got, want)
 	}
+
+	// Incus on Linux connects to incusd directly over its Unix socket and does
+	// not require limactl or qemu-system-* in the service PATH.
+	incusCfg := &config.Config{
+		Host: config.Host{Backend: config.BackendIncus},
+	}
+	incusLook := func(tool string) (string, error) {
+		if tool == "limactl" || strings.HasPrefix(tool, "qemu-system-") {
+			return "/opt/lima-only/bin/" + tool, nil
+		}
+		return "", errors.New("not found")
+	}
+	incusStat := func(p string) (os.FileInfo, error) {
+		switch p {
+		case "/usr/bin/gh", "/usr/bin/ssh", "/usr/bin/ssh-keygen", "/usr/bin/git":
+			return fakeFileInfo{dir: false}, nil
+		default:
+			return nil, os.ErrNotExist
+		}
+	}
+	got = minimalServicePath(incusCfg, "/home/theo/.local/bin/packmule", "linux", "amd64", incusLook, incusStat)
+	if strings.Contains(got, "/opt/lima-only/bin") {
+		t.Fatalf("incus minimalServicePath should not pull in limactl/qemu dirs: %q", got)
+	}
 }
 
 func TestResolveServicePathPreservesExistingAndSupportsOverrides(t *testing.T) {

@@ -8,6 +8,8 @@ User-visible changes in each packmule release, newest first.
 
 ## Unreleased (main)
 
+- **Incus as the primary Linux VM backend (`host.backend: incus`, `incus:` config section).** packmule now drives Incus 6.0+ virtual machines directly through the official Incus Go client over the local `incusd` Unix socket, without shelling out to the `incus` CLI. `packmule init` defaults to `host.backend: incus` on Linux (with `--backend lima` to opt into Lima). macOS stays on Lima, and existing Linux configs that omit `host.backend` keep using Lima so running fleets upgrade in place. Incus VMs use copy-on-write clones on Btrfs/ZFS/LVM thin, `virtio-vsock` exec for guest management and `packmule shell`, and `virtio-balloon` free-page reporting for memory reclaim. Runner pools use Incus custom block volumes for `runner.cache_disk` with automatic ext4 expansion on resize, and disk limits map to native `limits.read`, `limits.write`, and `limits.disk.priority`. Build boxes use direct bridge SSH for `127.0.0.1` and kernel NAT proxy devices for LAN or Tailscale addresses. `packmule doctor`, `packmule status`, and `packmule service install` all check and support Incus, including UFW bridge checks and excluding packmule's own Incus VMs from external VM reports.
+
 ## v0.7.2
 
 - **Tune `cache_disk` mounts and trim freed blocks when idle.** `packmule-guest` now remounts attached runner cache disks with `noatime,commit=30` and slot bind mounts with `noatime` in place without rebuilding base images. On coordinated pools, it also runs a 30-second bounded `fstrim` at most once an hour after cleaning a slot while no other slot runs a job.

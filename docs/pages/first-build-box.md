@@ -6,12 +6,12 @@ step: 2
 # Step 2: Run your first build box
 
 ```sh
-packmule init             # writes ~/.config/packmule/packmule.yaml
-packmule doctor           # check Lima, virtualization, keys, and ports
+packmule init             # writes ~/.config/packmule/packmule.yaml (Incus on Linux, Lima on macOS)
+packmule doctor           # check Incus or Lima, virtualization, keys, and ports
 packmule up               # build base image (few minutes once) and start VM
 packmule status           # confirm VM is running and host accepts work
 cd ~/src/app
-packmule run -- hostname  # prints lima-packmule-build-1
+packmule run -- hostname  # prints packmule-build-1 (or lima-packmule-build-1 on Lima)
 packmule service install  # start background agent (systemd or launchd)
 ```
 

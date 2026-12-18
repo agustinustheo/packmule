@@ -409,3 +409,104 @@ pools:
 		}
 	}
 }
+
+func TestIncusBackendConfig(t *testing.T) {
+	origOS := hostOS
+	t.Cleanup(func() { hostOS = origOS })
+
+	// Existing configs without host.backend default to lima for backward compatibility.
+	def, err := Parse([]byte("host: {name: box}\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if def.Backend() != BackendLima || def.IsIncus() {
+		t.Fatalf("omitted backend = %q, want %q", def.Backend(), BackendLima)
+	}
+
+	// Incus is rejected outside Linux.
+	hostOS = "darwin"
+	if _, err := Parse([]byte("host: {backend: incus}\n")); err == nil || !strings.Contains(err.Error(), "works only on Linux") {
+		t.Fatalf("incus on darwin must fail, got %v", err)
+	}
+
+	// Incus defaults and image/pool overrides on Linux.
+	hostOS = "linux"
+	cfg, err := Parse([]byte(`
+host:
+  name: t480
+  backend: incus
+incus:
+  project: packmule
+  storage_pool: fast
+  network: incusbr0
+  image: images:ubuntu/24.04/cloud
+  dns: [1.1.1.1, 9.9.9.9]
+  start_timeout: 20m
+pools:
+  - name: build
+    kind: buildbox
+    vms: {min: 1, max: 1}
+  - name: ci
+    kind: runner
+    template: debian-12
+    vms: {min: 0, max: 1}
+    runner: {repo: acme/app}
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.IsIncus() || cfg.Backend() != BackendIncus {
+		t.Fatalf("backend = %q, want incus", cfg.Backend())
+	}
+	if cfg.Pools[0].Template != "images:ubuntu/24.04/cloud" {
+		t.Errorf("pool build inherited template = %q", cfg.Pools[0].Template)
+	}
+	if cfg.Pools[1].Template != "debian-12" {
+		t.Errorf("pool ci override template = %q", cfg.Pools[1].Template)
+	}
+	if cfg.StartTimeout() != 20*time.Minute {
+		t.Errorf("StartTimeout = %v, want 20m", cfg.StartTimeout())
+	}
+
+	// Bad backend, project, image, DNS fail validation.
+	_, err = Parse([]byte(`
+host: {backend: kvm}
+incus:
+  project: ../bad
+  storage_pool: bad/pool
+  network: bad net
+  image: ../escape
+  dns: [not-an-ip]
+`))
+	for _, want := range []string{
+		"host.backend must be incus or lima",
+		"incus.project",
+		"incus.storage_pool",
+		"incus.network",
+		"incus.image",
+		"incus.dns",
+	} {
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("error lacks %q: %v", want, err)
+		}
+	}
+
+	// Incus rejects wildcard buildbox.listen and combined bandwidth+IOPS per direction.
+	_, err = Parse([]byte(`
+host:
+  backend: incus
+  disk_io: {read_bandwidth: 60M, read_iops: 1500}
+pools:
+  - name: build
+    kind: buildbox
+    buildbox: {listen: 0.0.0.0}
+`))
+	for _, want := range []string{
+		"cannot be a wildcard address with host.backend incus",
+		"Incus supports either read_bandwidth or read_iops, not both",
+	} {
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("error lacks %q: %v", want, err)
+		}
+	}
+}
