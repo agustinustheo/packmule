@@ -9,7 +9,7 @@ packmule turns spare Macs and Linux hosts into VM pools using [Incus](https://li
 - **GitHub Actions runners:** single-use JIT runners that scale with queued jobs.
 - **Build boxes:** `packmule run -- CMD` runs a command on a Git snapshot in a VM.
 
-New work pauses when the host is busy.
+New work pauses when the host is busy. See [Benchmarks](benchmarks.md) for Incus and Lima measurements on Linux and macOS.
 
 > **Trusted code only.** VMs mount no host files and block LAN traffic, but still run code on your hardware. Use only for trusted people and private repos ([Security](security.md)).
 
