@@ -23,7 +23,7 @@ const launchdLabel = "run.packmule.agent"
 // Tunable intervals for launchctl bootout/bootstrap waiting. Tests lower them.
 var (
 	launchdPollInterval   = 250 * time.Millisecond
-	launchdBootoutTimeout = 30 * time.Second
+	launchdBootoutTimeout = 910 * time.Second // matches plist ExitTimeOut (900s) + margin
 	launchdNoticeAfter    = 2 * time.Second
 	launchdRetryDelay     = 500 * time.Millisecond
 	launchdBootstrapTries = 5
@@ -61,6 +61,76 @@ func qemuArchFor(goarch string) string {
 	return "x86_64"
 }
 
+// requiredToolDirs returns the deduplicated directories containing the external
+// tools packmule invokes via PATH. Bare command names check standardToolDirs
+// first (so non-login SSH finds Homebrew binaries and interactive shell shims
+// do not override standard installs) and fall back to lookPath for custom
+// locations.
+func requiredToolDirs(cfg *config.Config, goos, goarch string, lookPath func(string) (string, error), stat func(string) (os.FileInfo, error)) []string {
+	var dirs []string
+	seen := map[string]bool{}
+	addDir := func(d string) {
+		if d == "" || d == "." {
+			return
+		}
+		d = filepath.Clean(d)
+		if !filepath.IsAbs(d) || seen[d] {
+			return
+		}
+		seen[d] = true
+		dirs = append(dirs, d)
+	}
+	addTool := func(tool string) {
+		if tool == "" {
+			return
+		}
+		if filepath.IsAbs(tool) {
+			addDir(filepath.Dir(tool))
+			return
+		}
+		if strings.ContainsRune(tool, os.PathSeparator) {
+			if abs, err := filepath.Abs(tool); err == nil {
+				addDir(filepath.Dir(abs))
+			}
+			return
+		}
+		if stat != nil {
+			for _, sysDir := range standardToolDirs(goos) {
+				if info, err := stat(filepath.Join(sysDir, tool)); err == nil && !info.IsDir() {
+					addDir(sysDir)
+					return
+				}
+			}
+		}
+		if lookPath != nil {
+			if p, err := lookPath(tool); err == nil && p != "" {
+				addDir(filepath.Dir(p))
+			}
+		}
+	}
+
+	limaBin := "limactl"
+	if cfg != nil && cfg.Lima.Limactl != "" {
+		limaBin = cfg.Lima.Limactl
+	}
+	addTool(limaBin)
+	if cfg != nil && len(cfg.GitHub.TokenCommand) > 0 {
+		addTool(cfg.GitHub.TokenCommand[0])
+	} else {
+		addTool("gh")
+	}
+	if cfg != nil && len(cfg.Coordinator.TokenCommand) > 0 {
+		addTool(cfg.Coordinator.TokenCommand[0])
+	}
+	for _, sysTool := range []string{"ssh", "ssh-keygen", "git"} {
+		addTool(sysTool)
+	}
+	if goos == "linux" {
+		addTool("qemu-system-" + qemuArchFor(goarch))
+	}
+	return dirs
+}
+
 // minimalServicePath builds a minimal, predictable PATH for the background
 // packmule agent from the directories of the tools packmule needs plus the OS
 // system directories, rather than copying the calling shell's interactive PATH.
@@ -81,52 +151,114 @@ func minimalServicePath(cfg *config.Config, exe, goos, goarch string, lookPath f
 	if exe != "" {
 		addDir(filepath.Dir(exe))
 	}
-	addTool := func(tool string, preferSystem bool) {
-		if tool == "" {
-			return
-		}
-		if filepath.IsAbs(tool) {
-			addDir(filepath.Dir(tool))
-			return
-		}
-		if preferSystem && stat != nil {
-			for _, sysDir := range standardToolDirs(goos) {
-				if info, err := stat(filepath.Join(sysDir, tool)); err == nil && !info.IsDir() {
-					addDir(sysDir)
-					return
-				}
-			}
-		}
-		if lookPath != nil {
-			if p, err := lookPath(tool); err == nil && p != "" {
-				addDir(filepath.Dir(p))
-			}
-		}
-	}
-
-	limaBin := "limactl"
-	if cfg != nil && cfg.Lima.Limactl != "" {
-		limaBin = cfg.Lima.Limactl
-	}
-	addTool(limaBin, false)
-	if cfg != nil && len(cfg.GitHub.TokenCommand) > 0 {
-		addTool(cfg.GitHub.TokenCommand[0], false)
-	} else {
-		addTool("gh", false)
-	}
-	if cfg != nil && len(cfg.Coordinator.TokenCommand) > 0 {
-		addTool(cfg.Coordinator.TokenCommand[0], false)
-	}
-	for _, sysTool := range []string{"ssh", "ssh-keygen", "git"} {
-		addTool(sysTool, true)
-	}
-	if goos == "linux" {
-		addTool("qemu-system-"+qemuArchFor(goarch), true)
+	for _, d := range requiredToolDirs(cfg, goos, goarch, lookPath, stat) {
+		addDir(d)
 	}
 	for _, sysDir := range standardSystemDirs(goos) {
 		addDir(sysDir)
 	}
 	return strings.Join(dirs, ":")
+}
+
+// readServiceExe extracts the packmule executable path from an installed macOS
+// launchd plist (ProgramArguments[0]) or Linux systemd unit (ExecStart).
+func readServiceExe(unitPath, goos string) (string, error) {
+	b, err := os.ReadFile(unitPath)
+	if err != nil {
+		return "", err
+	}
+	switch goos {
+	case "darwin":
+		return parsePlistExe(b)
+	case "linux":
+		return parseSystemdExe(string(b)), nil
+	default:
+		return "", nil
+	}
+}
+
+func parsePlistExe(data []byte) (string, error) {
+	dec := xml.NewDecoder(bytes.NewReader(data))
+	dictDepth := 0
+	inArgs := false
+	lastKey := ""
+	for {
+		tok, err := dec.Token()
+		if errors.Is(err, io.EOF) {
+			return "", nil
+		}
+		if err != nil {
+			return "", err
+		}
+		switch t := tok.(type) {
+		case xml.StartElement:
+			switch t.Name.Local {
+			case "dict":
+				dictDepth++
+				lastKey = ""
+			case "key":
+				var k string
+				if err := dec.DecodeElement(&k, &t); err != nil {
+					return "", err
+				}
+				lastKey = strings.TrimSpace(k)
+			case "array":
+				if dictDepth == 1 && lastKey == "ProgramArguments" {
+					inArgs = true
+				}
+				lastKey = ""
+			case "string":
+				var v string
+				if err := dec.DecodeElement(&v, &t); err != nil {
+					return "", err
+				}
+				if inArgs {
+					return v, nil
+				}
+				lastKey = ""
+			default:
+				lastKey = ""
+			}
+		case xml.EndElement:
+			switch t.Name.Local {
+			case "dict":
+				dictDepth--
+			case "array":
+				inArgs = false
+			}
+		}
+	}
+}
+
+func parseSystemdExe(content string) string {
+	inService := false
+	found := ""
+	for _, raw := range strings.Split(content, "\n") {
+		line := strings.TrimSpace(raw)
+		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, ";") {
+			continue
+		}
+		if strings.HasPrefix(line, "[") && strings.HasSuffix(line, "]") {
+			inService = strings.EqualFold(line, "[Service]")
+			continue
+		}
+		if !inService {
+			continue
+		}
+		k, rest, ok := strings.Cut(line, "=")
+		if !ok || strings.TrimSpace(k) != "ExecStart" {
+			continue
+		}
+		tokens := splitSystemdEnv(strings.TrimSpace(rest))
+		if len(tokens) == 0 {
+			continue
+		}
+		cmd := strings.TrimLeft(unescapeSystemdPercent(tokens[0]), "-@+!:")
+		if cmd != "" {
+			found = cmd
+		}
+	}
+	return found
 }
 
 // readServicePath extracts EnvironmentVariables.PATH from a macOS launchd plist
@@ -214,45 +346,69 @@ func parseSystemdPath(content string) string {
 		if !inService {
 			continue
 		}
-		rest, ok := strings.CutPrefix(line, "Environment=")
-		if !ok {
+		k, rest, ok := strings.Cut(line, "=")
+		if !ok || strings.TrimSpace(k) != "Environment" {
 			continue
 		}
-		for _, item := range splitSystemdEnv(strings.TrimSpace(rest)) {
+		rest = strings.TrimSpace(rest)
+		// Legacy units wrote unquoted Environment=PATH=... directly, which
+		// could contain spaces (for example Visual Studio Code). Preserve the
+		// full value when there are no quotes and no second KEY=VAL assignment.
+		if val, ok := strings.CutPrefix(rest, "PATH="); ok && !strings.ContainsAny(rest, `"'`) {
+			parts := strings.Fields(val)
+			hasOtherAssign := false
+			for _, p := range parts[1:] {
+				if eq := strings.IndexByte(p, '='); eq > 0 {
+					hasOtherAssign = true
+					break
+				}
+			}
+			if !hasOtherAssign {
+				found = unescapeSystemdPercent(val)
+				continue
+			}
+		}
+		for _, item := range splitSystemdEnv(rest) {
 			if val, ok := strings.CutPrefix(item, "PATH="); ok {
-				found = val
+				found = unescapeSystemdPercent(val)
 			}
 		}
 	}
 	return found
 }
 
-// splitSystemdEnv splits a systemd Environment= value into KEY=VALUE entries,
-// handling quoted values and backslash escapes.
+// splitSystemdEnv splits a systemd Environment= or ExecStart= value into
+// tokens, handling double quotes, single quotes, and backslash escapes.
 func splitSystemdEnv(s string) []string {
 	var out []string
 	var cur strings.Builder
-	inQuote := false
+	var quote byte
 	hasToken := false
 	for i := 0; i < len(s); i++ {
 		c := s[i]
-		if inQuote {
-			if c == '\\' && i+1 < len(s) {
+		if quote != 0 {
+			if quote == '"' && c == '\\' && i+1 < len(s) {
 				i++
 				cur.WriteByte(s[i])
 				continue
 			}
-			if c == '"' {
-				inQuote = false
+			if c == quote {
+				quote = 0
 				continue
 			}
 			cur.WriteByte(c)
 			continue
 		}
 		switch c {
-		case '"':
-			inQuote = true
+		case '"', '\'':
+			quote = c
 			hasToken = true
+		case '\\':
+			if i+1 < len(s) {
+				i++
+				cur.WriteByte(s[i])
+				hasToken = true
+			}
 		case ' ', '\t':
 			if hasToken {
 				out = append(out, cur.String())
@@ -270,6 +426,10 @@ func splitSystemdEnv(s string) []string {
 	return out
 }
 
+func unescapeSystemdPercent(s string) string {
+	return strings.ReplaceAll(s, "%%", "%")
+}
+
 func xmlEscape(s string) string {
 	var b bytes.Buffer
 	_ = xml.EscapeText(&b, []byte(s))
@@ -277,7 +437,7 @@ func xmlEscape(s string) string {
 }
 
 func systemdQuote(s string) string {
-	r := strings.NewReplacer(`\`, `\\`, `"`, `\"`)
+	r := strings.NewReplacer(`\`, `\\`, `"`, `\"`, `%`, `%%`)
 	return `"` + r.Replace(s) + `"`
 }
 
@@ -285,27 +445,28 @@ func systemdArg(s string) string {
 	if strings.ContainsAny(s, " \t\"'\\") {
 		return systemdQuote(s)
 	}
-	return s
+	return strings.ReplaceAll(s, `%`, `%%`)
 }
 
-func resolveServicePath(flagVal, unitPath, goos, goarch string, cfg *config.Config, exe string, lookPath func(string) (string, error), stat func(string) (os.FileInfo, error)) (string, error) {
+func resolveServicePath(flagVal, unitPath, goos, goarch string, cfg *config.Config, exe string, lookPath func(string) (string, error), stat func(string) (os.FileInfo, error)) (path string, kept bool, err error) {
 	if flagVal == "auto" {
-		return minimalServicePath(cfg, exe, goos, goarch, lookPath, stat), nil
+		return minimalServicePath(cfg, exe, goos, goarch, lookPath, stat), false, nil
 	}
 	if flagVal != "" {
 		if strings.ContainsAny(flagVal, "\r\n\x00") {
-			return "", fmt.Errorf("--path must not contain newlines or NUL bytes")
+			return "", false, fmt.Errorf("--path must not contain newlines or NUL bytes")
 		}
-		return flagVal, nil
+		return flagVal, false, nil
 	}
 	if existing, err := readServicePath(unitPath, goos); err == nil && existing != "" {
-		return existing, nil
+		return existing, true, nil
 	}
-	return minimalServicePath(cfg, exe, goos, goarch, lookPath, stat), nil
+	return minimalServicePath(cfg, exe, goos, goarch, lookPath, stat), false, nil
 }
 
 // checkServicePath inspects an installed service unit's PATH and warns if any
-// entry does not exist, is duplicated/unclean, or is not needed by packmule.
+// entry does not exist, is duplicated/unclean, is not needed by packmule, or if
+// a required tool directory is missing from PATH.
 func checkServicePath(unitPath, goos, goarch string, cfg *config.Config, exe string, lookPath func(string) (string, error), stat func(string) (os.FileInfo, error), add func(bool, string, ...any), warn func(string, ...any)) {
 	if _, err := stat(unitPath); err != nil {
 		return
@@ -319,11 +480,16 @@ func checkServicePath(unitPath, goos, goarch string, cfg *config.Config, exe str
 		warn("service PATH (%s): no PATH set. Run `packmule service install --path auto` to write a minimal PATH", unitPath)
 		return
 	}
+	reqDirs := requiredToolDirs(cfg, goos, goarch, lookPath, stat)
 	expected := map[string]bool{}
-	for _, d := range strings.Split(minimalServicePath(cfg, exe, goos, goarch, lookPath, stat), ":") {
-		if d != "" {
-			expected[filepath.Clean(d)] = true
-		}
+	if exe != "" {
+		expected[filepath.Clean(filepath.Dir(exe))] = true
+	}
+	if unitExe, uerr := readServiceExe(unitPath, goos); uerr == nil && unitExe != "" {
+		expected[filepath.Clean(filepath.Dir(unitExe))] = true
+	}
+	for _, d := range reqDirs {
+		expected[filepath.Clean(d)] = true
 	}
 	for _, d := range standardToolDirs(goos) {
 		expected[filepath.Clean(d)] = true
@@ -332,7 +498,7 @@ func checkServicePath(unitPath, goos, goarch string, cfg *config.Config, exe str
 		expected[filepath.Clean(d)] = true
 	}
 
-	var missing, unneeded, messy []string
+	var missing, missingRequired, unneeded, messy []string
 	seen := map[string]bool{}
 	for _, entry := range strings.Split(pathVal, ":") {
 		if entry == "" {
@@ -357,13 +523,34 @@ func checkServicePath(unitPath, goos, goarch string, cfg *config.Config, exe str
 			unneeded = append(unneeded, entry)
 		}
 	}
-	if len(missing) == 0 && len(unneeded) == 0 && len(messy) == 0 {
+	reqSeen := map[string]bool{}
+	checkReq := func(d string) {
+		clean := filepath.Clean(d)
+		if reqSeen[clean] || seen[clean] {
+			return
+		}
+		reqSeen[clean] = true
+		if info, serr := stat(clean); serr == nil && info.IsDir() {
+			missingRequired = append(missingRequired, clean)
+		}
+	}
+	for _, d := range reqDirs {
+		checkReq(d)
+	}
+	for _, d := range []string{"/usr/bin", "/bin"} {
+		checkReq(d)
+	}
+
+	if len(missing) == 0 && len(missingRequired) == 0 && len(unneeded) == 0 && len(messy) == 0 {
 		add(true, "service PATH (%s): minimal and valid", filepath.Base(unitPath))
 		return
 	}
 	var problems []string
 	if len(missing) > 0 {
-		problems = append(problems, "missing: "+summarizeList(missing, 4))
+		problems = append(problems, "does not exist: "+summarizeList(missing, 4))
+	}
+	if len(missingRequired) > 0 {
+		problems = append(problems, "missing required: "+summarizeList(missingRequired, 4))
 	}
 	if len(unneeded) > 0 {
 		problems = append(problems, "unneeded: "+summarizeList(unneeded, 4))
@@ -395,9 +582,15 @@ func bootoutLaunchd(ctx context.Context, stderr io.Writer, uid, unitPath string,
 	domain := "gui/" + uid
 	service := domain + "/" + launchdLabel
 	if _, err := run(ctx, "print", service); err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		return nil // not loaded
 	}
 	if _, err := run(ctx, "bootout", service); err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		_, _ = run(ctx, "bootout", domain, unitPath)
 	}
 	deadline := time.Now().Add(launchdBootoutTimeout)
@@ -405,6 +598,9 @@ func bootoutLaunchd(ctx context.Context, stderr io.Writer, uid, unitPath string,
 	notified := false
 	for {
 		if _, err := run(ctx, "print", service); err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
 			return nil
 		}
 		if time.Now().After(deadline) {
@@ -508,7 +704,7 @@ func (a *app) cmdService(ctx context.Context, args []string) (int, error) {
 			exe = rawExe
 		}
 		cfgPath, _ := filepath.Abs(a.configPath)
-		svcPath, err := resolveServicePath(*pathFlag, unitPath, runtime.GOOS, runtime.GOARCH, cfg, rawExe, exec.LookPath, os.Stat)
+		svcPath, keptExisting, err := resolveServicePath(*pathFlag, unitPath, runtime.GOOS, runtime.GOARCH, cfg, rawExe, exec.LookPath, os.Stat)
 		if err != nil {
 			return 2, err
 		}
@@ -553,6 +749,14 @@ func (a *app) cmdService(ctx context.Context, args []string) (int, error) {
 			}
 			fmt.Fprintf(a.stdout, "Installed and started %s.\nPATH: %s\nLogs: tail -f %s\n", unitPath, svcPath, logPath)
 		}
+		if keptExisting {
+			checkServicePath(unitPath, runtime.GOOS, runtime.GOARCH, cfg, rawExe, exec.LookPath, os.Stat,
+				func(bool, string, ...any) {},
+				func(format string, args ...any) {
+					fmt.Fprintf(a.stderr, "note: "+format+"\n", args...)
+				},
+			)
+		}
 		return 0, nil
 	case "uninstall":
 		if len(args) != 1 {
@@ -561,7 +765,9 @@ func (a *app) cmdService(ctx context.Context, args []string) (int, error) {
 		if runtime.GOOS == "linux" {
 			_ = exec.CommandContext(ctx, "systemctl", "--user", "disable", "--now", "packmule-agent.service").Run()
 		} else {
-			_ = bootoutLaunchd(ctx, a.stderr, strconv.Itoa(os.Getuid()), unitPath, execLaunchctl)
+			if err := bootoutLaunchd(ctx, a.stderr, strconv.Itoa(os.Getuid()), unitPath, execLaunchctl); err != nil {
+				return 1, err
+			}
 		}
 		if err := os.Remove(unitPath); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return 1, err

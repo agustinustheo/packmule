@@ -165,19 +165,30 @@ func TestCoordinatedReportSaysWhyMemoryMakesSlotsUnavailable(t *testing.T) {
 		t.Fatalf("after a start in this pass: want reason %q, got %q", want, r.Reason)
 	}
 
-	// The T480: a 6GiB ci VM and host.max_vm_memory 10GiB, while the base
-	// image VM is built. A leftover running base VM with no build lock must
-	// NOT count against max_vm_memory.
+	// The T480: a 6GiB ci VM and host.max_vm_memory 10GiB. A base VM that is
+	// still physically running (for example if cleanup failed or before cleanup
+	// runs) still counts against max_vm_memory so the host is not overcommitted.
 	cs.pool.Memory = 6 * config.GiB
 	m.Cfg.Host.MaxVMMemory = 10 * config.GiB
 	mem = m.newMemBudget(hostload.Load{MemAvailable: int64(64 * config.GiB)}, true,
 		[]lima.Instance{{Name: "packmule-ci-base", Status: lima.StatusRunning, Memory: int64(6 * config.GiB)}})
+	m.mu.Lock()
+	m.mem = mem
+	m.mu.Unlock()
+	r, _ = m.buildPoolReport(cs, false)
+	want = "not enough memory for another 6GiB VM: host.max_vm_memory 10GiB, packmule VMs have 6GiB; the base image VM of pool ci runs"
+	if r.Reason != want {
+		t.Fatalf("a running base VM must count and explain why: want reason %q, got %q", want, r.Reason)
+	}
+	// A stopped base VM does not count against max_vm_memory.
+	mem = m.newMemBudget(hostload.Load{MemAvailable: int64(64 * config.GiB)}, true,
+		[]lima.Instance{{Name: "packmule-ci-base", Status: lima.StatusStopped, Memory: int64(6 * config.GiB)}})
 	if mem.taken != 0 || mem.left != int64(10*config.GiB) {
-		t.Fatalf("leftover base VM with no active build must not count against max_vm_memory: %+v", mem)
+		t.Fatalf("stopped base VM must not count against max_vm_memory: %+v", mem)
 	}
 	// When a build IS actively in progress (holding BaseBuildLock / StartLock),
-	// the running base VM counts against max_vm_memory.
-	lock, ok, err := m.Store.TryLock(lima.StartLock("packmule-ci-base"))
+	// the running base VM reports that the base image is being built.
+	lock, ok, err := m.Store.TryLock(BaseBuildLock("ci"))
 	if err != nil || !ok {
 		t.Fatal(err)
 	}
@@ -313,23 +324,18 @@ func TestBaseBuildCoversOneCreateOnly(t *testing.T) {
 	if running != 0 || starting != int64(8*config.GiB) {
 		t.Fatalf("a vz base VM leaves its creates counted: running %d, starting %d", running, starting)
 	}
-	// With no create and no build lock (leftover base VM after agent restart or
-	// SIGKILL), it must NOT count against max_vm_memory.
+	// While a running base VM has not yet been stopped (for example if cleanup
+	// failed or before cleanup runs), it still counts so max_vm_memory is never
+	// exceeded; once stopped, it counts as 0.
 	m.inflight = map[string]string{}
 	running, starting, _ = m.vmMemory([]lima.Instance{base})
-	if running != 0 || starting != 0 {
-		t.Fatalf("leftover base VM with no active build must not count: running %d, starting %d", running, starting)
-	}
-	// While another process actively builds the base (holding BaseBuildLock),
-	// it DOES count as running.
-	lock, ok, err := m.Store.TryLock(BaseBuildLock("build"))
-	if err != nil || !ok {
-		t.Fatal(err)
-	}
-	defer lock.Release()
-	running, starting, _ = m.vmMemory([]lima.Instance{base})
 	if running != int64(4*config.GiB) || starting != 0 {
-		t.Fatalf("actively building cross-process vz base VM must count as running: running %d, starting %d", running, starting)
+		t.Fatalf("a running vz base VM with no create counts as running until stopped: running %d, starting %d", running, starting)
+	}
+	base.Status = lima.StatusStopped
+	running, starting, _ = m.vmMemory([]lima.Instance{base})
+	if running != 0 || starting != 0 {
+		t.Fatalf("stopped base VM must not count: running %d, starting %d", running, starting)
 	}
 }
 

@@ -66,13 +66,6 @@ func (m *Manager) vmMemory(insts []lima.Instance) (running, starting, unused int
 				used = rss(in.DriverPID)
 			}
 			if pool, ok := baseNamePool(in.Name); ok {
-				// A base VM counts against max_vm_memory only while a build of
-				// that base is actively in progress; a leftover base VM from an
-				// earlier agent crash or restart must never block new VMs.
-				building := a == "create" || m.baseBuilding(&in) || hasInflightPoolCreate(inflight, pool)
-				if !building {
-					continue
-				}
 				if used <= 0 && a == "create" {
 					// A base built in the background while old VMs serve
 					// (vz): its memory is unknown, so it counts as starting,
@@ -113,8 +106,8 @@ func (m *Manager) vmMemory(insts []lima.Instance) (running, starting, unused int
 		}
 		starting += m.poolMemory(name)
 	}
-	// A base VM being built by another packmule process (holding a build lock)
-	// with no local create still holds its memory while that build runs.
+	// A base VM with no create left, if cleanup could not stop it or while
+	// inspected before cleanup runs, still holds its memory in RAM.
 	for _, mem := range baseUnknown {
 		running += mem
 	}
@@ -175,15 +168,6 @@ func (m *Manager) newMemBudget(load hostload.Load, loadOK bool, insts []lima.Ins
 		}
 	}
 	if b.limited {
-		m.mu.Lock()
-		inflight := make(map[string]string, len(m.inflight)+len(m.listedInflight))
-		for k, v := range m.listedInflight {
-			inflight[k] = v
-		}
-		for k, v := range m.inflight {
-			inflight[k] = v
-		}
-		m.mu.Unlock()
 		for _, in := range insts {
 			pool, ok := baseNamePool(in.Name)
 			if !ok {
@@ -192,7 +176,7 @@ func (m *Manager) newMemBudget(load hostload.Load, loadOK bool, insts []lima.Ins
 			switch {
 			case m.baseBuilding(&in):
 				b.bases = append(b.bases, fmt.Sprintf("the base image of pool %s is being built", pool))
-			case (in.Status == lima.StatusRunning || in.DriverPID > 0) && (inflight[in.Name] == "create" || hasInflightPoolCreate(inflight, pool)):
+			case in.Status == lima.StatusRunning || in.DriverPID > 0:
 				b.bases = append(b.bases, fmt.Sprintf("the base image VM of pool %s runs", pool))
 			}
 		}

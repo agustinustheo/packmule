@@ -44,21 +44,24 @@ type fakeVM struct {
 	scripts     bool
 	jobs        int
 	// mute makes the guest not answer, as during a boot.
-	mute         bool
+	mute bool
+	// unready makes guest status report ready=0, as during provisioning.
+	unready      bool
 	disk         lima.DiskState
 	balloon      bool
 	guestBalloon bool
 }
 
 type fakeLima struct {
-	mu        sync.Mutex
-	vms       map[string]*fakeVM
-	disks     map[string]*lima.Disk
-	calls     []string
-	failStart map[string]bool
-	failSlot  bool
-	diskErr   error
-	diskCalls int
+	mu         sync.Mutex
+	vms        map[string]*fakeVM
+	disks      map[string]*lima.Disk
+	calls      []string
+	failStart  map[string]bool
+	failDelete map[string]bool
+	failSlot   bool
+	diskErr    error
+	diskCalls  int
 	// closedPorts holds the forwarded ports that refuse connections.
 	closedPorts map[string]bool
 	// bootFail makes the start of a VM fail as a guest that stops in the
@@ -67,7 +70,14 @@ type fakeLima struct {
 }
 
 func newFakeLima() *fakeLima {
-	return &fakeLima{vms: map[string]*fakeVM{}, disks: map[string]*lima.Disk{}, failStart: map[string]bool{}, closedPorts: map[string]bool{}, bootFail: map[string]bool{}}
+	return &fakeLima{
+		vms:         map[string]*fakeVM{},
+		disks:       map[string]*lima.Disk{},
+		failStart:   map[string]bool{},
+		failDelete:  map[string]bool{},
+		closedPorts: map[string]bool{},
+		bootFail:    map[string]bool{},
+	}
 }
 
 func (f *fakeLima) dialPort(ctx context.Context, addr string) error {
@@ -189,6 +199,12 @@ func (f *fakeLima) Delete(ctx context.Context, name string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.record("delete " + name)
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if f.failDelete[name] {
+		return fmt.Errorf("cannot delete %s", name)
+	}
 	if vm, ok := f.vms[name]; ok {
 		if diskName := vm.inst.Params()[vmspec.ParamCacheDisk]; diskName != "" {
 			if d, ok := f.disks[diskName]; ok && d.Instance == name {
@@ -353,7 +369,7 @@ func (f *fakeLima) Shell(ctx context.Context, name string, stdin io.Reader, args
 		return []byte("configured\n"), nil
 	case cmd == "sudo "+guest.GuestPath+" status":
 		var b strings.Builder
-		fmt.Fprintf(&b, "kind=%s slots=%d paused=%s ready=1 runner_version=2.330.0 version=%s settings=%s balloon=%s\n", vm.kind, vm.nslots, b01(vm.paused), guest.Version, vm.settings, b01(vm.guestBalloon))
+		fmt.Fprintf(&b, "kind=%s slots=%d paused=%s ready=%s runner_version=2.330.0 version=%s settings=%s balloon=%s\n", vm.kind, vm.nslots, b01(vm.paused), b01(!vm.unready), guest.Version, vm.settings, b01(vm.guestBalloon))
 		if vm.kind == "buildbox" {
 			fmt.Fprintf(&b, "jobs=%d\n", vm.jobs)
 		} else {
@@ -1731,13 +1747,7 @@ pools:
 	m.mu.Unlock()
 }
 
-// Reproduces Bug 1 (mbp-max v0.7.0 rollout): an agent restart, SIGKILL, or host
-// reboot during a base build leaves packmule-ci-base running or half-provisioned
-// without its .ok marker. Status must never call it ready, max_vm_memory must
-// not count it while no build runs, and the next Pass must clean it up and
-// rebuild so the pool starts its VM.
-func TestLeftoverBaseVMRecoveredOnAgentRestart(t *testing.T) {
-	m, fl, _, logs := newManager(t, `
+const mbpMaxTwoPoolYAML = `
 host:
   name: mbp-max
   max_vm_memory: 22GiB
@@ -1752,9 +1762,14 @@ pools:
     vms: {min: 1, max: 1}
     memory: 10GiB
     runner: {repo: acme/app}
-`)
-	// First bring up build-1 (12GiB) and ci-1 (10GiB), then simulate ci base
-	// left Running without its .ok marker and no ci-1 (agent restarted mid-build).
+`
+
+// Reproduces Bug 1 on mbp-max: an agent restart during a base build leaves
+// packmule-ci-base Running without its .ok marker. Status and doctor must flag
+// it (never calling it ready), and the next Pass must delete it, rebuild it,
+// and start packmule-ci-1 within max_vm_memory in the same pass.
+func TestLeftoverRunningBaseVMRecoveredOnAgentRestart(t *testing.T) {
+	m, fl, _, logs := newManager(t, mbpMaxTwoPoolYAML)
 	pass(t, m)
 	ciPool, _ := m.Cfg.Pool("ci")
 	_, ciSpec, err := vmspec.Base(m.Cfg, ciPool)
@@ -1767,7 +1782,6 @@ pools:
 	fl.vms["packmule-ci-base"].inst.VMType = "vz"
 	_ = os.Remove(m.baseMarker("ci", ciSpec))
 
-	// Status must NOT mark the unfinished base as ready and must list it as leftover.
 	rep, err := m.Status(context.Background())
 	if err != nil {
 		t.Fatal(err)
@@ -1778,12 +1792,17 @@ pools:
 	if len(rep.LeftoverBases) != 1 || rep.LeftoverBases[0].VM != "packmule-ci-base" {
 		t.Fatalf("expected leftover base in report, got %+v", rep.LeftoverBases)
 	}
-	// Memory budget must count only build-1 (12GiB), NOT leftover packmule-ci-base.
-	if rep.Memory.VMs != int64(12*config.GiB) {
-		t.Fatalf("leftover base must not count against VM memory: got %s, want 12GiB", config.Size(rep.Memory.VMs))
+	insts, _ := fl.List(context.Background())
+	if got := CheckLeftoverBases(m.Cfg, m.Store, insts); len(got) != 1 || got[0].VM != "packmule-ci-base" {
+		t.Fatalf("CheckLeftoverBases = %+v, want packmule-ci-base", got)
+	}
+	// While still physically running before cleanup, status reports real RAM usage.
+	if rep.Memory.VMs != int64(22*config.GiB) {
+		t.Fatalf("status Memory.VMs while base still runs = %s, want 22GiB", config.Size(rep.Memory.VMs))
 	}
 
-	// Next Pass cleans up the leftover base, rebuilds it, and starts packmule-ci-1.
+	// Next Pass cleans up the leftover base before memory budgeting, rebuilds it,
+	// and starts packmule-ci-1 within max_vm_memory (22GiB).
 	fl.calls = nil
 	pass(t, m)
 	if fl.vms["packmule-ci-1"] == nil || fl.vms["packmule-ci-1"].inst.Status != lima.StatusRunning {
@@ -1792,12 +1811,22 @@ pools:
 	if fl.vms["packmule-ci-base"].inst.Status != lima.StatusStopped {
 		t.Fatalf("rebuilt base must be stopped, got %s", fl.vms["packmule-ci-base"].inst.Status)
 	}
+}
 
-	// Host reboot mid-build: Stopped base without .ok marker must not be marked
-	// ready and must be deleted on the next Pass.
+// Host reboot mid-build: a Stopped base VM without its .ok marker must not be
+// marked ready and must be deleted on the next Pass.
+func TestLeftoverStoppedBaseVMDeletedAfterReboot(t *testing.T) {
+	m, fl, _, _ := newManager(t, mbpMaxTwoPoolYAML)
+	pass(t, m)
+	ciPool, _ := m.Cfg.Pool("ci")
+	_, ciSpec, err := vmspec.Base(m.Cfg, ciPool)
+	if err != nil {
+		t.Fatal(err)
+	}
 	fl.vms["packmule-ci-base"].inst.Status = lima.StatusStopped
 	_ = os.Remove(m.baseMarker("ci", ciSpec))
-	rep, err = m.Status(context.Background())
+
+	rep, err := m.Status(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1809,15 +1838,16 @@ pools:
 	if !strings.Contains(strings.Join(fl.calls, "|"), "delete packmule-ci-base") {
 		t.Fatalf("Pass must delete stopped incomplete base VM, calls=%v", fl.calls)
 	}
+}
 
-	// Valid ready base somehow left Running (marker intact): Status flags it and
-	// Pass stops it without deleting it.
-	pass(t, m) // ensures marker + base exist
-	// Recreate stopped base + marker cleanly:
-	delete(fl.vms, "packmule-ci-1")
+// A valid ready base VM left Running (marker intact) is flagged by Status and
+// stopped—not deleted—on the next Pass.
+func TestLeftoverValidRunningBaseVMStoppedNotDeleted(t *testing.T) {
+	m, fl, _, _ := newManager(t, mbpMaxTwoPoolYAML)
 	pass(t, m)
 	fl.vms["packmule-ci-base"].inst.Status = lima.StatusRunning
-	rep, err = m.Status(context.Background())
+
+	rep, err := m.Status(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1829,11 +1859,39 @@ pools:
 	if !strings.Contains(strings.Join(fl.calls, "|"), "stop packmule-ci-base") || strings.Contains(strings.Join(fl.calls, "|"), "delete packmule-ci-base") {
 		t.Fatalf("running valid base should be stopped (not deleted), calls=%v", fl.calls)
 	}
+}
 
-	// Clean SIGTERM / context cancellation during ensureBase deletes the aborted
-	// base VM using a fresh context and does NOT set the 10-minute backoff.
-	delete(fl.vms, "packmule-ci-base")
+// If leftover base cleanup fails and the base VM stays Running in RAM,
+// max_vm_memory must still count it so the host is never overcommitted.
+func TestLeftoverBaseCleanupFailureStillProtectsMaxVMMemory(t *testing.T) {
+	m, fl, _, logs := newManager(t, mbpMaxTwoPoolYAML)
+	pass(t, m)
+	ciPool, _ := m.Cfg.Pool("ci")
+	_, ciSpec, _ := vmspec.Base(m.Cfg, ciPool)
+	delete(fl.vms, "packmule-ci-1")
+	fl.vms["packmule-ci-base"].inst.Status = lima.StatusRunning
+	fl.vms["packmule-ci-base"].inst.Memory = int64(10 * config.GiB)
+	fl.vms["packmule-ci-base"].inst.VMType = "vz"
 	_ = os.Remove(m.baseMarker("ci", ciSpec))
+	fl.failDelete["packmule-ci-base"] = true
+
+	pass(t, m)
+	if fl.vms["packmule-ci-1"] != nil {
+		t.Fatalf("ci-1 must not start while 10GiB leftover base failed cleanup and still consumes max_vm_memory\n%s", logs)
+	}
+	if !strings.Contains(logs.String(), "cannot delete leftover base image VM") {
+		t.Fatalf("expected cleanup failure log, got:\n%s", logs)
+	}
+}
+
+// Clean SIGTERM / context cancellation during ensureBase or VM create deletes
+// the aborted VM using a fresh context and does NOT set failure backoff.
+func TestCancelledBaseBuildAndVMCreateCleanUpWithoutBackoff(t *testing.T) {
+	m, fl, _, _ := newManager(t, mbpMaxTwoPoolYAML)
+	ciPool, _ := m.Cfg.Pool("ci")
+	_, ciSpec, _ := vmspec.Base(m.Cfg, ciPool)
+
+	// Cancelled ensureBase deletes half-provisioned base with a fresh context.
 	ctx, cancel := context.WithCancel(context.Background())
 	fl.failStart["packmule-ci-base"] = true
 	cancel()
@@ -1846,5 +1904,127 @@ pools:
 	}
 	if m.baseInBackoff("ci") {
 		t.Fatal("cancelled ensureBase must not trigger 10-minute failure backoff")
+	}
+
+	// Build a valid base first, then cancel VM create during startVM.
+	if err := m.ensureBase(context.Background(), ciPool); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(m.baseMarker("ci", ciSpec)); err != nil {
+		t.Fatalf("expected base marker after clean build: %v", err)
+	}
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	fl.failStart["packmule-ci-1"] = true
+	cancel2()
+	if err := m.create(ctx2, ciPool, 1, hostload.Verdict{Allow: true}); err == nil {
+		t.Fatal("cancelled create should return error")
+	}
+	delete(fl.failStart, "packmule-ci-1")
+	if fl.vms["packmule-ci-1"] != nil {
+		t.Fatalf("cancelled create must delete aborted VM with fresh context, still present: %+v", fl.vms["packmule-ci-1"])
+	}
+	if m.vmCreateInBackoff("packmule-ci-1") {
+		t.Fatal("cancelled create must not trigger VM create failure backoff")
+	}
+}
+
+// Concurrent Store.Locked(BaseBuildLock) probes from Status or Pass must not
+// cause ensureBase to fail spuriously with "already being built".
+func TestEnsureBaseRetriesBaseBuildLockDuringStatusProbe(t *testing.T) {
+	m, _, _, _ := newManager(t, mbpMaxTwoPoolYAML)
+	ciPool, _ := m.Cfg.Pool("ci")
+
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				_, _ = m.Store.Locked(BaseBuildLock("ci"))
+			}
+		}
+	}()
+	defer func() {
+		close(stop)
+		<-done
+	}()
+
+	for i := 0; i < 10; i++ {
+		if err := m.ensureBase(context.Background(), ciPool); err != nil {
+			t.Fatalf("ensureBase failed under concurrent Locked probe (iter %d): %v", i, err)
+		}
+	}
+}
+
+// A leftover -base VM from a removed pool is listed in Report.Strays.
+func TestStrayBaseVMReportedInStatus(t *testing.T) {
+	m, fl, _, _ := newManager(t, mbpMaxTwoPoolYAML)
+	fl.vms["packmule-retired-base"] = &fakeVM{
+		inst: lima.Instance{Name: "packmule-retired-base", Status: lima.StatusStopped},
+	}
+	rep, err := m.Status(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(strings.Join(rep.Strays, ","), "packmule-retired-base") {
+		t.Fatalf("expected stray base VM in Report.Strays, got %+v", rep.Strays)
+	}
+}
+
+// observe marks a VM holding another process's StartLock as InFlight only when
+// mutating (not in read-only Status), and tracks UnreadyFor so a VM stuck
+// unready past lima.start_timeout is stopped instead of wedging forever.
+func TestObserveStartLockAndUnreadyGraceTimeout(t *testing.T) {
+	m, fl, _, _ := newManager(t, `
+host:
+  name: test
+lima:
+  start_timeout: 5m
+pools:
+  - name: build
+    kind: buildbox
+    vms: {min: 1, max: 1}
+    buildbox: {port: 2222}
+`)
+	now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+	m.Now = func() time.Time { return now }
+	pass(t, m)
+
+	// Cross-process StartLock sets InFlight on mutate=true, not on mutate=false.
+	slock, ok, err := m.Store.TryLock(lima.StartLock("packmule-build-1"))
+	if err != nil || !ok {
+		t.Fatalf("acquire StartLock: ok=%v err=%v", ok, err)
+	}
+	pool := &m.Cfg.Pools[0]
+	_, spec, _ := vmspec.Base(m.Cfg, pool)
+	insts, _ := fl.List(context.Background())
+	roViews := m.observe(context.Background(), pool, insts, spec, hostload.Verdict{Allow: true}, false)
+	if len(roViews) != 1 || roViews[0].InFlight {
+		t.Fatalf("read-only observe must not set InFlight from StartLock: %+v", roViews)
+	}
+	mutViews := m.observe(context.Background(), pool, insts, spec, hostload.Verdict{Allow: true}, true)
+	if len(mutViews) != 1 || !mutViews[0].InFlight {
+		t.Fatalf("mutating observe must set InFlight from StartLock: %+v", mutViews)
+	}
+	slock.Release()
+
+	// Make packmule-build-1 report ready=0. Within start_timeout (5m), Pass must
+	// not stop it; past 5m, Pass stops it so the pool can recover.
+	fl.vms["packmule-build-1"].unready = true
+	pass(t, m) // records unreadyAt = now
+	now = now.Add(4 * time.Minute)
+	fl.calls = nil
+	pass(t, m)
+	if fl.vms["packmule-build-1"].inst.Status != lima.StatusRunning {
+		t.Fatalf("unready VM within grace must stay running, calls=%v", fl.calls)
+	}
+	now = now.Add(2 * time.Minute) // total 6m > 5m start_timeout
+	fl.calls = nil
+	pass(t, m)
+	if !strings.Contains(strings.Join(fl.calls, "|"), "stop packmule-build-1") {
+		t.Fatalf("unready VM past start_timeout must be stopped, calls=%v", fl.calls)
 	}
 }
