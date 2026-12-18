@@ -37,7 +37,7 @@ step: 1
 
   If Docker or `firewalld` is also installed on the host, make sure forwarding on `incusbr0` is allowed.
 
-- **macOS (Lima):** [Lima](https://lima-vm.io/docs/installation/) 2.0+ (`brew install lima`). Lima is the only macOS backend. Lima also works as a secondary backend on Linux (`packmule init --backend lima`), though it copies full disks on clone and runs a host agent and SSH forwarder per VM.
+- **macOS (Lima):** [Lima](https://lima-vm.io/docs/installation/) 2.0+ (`brew install lima`). Lima is the only macOS backend. Lima also works as a secondary backend on Linux (`packmule init --backend lima`), though it copies full disks on clone and runs a host agent and SSH forwarder per VM. See [Benchmarks](benchmarks.md) for Linux and macOS measurements.
 - **Linux with Lima:** QEMU (`sudo apt install qemu-system-x86 ovmf`, or arm64) and `/dev/kvm` (`sudo usermod -aG kvm $USER`).
 - `git`, `ssh`, `ssh-keygen`
 - Go 1.27.5+ (only for `go install` or source builds)
@@ -47,13 +47,13 @@ step: 1
 
 ```sh
 # With Go (add $(go env GOPATH)/bin to PATH)
-go install github.com/agustinustheo/packmule/cmd/packmule@v0.8.0
+go install github.com/agustinustheo/packmule/cmd/packmule@v0.8.1
 
 # Or from a checkout (install shellcheck for `make lint`)
 make build && export PATH="$PWD/bin:$PATH"
 ```
 
-Prebuilt macOS/Linux (`amd64`/`arm64`) binaries and `checksums.txt` are on the [v0.8.0 release](https://github.com/agustinustheo/packmule/releases/tag/v0.8.0). Verify with `packmule version`.
+Prebuilt macOS/Linux (`amd64`/`arm64`) binaries and `checksums.txt` are on the [v0.8.1 release](https://github.com/agustinustheo/packmule/releases/tag/v0.8.1). Verify with `packmule version`.
 
 ## Upgrade
 

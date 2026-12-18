@@ -1,18 +1,18 @@
 ---
 title: packmule documentation
-range: v0.8.0
+range: v0.8.0-v0.8.1
 ---
 
 # packmule documentation
 
-> Covers packmule **v0.8.0**.
+> Covers packmule **v0.8.0** through **v0.8.1** (this page describes v0.8.1).
 
 packmule turns spare Macs and Linux hosts into VM pools using [Incus](https://linuxcontainers.org/incus/) on Linux and [Lima](https://lima-vm.io) on macOS (Lima also works as a secondary backend on Linux):
 
 - **GitHub Actions runners:** single-use JIT runners that scale with queued jobs.
 - **Build boxes:** `packmule run -- CMD` runs a command on a Git snapshot in a VM.
 
-New work pauses when the host is busy.
+New work pauses when the host is busy. See [Benchmarks](benchmarks.md) for Incus and Lima measurements on Linux and macOS.
 
 > **Trusted code only.** VMs mount no host files and block LAN traffic, but still run code on your hardware. Use only for trusted people and private repos ([Security](security.md)).
 
