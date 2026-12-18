@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/agustinustheo/packmule/internal/diskio"
+	"github.com/agustinustheo/packmule/internal/vm"
 )
 
 // ErrNoQMP means the VM has no QEMU monitor: it runs on vz or krunkit, which
@@ -18,12 +19,7 @@ var ErrNoQMP = errors.New("disk caps need QEMU VMs (lima.vm_type: qemu); this VM
 var ErrNoQEMUProcess = errors.New("the VM has no QEMU process yet")
 
 // DiskState is the disk limits a running VM has now.
-type DiskState struct {
-	// QEMU is false for VMs without a QEMU monitor.
-	QEMU     bool          `json:"qemu"`
-	Limits   diskio.Limits `json:"limits"`
-	Priority string        `json:"priority"`
-}
+type DiskState = vm.DiskState
 
 // SetDiskIO gives a running VM's disks the limits and its QEMU process the
 // disk priority. It changes only what differs and returns what it changed.

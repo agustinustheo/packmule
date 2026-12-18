@@ -13,7 +13,7 @@ import (
 	"github.com/agustinustheo/packmule/internal/github"
 	"github.com/agustinustheo/packmule/internal/guest"
 	"github.com/agustinustheo/packmule/internal/hostload"
-	"github.com/agustinustheo/packmule/internal/lima"
+	"github.com/agustinustheo/packmule/internal/vm"
 	"github.com/agustinustheo/packmule/internal/vmspec"
 )
 
@@ -163,7 +163,7 @@ func (m *Manager) HeartbeatOnly(ctx context.Context) bool {
 	return false
 }
 
-func (m *Manager) passCoordinatedPools(ctx context.Context, inputs []coordPoolInput, insts []lima.Instance, verdict hostload.Verdict, res *PassResult) {
+func (m *Manager) passCoordinatedPools(ctx context.Context, inputs []coordPoolInput, insts []vm.Instance, verdict hostload.Verdict, res *PassResult) {
 	states := make([]*coordPoolState, 0, len(inputs))
 	byPool := map[string]*coordPoolState{}
 
@@ -338,7 +338,7 @@ func (m *Manager) reconcileLocalReservations(ctx context.Context, cs *coordPoolS
 		m.mu.Unlock()
 
 		v, ok := byVM[vmName]
-		if !ok || v.Status != lima.StatusRunning {
+		if !ok || v.Status != vm.StatusRunning {
 			m.failOrCompleteReservation(lr, "assigned VM is no longer running")
 			continue
 		}
@@ -485,36 +485,36 @@ func (m *Manager) buildPoolReport(cs *coordPoolState, includeUpdates bool) (coor
 	brokenVMs := 0
 	stoppedVMs := 0
 
-	for _, vm := range cs.views {
+	for _, v := range cs.views {
 		switch {
-		case vm.Status == lima.StatusBroken && (!vm.InFlight || vm.Leaving):
+		case v.Status == vm.StatusBroken && (!v.InFlight || v.Leaving):
 			// Also while its stop or delete runs: it takes no jobs. A VM
 			// that still boots shows as Broken too; it counts below.
 			unavailableSlots += limit
 			brokenVMs++
-		case vm.InFlight:
+		case v.InFlight:
 			inFlightVMs++
 			existingUsableVMs++
-		case vm.Status == lima.StatusRunning:
+		case v.Status == vm.StatusRunning:
 			runningVMs++
 			existingUsableVMs++
-			if vm.Guest == nil {
+			if v.Guest == nil {
 				// The coordinator already holds the slots bound to a
 				// reservation.
 				for slot := 1; slot <= limit; slot++ {
-					if !boundSlot[slotKey(vm.Name, slot)] {
+					if !boundSlot[slotKey(v.Name, slot)] {
 						unavailableSlots++
 					}
 				}
 				continue
 			}
-			if !vm.Guest.Ready {
+			if !v.Guest.Ready {
 				inFlightVMs++
 				continue
 			}
 			for slot := 1; slot <= pool.Slots; slot++ {
-				s, _ := vm.Guest.Slot(slot)
-				bound := boundSlot[slotKey(vm.Name, slot)]
+				s, _ := v.Guest.Slot(slot)
+				bound := boundSlot[slotKey(v.Name, slot)]
 				if slot > limit {
 					// Above slots_when_active, a job that still runs
 					// finishes outside the reported slots. A reservation
@@ -523,16 +523,16 @@ func (m *Manager) buildPoolReport(cs *coordPoolState, includeUpdates bool) (coor
 					continue
 				}
 				switch {
-				case s.Worker || runningSlot[slotKey(vm.Name, slot)]:
+				case s.Worker || runningSlot[slotKey(v.Name, slot)]:
 					busySlots++
 				case bound:
 					// Accounted in coordinator InFlightReservations.
 				case s.Listener:
 					// Unowned listener occupies the slot until cleaned up.
 					busySlots++
-				case vm.Outdated:
+				case v.Outdated:
 					unavailableSlots++
-				case m.inBackoff(vm.Name, slot):
+				case m.inBackoff(v.Name, slot):
 					unavailableSlots++
 				case recycleVM && s.Used:
 					// Needs VM recycle; available as cold capacity, not warm-idle.
@@ -541,7 +541,7 @@ func (m *Manager) buildPoolReport(cs *coordPoolState, includeUpdates bool) (coor
 				}
 			}
 		default:
-			if !vm.Outdated {
+			if !v.Outdated {
 				existingUsableVMs++
 				stoppedVMs++
 			}
@@ -700,7 +700,7 @@ func (m *Manager) teardownIdleSlot(ctx context.Context, scope string, views []VM
 		m.Log.Printf("%s: slot %d: cannot delete runner %d for %s (may have taken a job): %v", vmName, slotNum, runnerID, what, err)
 		return false
 	}
-	if _, err := m.Lima.Shell(ctx, vmName, nil, "sudo", guest.GuestPath, "slot-stop", strconv.Itoa(slotNum)); err != nil {
+	if _, err := m.VM.Shell(ctx, vmName, nil, "sudo", guest.GuestPath, "slot-stop", strconv.Itoa(slotNum)); err != nil {
 		m.Log.Printf("%s: slot %d: cannot stop %s runner: %v", vmName, slotNum, what, err)
 		return false
 	}
@@ -729,7 +729,7 @@ func (m *Manager) cleanupOrphanedCoordinatedListeners(ctx context.Context, state
 	for _, cs := range states {
 		scope := cs.pool.Runner.Scope()
 		for _, v := range cs.views {
-			if v.InFlight || v.Status != lima.StatusRunning || v.Guest == nil {
+			if v.InFlight || v.Status != vm.StatusRunning || v.Guest == nil {
 				continue
 			}
 			for _, s := range v.Guest.SlotStates {
@@ -764,10 +764,10 @@ func (m *Manager) processPoolCancellations(ctx context.Context, cs *coordPoolSta
 			continue
 		}
 		v, ok := byVM[vmName]
-		if ok && (v.InFlight || (v.Status == lima.StatusRunning && v.Guest == nil)) {
+		if ok && (v.InFlight || (v.Status == vm.StatusRunning && v.Guest == nil)) {
 			continue // No observation yet. A worker could still be running.
 		}
-		if !ok || v.Status != lima.StatusRunning {
+		if !ok || v.Status != vm.StatusRunning {
 			m.deleteRunnerBestEffort(ctx, scope, runnerID)
 			m.setReservationState(lr, coordinator.UpdateCleaned, "")
 			continue
@@ -814,7 +814,7 @@ func (m *Manager) validatePendingReservations(cs *coordPoolState, verdict hostlo
 			if v.Leaving {
 				continue
 			}
-			if v.InFlight || (v.Status == lima.StatusRunning && (v.Guest == nil || !v.Guest.Ready || hasOpenSlot(v.Guest, limit))) {
+			if v.InFlight || (v.Status == vm.StatusRunning && (v.Guest == nil || !v.Guest.Ready || hasOpenSlot(v.Guest, limit))) {
 				noMem = ""
 			}
 		}
@@ -927,23 +927,23 @@ func (m *Manager) provisionPendingReservations(ctx context.Context, cs *coordPoo
 	var free []SlotRef
 	clean := map[SlotRef]bool{}
 	slotSoon := false
-	for _, vm := range cs.views {
-		if vm.InFlight || vm.Status != lima.StatusRunning || vm.Outdated || acted[vm.Name] || vm.Guest == nil || !vm.Guest.Ready {
+	for _, v := range cs.views {
+		if v.InFlight || v.Status != vm.StatusRunning || v.Outdated || acted[v.Name] || v.Guest == nil || !v.Guest.Ready {
 			continue
 		}
 		for slot := 1; slot <= activeSlots(&cs.pool, verdict); slot++ {
-			s, _ := vm.Guest.Slot(slot)
+			s, _ := v.Guest.Slot(slot)
 			if s.Listener || s.Worker {
 				continue
 			}
 			if recycleVM && s.Used {
 				continue
 			}
-			if m.inBackoff(vm.Name, slot) || boundSlots[slotKey(vm.Name, slot)] {
+			if m.inBackoff(v.Name, slot) || boundSlots[slotKey(v.Name, slot)] {
 				continue
 			}
 			m.mu.Lock()
-			cleaning := m.cleaning[vm.Name] == slot || s.Locked
+			cleaning := m.cleaning[v.Name] == slot || s.Locked
 			m.mu.Unlock()
 			if cleaning {
 				// slot-start would wait for the clean inside this pass, and
@@ -952,16 +952,16 @@ func (m *Manager) provisionPendingReservations(ctx context.Context, cs *coordPoo
 				slotSoon = true
 				continue
 			}
-			free = append(free, SlotRef{VM: vm.Name, Slot: slot})
-			clean[SlotRef{VM: vm.Name, Slot: slot}] = s.Clean
+			free = append(free, SlotRef{VM: v.Name, Slot: slot})
+			clean[SlotRef{VM: v.Name, Slot: slot}] = s.Clean
 		}
 	}
 	// A cleaned slot starts its runner at once; another one is wiped first.
 	sort.SliceStable(free, func(i, j int) bool { return clean[free[i]] && !clean[free[j]] })
 
 	scalingInFlight := slotSoon || len(plan.Start)+len(plan.Create)+len(plan.Recycle) > 0
-	for _, vm := range cs.views {
-		if vm.InFlight || (vm.Status == lima.StatusRunning && vm.Guest != nil && !vm.Guest.Ready) {
+	for _, v := range cs.views {
+		if v.InFlight || (v.Status == vm.StatusRunning && v.Guest != nil && !v.Guest.Ready) {
 			scalingInFlight = true
 		}
 	}
@@ -1025,25 +1025,25 @@ func (m *Manager) cleanSlots(ctx context.Context, cs *coordPoolState, acted map[
 		return
 	}
 	bound := m.boundSlots(cs.pool.Name)
-	for _, vm := range cs.views {
+	for _, v := range cs.views {
 		// A guest of another version may not know slot-clean; the agent
 		// installs the scripts of this version first.
-		if vm.InFlight || vm.Status != lima.StatusRunning || vm.Outdated || acted[vm.Name] || vm.Guest == nil || !vm.Guest.Ready || vm.Guest.Version != guest.Version {
+		if v.InFlight || v.Status != vm.StatusRunning || v.Outdated || acted[v.Name] || v.Guest == nil || !v.Guest.Ready || v.Guest.Version != guest.Version {
 			continue
 		}
 		var dirty []int
-		for _, s := range vm.Guest.SlotStates {
-			if s.Number <= activeSlots(&cs.pool, cs.verdict) && !s.Listener && !s.Worker && !s.Clean && !s.Locked && !bound[slotKey(vm.Name, s.Number)] && !m.inBackoff(vm.Name, s.Number) {
+		for _, s := range v.Guest.SlotStates {
+			if s.Number <= activeSlots(&cs.pool, cs.verdict) && !s.Listener && !s.Worker && !s.Clean && !s.Locked && !bound[slotKey(v.Name, s.Number)] && !m.inBackoff(v.Name, s.Number) {
 				dirty = append(dirty, s.Number)
 			}
 		}
 		slot := 0
 		m.mu.Lock()
-		if m.cleaning[vm.Name] == 0 {
+		if m.cleaning[v.Name] == 0 {
 			for _, n := range dirty {
-				if !m.Now().Before(m.cleanRetry[slotKey(vm.Name, n)]) {
+				if !m.Now().Before(m.cleanRetry[slotKey(v.Name, n)]) {
 					slot = n
-					m.cleaning[vm.Name] = n
+					m.cleaning[v.Name] = n
 					break
 				}
 			}
@@ -1052,7 +1052,7 @@ func (m *Manager) cleanSlots(ctx context.Context, cs *coordPoolState, acted map[
 		if slot == 0 {
 			continue
 		}
-		name := vm.Name
+		name := v.Name
 		run := func() {
 			defer func() {
 				m.mu.Lock()
@@ -1062,7 +1062,7 @@ func (m *Manager) cleanSlots(ctx context.Context, cs *coordPoolState, acted map[
 				m.signalWake()
 			}()
 			start := time.Now()
-			_, err := m.Lima.Shell(ctx, name, nil, "sudo", guest.GuestPath, "slot-clean", strconv.Itoa(slot))
+			_, err := m.VM.Shell(ctx, name, nil, "sudo", guest.GuestPath, "slot-clean", strconv.Itoa(slot))
 			if err == nil {
 				m.Log.Printf("%s: slot %d: cleaned for the next job in %s", name, slot, time.Since(start).Round(time.Second))
 			} else {

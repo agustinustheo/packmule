@@ -21,6 +21,7 @@ import (
 	"github.com/agustinustheo/packmule/internal/hostload"
 	"github.com/agustinustheo/packmule/internal/lima"
 	"github.com/agustinustheo/packmule/internal/state"
+	"github.com/agustinustheo/packmule/internal/vm"
 )
 
 // version is set at build time with -ldflags "-X main.version=...".
@@ -194,6 +195,11 @@ func parseFlags(fs *flag.FlagSet, args []string) (ok bool, code int) {
 	return true, 0
 }
 
+// vmDriverFor returns the configured VM driver.
+func vmDriverFor(cfg *config.Config, logw io.Writer) vm.Driver {
+	return limactlFor(cfg, logw)
+}
+
 // limactlFor returns the Lima driver for a config.
 func limactlFor(cfg *config.Config, logw io.Writer) *lima.Limactl {
 	return &lima.Limactl{
@@ -213,10 +219,10 @@ func githubFor(cfg *config.Config) *github.Client {
 	}
 }
 
-func (a *app) manager(cfg *config.Config, st *state.Store, logger *log.Logger, limaLog io.Writer) *fleet.Manager {
+func (a *app) manager(cfg *config.Config, st *state.Store, logger *log.Logger, vmLog io.Writer) *fleet.Manager {
 	m := &fleet.Manager{
 		Cfg:     cfg,
-		Lima:    limactlFor(cfg, limaLog),
+		VM:      vmDriverFor(cfg, vmLog),
 		Store:   st,
 		Sampler: &hostload.System{},
 		Log:     logger,

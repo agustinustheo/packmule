@@ -24,8 +24,8 @@ import (
 	"github.com/agustinustheo/packmule/internal/github"
 	"github.com/agustinustheo/packmule/internal/guest"
 	"github.com/agustinustheo/packmule/internal/hostload"
-	"github.com/agustinustheo/packmule/internal/lima"
 	"github.com/agustinustheo/packmule/internal/state"
+	"github.com/agustinustheo/packmule/internal/vm"
 	"github.com/agustinustheo/packmule/internal/vmspec"
 )
 
@@ -43,7 +43,7 @@ type GitHubAPI interface {
 // Manager runs passes that make the VMs match the config.
 type Manager struct {
 	Cfg         *config.Config
-	Lima        lima.Driver
+	VM          vm.Driver
 	GH          GitHubAPI
 	Coordinator *coordinator.Client
 	Store       *state.Store
@@ -231,7 +231,7 @@ func (m *Manager) Pass(ctx context.Context) (*PassResult, error) {
 	m.mu.Lock()
 	m.listedInflight = maps.Clone(m.inflight)
 	m.mu.Unlock()
-	insts, err := m.Lima.List(ctx)
+	insts, err := m.VM.List(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -291,17 +291,17 @@ func (m *Manager) Pass(ctx context.Context) (*PassResult, error) {
 	return res, nil
 }
 
-func (m *Manager) sampleLoad(ctx context.Context, insts []lima.Instance) (hostload.Load, error) {
+func (m *Manager) sampleLoad(ctx context.Context, insts []vm.Instance) (hostload.Load, error) {
 	var pids []int
 	for _, in := range insts {
-		if strings.HasPrefix(in.Name, vmspec.Prefix) && in.Status == lima.StatusRunning && in.DriverPID > 0 {
+		if strings.HasPrefix(in.Name, vmspec.Prefix) && in.Status == vm.StatusRunning && in.DriverPID > 0 {
 			pids = append(pids, in.DriverPID)
 		}
 	}
 	return m.Sampler.Sample(ctx, pids)
 }
 
-func (m *Manager) verdict(ctx context.Context, insts []lima.Instance) (hostload.Verdict, bool) {
+func (m *Manager) verdict(ctx context.Context, insts []vm.Instance) (hostload.Verdict, bool) {
 	load, err := m.sampleLoad(ctx, insts)
 	mem := m.newMemBudget(load, err == nil, insts)
 	m.mu.Lock()
@@ -426,8 +426,16 @@ func poolVerdict(pool *config.Pool, v hostload.Verdict) hostload.Verdict {
 	return v
 }
 
-func (m *Manager) observeAndMaintain(ctx context.Context, pool *config.Pool, insts []lima.Instance, verdict hostload.Verdict) (spec string, views []VMView, block string, err error) {
-	_, spec, err = vmspec.Base(m.Cfg, pool)
+func (m *Manager) specHash(pool *config.Pool) (string, error) {
+	if m.VM != nil {
+		return m.VM.SpecHash(m.Cfg, pool)
+	}
+	_, spec, err := vmspec.Base(m.Cfg, pool)
+	return spec, err
+}
+
+func (m *Manager) observeAndMaintain(ctx context.Context, pool *config.Pool, insts []vm.Instance, verdict hostload.Verdict) (spec string, views []VMView, block string, err error) {
+	spec, err = m.specHash(pool)
 	if err != nil {
 		return "", nil, "", err
 	}
@@ -450,9 +458,9 @@ func (m *Manager) observeAndMaintain(ctx context.Context, pool *config.Pool, ins
 // the build, the clone and the start. With no memory for the build next to
 // the old VMs, they are replaced at once, as the build needs their memory.
 // Stopped old VMs are replaced as before: their memory is not the pool's.
-func (m *Manager) serveUntilNewBase(ctx context.Context, pool *config.Pool, insts []lima.Instance, spec string, views []VMView, verdict hostload.Verdict) {
+func (m *Manager) serveUntilNewBase(ctx context.Context, pool *config.Pool, insts []vm.Instance, spec string, views []VMView, verdict hostload.Verdict) {
 	_, base := poolInstances(pool.Name, insts)
-	serving := func(v VMView) bool { return v.Outdated && v.Status == lima.StatusRunning }
+	serving := func(v VMView) bool { return v.Outdated && v.Status == vm.StatusRunning }
 	if pool.VMs.Max == 0 || m.baseValid(pool.Name, spec, base) || !slices.ContainsFunc(views, serving) {
 		return
 	}
@@ -528,7 +536,7 @@ func (m *Manager) planAndApply(ctx context.Context, pool *config.Pool, pinned bo
 	return plan
 }
 
-func (m *Manager) passPool(ctx context.Context, pool *config.Pool, pinned bool, insts []lima.Instance, verdict hostload.Verdict) (Plan, error) {
+func (m *Manager) passPool(ctx context.Context, pool *config.Pool, pinned bool, insts []vm.Instance, verdict hostload.Verdict) (Plan, error) {
 	verdict = poolVerdict(pool, verdict)
 	_, views, block, err := m.observeAndMaintain(ctx, pool, insts, verdict)
 	if err != nil {
@@ -541,7 +549,7 @@ func (m *Manager) passPool(ctx context.Context, pool *config.Pool, pinned bool, 
 	plan := m.planAndApply(ctx, pool, pinned, views, queued, verdict, block)
 	if pool.Kind == config.KindBuildbox {
 		for _, v := range views {
-			if v.InFlight && v.Status == lima.StatusRunning {
+			if v.InFlight && v.Status == vm.StatusRunning {
 				m.mu.Lock()
 				m.buildboxPauseDirty = true
 				m.mu.Unlock()
@@ -578,15 +586,15 @@ func (m *Manager) poolLimits(pool *config.Pool) (diskio.Limits, string, bool) {
 // alone. This also covers VMs that ran before the caps were set: they need no
 // restart. A pool without disk_io leaves its VMs alone, unless this agent set
 // limits on them before.
-func (m *Manager) applyDiskIO(pool *config.Pool, views []VMView, insts []lima.Instance) {
+func (m *Manager) applyDiskIO(pool *config.Pool, views []VMView, insts []vm.Instance) {
 	var names []string
 	for _, v := range views {
 		// A VM that boots or syncs its guest is in flight, and writes a lot.
-		if v.Status == lima.StatusRunning && !v.Leaving {
+		if v.Status == vm.StatusRunning && !v.Leaving {
 			names = append(names, v.Name)
 		}
 	}
-	if _, base := poolInstances(pool.Name, insts); base != nil && base.Status == lima.StatusRunning {
+	if _, base := poolInstances(pool.Name, insts); base != nil && base.Status == vm.StatusRunning {
 		names = append(names, base.Name)
 	}
 	lim, prio, configured := m.poolLimits(pool)
@@ -603,7 +611,7 @@ func (m *Manager) applyDiskIO(pool *config.Pool, views []VMView, insts []lima.In
 // setDiskIO applies the limits to one VM and logs what changed. With
 // logErr it logs an error once until it changes.
 func (m *Manager) setDiskIO(pool, name string, lim diskio.Limits, prio string, configured, logErr bool) error {
-	changed, err := m.Lima.SetDiskIO(name, lim, prio)
+	changed, err := m.VM.SetDiskIO(name, lim, prio)
 	msg := ""
 	if err != nil {
 		msg = err.Error()
@@ -635,7 +643,7 @@ var diskPoll = 2 * time.Second
 // Broken VM.
 func (m *Manager) startVM(ctx context.Context, pool *config.Pool, name string) error {
 	err := m.startWithDiskIO(ctx, pool, name)
-	var be *lima.BootError
+	var be *vm.BootError
 	if errors.As(err, &be) {
 		m.bootFailed(ctx, name, be)
 	}
@@ -644,13 +652,13 @@ func (m *Manager) startVM(ctx context.Context, pool *config.Pool, name string) e
 
 // bootFailed handles a VM whose guest stopped booting, as in the initramfs
 // shell or at a manual fsck, the way the agent handles a Broken VM: it saves
-// the Lima logs and stops the VM, so the next start boots it from its own
+// the backend logs and stops the VM, so the next start boots it from its own
 // disk. A VM that stops booting again before it has worked is deleted, so the
 // next pass replaces it.
-func (m *Manager) bootFailed(ctx context.Context, name string, be *lima.BootError) {
+func (m *Manager) bootFailed(ctx context.Context, name string, be *vm.BootError) {
 	m.Log.Printf("%s: the guest stopped booting (its serial log shows %q); handling it as Broken", name, be.Line)
 	m.saveLogs(name)
-	if err := m.Lima.ForceStop(ctx, name); err != nil {
+	if err := m.VM.ForceStop(ctx, name); err != nil {
 		m.Log.Printf("%s: cannot stop it: %v", name, err)
 		return
 	}
@@ -670,27 +678,27 @@ func (m *Manager) bootFailed(ctx context.Context, name string, be *lima.BootErro
 	m.mu.Lock()
 	delete(m.brokenStopped, name)
 	m.mu.Unlock()
-	if err := m.Lima.Delete(ctx, name); err != nil {
+	if err := m.VM.Delete(ctx, name); err != nil {
 		m.Log.Printf("%s: cannot delete it: %v", name, err)
 	}
 }
 
-// saveLogs keeps Lima's logs of a VM in the broken folder.
+// saveLogs keeps the backend's logs of a VM in the broken folder.
 func (m *Manager) saveLogs(name string) {
-	if dir, err := m.Lima.SaveLogs(name); err != nil {
+	if dir, err := m.VM.SaveLogs(name); err != nil {
 		m.Log.Printf("%s: cannot save its Lima logs: %v", name, err)
 	} else if dir != "" {
 		m.Log.Printf("%s: saved its Lima logs in %s", name, dir)
 	}
 }
 
-// startWithDiskIO runs limactl start. With disk_io set, it gives the VM its
-// disk limits as soon as QEMU runs, so the boot and the provisioning, the
-// busiest time of the disk, are capped too.
+// startWithDiskIO starts the VM. With disk_io set, it gives the VM its disk
+// limits as soon as the VM starts, so the boot and provisioning, the busiest
+// time of the disk, are capped too.
 func (m *Manager) startWithDiskIO(ctx context.Context, pool *config.Pool, name string) error {
 	lim, prio, configured := m.poolLimits(pool)
 	if !configured {
-		return m.Lima.Start(ctx, name)
+		return m.VM.Start(ctx, name)
 	}
 	done := make(chan struct{})
 	finished := make(chan struct{})
@@ -704,13 +712,13 @@ func (m *Manager) startWithDiskIO(ctx context.Context, pool *config.Pool, name s
 				return
 			case <-t.C:
 			}
-			// Before QEMU runs there is no monitor yet: try again quietly.
+			// Before the hypervisor starts there is no monitor yet: try again quietly.
 			if m.setDiskIO(pool.Name, name, lim, prio, true, false) == nil {
 				return
 			}
 		}
 	}()
-	err := m.Lima.Start(ctx, name)
+	err := m.VM.Start(ctx, name)
 	close(done)
 	<-finished
 	if err == nil {
@@ -735,9 +743,9 @@ func (m *Manager) logNotes(pool string, notes []string) {
 }
 
 // poolInstances returns the VMs of a pool, keyed by number, and its base VM.
-func poolInstances(pool string, insts []lima.Instance) (map[int]lima.Instance, *lima.Instance) {
-	vms := map[int]lima.Instance{}
-	var base *lima.Instance
+func poolInstances(pool string, insts []vm.Instance) (map[int]vm.Instance, *vm.Instance) {
+	vms := map[int]vm.Instance{}
+	var base *vm.Instance
 	for i := range insts {
 		in := insts[i]
 		if in.Name == vmspec.BaseName(pool) {
@@ -752,7 +760,7 @@ func poolInstances(pool string, insts []lima.Instance) (map[int]lima.Instance, *
 	return vms, base
 }
 
-func (m *Manager) observe(ctx context.Context, pool *config.Pool, insts []lima.Instance, spec string, verdict hostload.Verdict, mutate bool) []VMView {
+func (m *Manager) observe(ctx context.Context, pool *config.Pool, insts []vm.Instance, spec string, verdict hostload.Verdict, mutate bool) []VMView {
 	vms, _ := poolInstances(pool.Name, insts)
 	nums := make([]int, 0, len(vms))
 	for n := range vms {
@@ -766,8 +774,8 @@ func (m *Manager) observe(ctx context.Context, pool *config.Pool, insts []lima.I
 	var toProbe []int
 	for i, n := range nums {
 		in := vms[n]
-		cacheDisk := in.Params()[vmspec.ParamCacheDisk]
-		outdated := in.Params()[vmspec.ParamSpec] != spec || cacheDisk != vmspec.CacheDiskFor(pool, n)
+		cacheDisk := in.Meta(vmspec.ParamCacheDisk)
+		outdated := in.Meta(vmspec.ParamSpec) != spec || cacheDisk != vmspec.CacheDiskFor(pool, n)
 		v := VMView{Name: in.Name, N: n, Status: in.Status, Outdated: outdated, CacheDisk: cacheDisk}
 		m.mu.Lock()
 		action, inFlight := m.inflight[in.Name]
@@ -775,17 +783,17 @@ func (m *Manager) observe(ctx context.Context, pool *config.Pool, insts []lima.I
 			action, inFlight = m.listedInflight[in.Name]
 		}
 		if mutate && !inFlight && m.Store.Dir != "" {
-			if locked, _ := m.Store.Locked(lima.StartLock(in.Name)); locked {
+			if locked, _ := m.Store.Locked(vm.StartLock(in.Name)); locked {
 				inFlight = true
 			}
 		}
 		v.InFlight, v.Leaving = inFlight, action == "stop" || action == "delete"
-		if mutate && in.Status != lima.StatusRunning {
+		if mutate && in.Status != vm.StatusRunning {
 			m.vmBusy[in.Name] = false
 			// A new start opens the port again: count from zero.
 			delete(m.portClosedAt, in.Name)
 		}
-		if in.Status == lima.StatusBroken && !v.InFlight {
+		if in.Status == vm.StatusBroken && !v.InFlight {
 			at, ok := m.brokenAt[in.Name]
 			if !ok && mutate {
 				at = now
@@ -803,7 +811,7 @@ func (m *Manager) observe(ctx context.Context, pool *config.Pool, insts []lima.I
 		}
 		m.mu.Unlock()
 		views[i] = v
-		if !v.InFlight && in.Status == lima.StatusRunning {
+		if !v.InFlight && in.Status == vm.StatusRunning {
 			if !haveHash {
 				wantHash = m.settingsHash(pool, verdict)
 				haveHash = true
@@ -866,7 +874,7 @@ func (m *Manager) observe(ctx context.Context, pool *config.Pool, insts []lima.I
 	m.mu.Lock()
 	for i := range views {
 		v := &views[i]
-		if v.Status == lima.StatusRunning && !v.InFlight && v.Guest != nil && !v.Guest.Ready {
+		if v.Status == vm.StatusRunning && !v.InFlight && v.Guest != nil && !v.Guest.Ready {
 			at, ok := m.unreadyAt[v.Name]
 			if !ok && mutate {
 				at = now
@@ -881,7 +889,7 @@ func (m *Manager) observe(ctx context.Context, pool *config.Pool, insts []lima.I
 		if v.InFlight || (v.Guest != nil && (v.Guest.Busy() > 0 || (!v.Guest.Ready && v.UnreadyFor < grace))) {
 			m.lastBusy[v.Name] = now
 		}
-		if _, ok := m.lastBusy[v.Name]; !ok || v.Status != lima.StatusRunning {
+		if _, ok := m.lastBusy[v.Name]; !ok || v.Status != vm.StatusRunning {
 			m.lastBusy[v.Name] = now
 		}
 		v.IdleFor = now.Sub(m.lastBusy[v.Name])
@@ -897,8 +905,8 @@ func (m *Manager) observe(ctx context.Context, pool *config.Pool, insts []lima.I
 	return views
 }
 
-func (m *Manager) guestStatus(ctx context.Context, vm string) (guest.Status, error) {
-	out, err := m.Lima.Shell(ctx, vm, nil, "sudo", guest.GuestPath, "status")
+func (m *Manager) guestStatus(ctx context.Context, name string) (guest.Status, error) {
+	out, err := m.VM.Shell(ctx, name, nil, "sudo", guest.GuestPath, "status")
 	if err != nil {
 		return guest.Status{}, err
 	}
@@ -972,47 +980,51 @@ func (m *Manager) authorizedKeys(pool *config.Pool) (string, error) {
 	return strings.Join(lines, "\n"), nil
 }
 
-// trustHostKey tells Lima about the host key that packmule installs in a build
-// box. pin is for a VM that already holds the key; see lima.Limactl.TrustHostKey.
-func (m *Manager) trustHostKey(pool *config.Pool, vm string, pin bool) {
+// trustHostKey tells backends whose control channel pins SSH host keys (such
+// as Lima) about the host key that packmule installs in a build box.
+func (m *Manager) trustHostKey(pool *config.Pool, name string, pin bool) {
 	if pool.Kind != config.KindBuildbox {
 		return
 	}
+	truster, ok := m.VM.(vm.HostKeyTruster)
+	if !ok {
+		return
+	}
 	m.mu.Lock()
-	already := m.pinnedKeys[vm]
+	already := m.pinnedKeys[name]
 	m.mu.Unlock()
 	if already {
 		return
 	}
 	_, pub, err := m.Store.HostKey(pool.Name)
 	if err == nil {
-		err = m.Lima.TrustHostKey(vm, pub, pin)
+		err = truster.TrustHostKey(name, pub, pin)
 	}
 	if err != nil {
-		m.Log.Printf("%s: cannot add its host key to Lima's known_hosts: %v", vm, err)
+		m.Log.Printf("%s: cannot add its host key to Lima's known_hosts: %v", name, err)
 		return
 	}
 	if pin {
 		m.mu.Lock()
-		m.pinnedKeys[vm] = true
+		m.pinnedKeys[name] = true
 		m.mu.Unlock()
 	}
 }
 
-func (m *Manager) clearPinnedKey(vm string) {
+func (m *Manager) clearPinnedKey(name string) {
 	m.mu.Lock()
-	delete(m.pinnedKeys, vm)
+	delete(m.pinnedKeys, name)
 	m.mu.Unlock()
 }
 
 // syncGuest installs the guest scripts if they are old and writes the settings.
 // observedVersion is the version reported by a recent status check, or "" if unknown.
-func (m *Manager) syncGuest(ctx context.Context, pool *config.Pool, vm string, verdict hostload.Verdict, observedVersion string) error {
-	m.trustHostKey(pool, vm, false)
+func (m *Manager) syncGuest(ctx context.Context, pool *config.Pool, name string, verdict hostload.Verdict, observedVersion string) error {
+	m.trustHostKey(pool, name, false)
 	if observedVersion != guest.Version {
-		out, err := m.Lima.Shell(ctx, vm, nil, "sudo", guest.GuestPath, "version")
+		out, err := m.VM.Shell(ctx, name, nil, "sudo", guest.GuestPath, "version")
 		if err != nil || strings.TrimSpace(string(out)) != guest.Version {
-			if _, err := m.Lima.Shell(ctx, vm, strings.NewReader(guest.InstallScript()), "sudo", "bash", "-s"); err != nil {
+			if _, err := m.VM.Shell(ctx, name, strings.NewReader(guest.InstallScript()), "sudo", "bash", "-s"); err != nil {
 				return fmt.Errorf("cannot install the packmule scripts: %w", err)
 			}
 		}
@@ -1022,12 +1034,12 @@ func (m *Manager) syncGuest(ctx context.Context, pool *config.Pool, vm string, v
 		return err
 	}
 	input, hash := guest.ConfigureInput(s)
-	if _, err := m.Lima.Shell(ctx, vm, bytes.NewReader(input), "sudo", guest.GuestPath, "configure", hash); err != nil {
+	if _, err := m.VM.Shell(ctx, name, bytes.NewReader(input), "sudo", guest.GuestPath, "configure", hash); err != nil {
 		return fmt.Errorf("cannot write the VM settings: %w", err)
 	}
-	// The VM now shows the build box host key, so Lima must check that key
-	// when it starts the VM again.
-	m.trustHostKey(pool, vm, true)
+	// The VM now shows the build box host key, so SSH-based backends must check
+	// that key when starting the VM again.
+	m.trustHostKey(pool, name, true)
 	return nil
 }
 
@@ -1198,7 +1210,7 @@ func (m *Manager) updateRunners(ctx context.Context, pool *config.Pool, views []
 		go func() {
 			defer m.wg.Done()
 			defer func() { m.mu.Lock(); delete(m.updating, name); m.mu.Unlock() }()
-			if _, err := m.Lima.Shell(ctx, name, nil, "sudo", guest.GuestPath, "runner-update", want); err != nil {
+			if _, err := m.VM.Shell(ctx, name, nil, "sudo", guest.GuestPath, "runner-update", want); err != nil {
 				m.Log.Printf("%s: cannot update the GitHub runner to %s: %v", name, want, err)
 				return
 			}
@@ -1218,8 +1230,8 @@ func (m *Manager) apply(ctx context.Context, pool *config.Pool, plan Plan, views
 			if err := m.removeIdleRunners(ctx, pool, v); err != nil {
 				return err
 			}
-			if v.Status == lima.StatusBroken {
-				// Keep Lima's logs: the delete removes them.
+			if v.Status == vm.StatusBroken {
+				// Keep backend logs: the delete removes them.
 				m.saveLogs(name)
 			}
 			m.Log.Printf("%s: deleting", name)
@@ -1251,14 +1263,14 @@ func (m *Manager) apply(ctx context.Context, pool *config.Pool, plan Plan, views
 				return err
 			}
 			m.Log.Printf("%s: stopping", name)
-			if v.Status == lima.StatusBroken {
+			if v.Status == vm.StatusBroken {
 				m.mu.Lock()
 				m.brokenStopped[name] = true
 				m.mu.Unlock()
 				// Lima refuses a plain stop of a Broken VM.
-				return m.Lima.ForceStop(ctx, name)
+				return m.VM.ForceStop(ctx, name)
 			}
-			return m.Lima.Stop(ctx, name)
+			return m.VM.Stop(ctx, name)
 		})
 	}
 	for _, name := range plan.Start {
@@ -1285,9 +1297,9 @@ func (m *Manager) apply(ctx context.Context, pool *config.Pool, plan Plan, views
 	for _, name := range plan.Restart {
 		m.long(ctx, name, "restart", func(ctx context.Context) error {
 			m.Log.Printf("%s: its port %s has refused connections for %.0f minutes; restarting it", name, buildboxAddr(pool, name), portClosedAfter.Minutes())
-			if err := m.Lima.Stop(ctx, name); err != nil {
+			if err := m.VM.Stop(ctx, name); err != nil {
 				m.Log.Printf("%s: %v; stopping it with --force", name, err)
-				if err := m.Lima.ForceStop(ctx, name); err != nil {
+				if err := m.VM.ForceStop(ctx, name); err != nil {
 					return err
 				}
 			}
@@ -1341,7 +1353,7 @@ func (m *Manager) apply(ctx context.Context, pool *config.Pool, plan Plan, views
 			s.PauseReason = ""
 		}
 		input, hash := guest.ConfigureInput(s)
-		if _, err := m.Lima.Shell(ctx, vm, bytes.NewReader(input), "sudo", guest.GuestPath, "configure", hash); err != nil {
+		if _, err := m.VM.Shell(ctx, vm, bytes.NewReader(input), "sudo", guest.GuestPath, "configure", hash); err != nil {
 			m.Log.Printf("%s: cannot change the paused flag: %v", vm, err)
 			m.mu.Lock()
 			m.buildboxPauseDirty = true
@@ -1422,11 +1434,11 @@ func (m *Manager) removeIdleRunners(ctx context.Context, pool *config.Pool, v VM
 // RemoveVM deletes one packmule VM. For a runner VM it first removes the idle
 // runners from GitHub, and it refuses while a slot runs a job. When insts is
 // non-nil, it is used instead of calling Lima.List again.
-func (m *Manager) RemoveVM(ctx context.Context, name string, insts []lima.Instance) error {
+func (m *Manager) RemoveVM(ctx context.Context, name string, insts []vm.Instance) error {
 	m.init()
 	if insts == nil {
 		var err error
-		insts, err = m.Lima.List(ctx)
+		insts, err = m.VM.List(ctx)
 		if err != nil {
 			return err
 		}
@@ -1436,13 +1448,13 @@ func (m *Manager) RemoveVM(ctx context.Context, name string, insts []lima.Instan
 	for _, in := range insts {
 		if in.Name == name {
 			vmStatus = in.Status
-			hasCacheDisk = in.Params()[vmspec.ParamCacheDisk] != ""
+			hasCacheDisk = in.Meta(vmspec.ParamCacheDisk) != ""
 			break
 		}
 	}
 	responsive := true
 	if poolName, _, ok := vmspec.ParseVMName(name); ok {
-		if pool, ok := m.Cfg.Pool(poolName); ok && pool.Kind == config.KindRunner && vmStatus == lima.StatusRunning {
+		if pool, ok := m.Cfg.Pool(poolName); ok && pool.Kind == config.KindRunner && vmStatus == vm.StatusRunning {
 			st, err := m.guestStatus(ctx, name)
 			if err != nil {
 				responsive = false
@@ -1464,29 +1476,29 @@ func (m *Manager) RemoveVM(ctx context.Context, name string, insts []lima.Instan
 
 // deleteVM removes a VM. When a running, responsive VM has a persistent cache
 // disk, it stops the VM gracefully first so the guest flushes and unmounts the
-// cache filesystem instead of taking a SIGKILL from limactl delete --force.
+// cache filesystem instead of taking a forced stop.
 func (m *Manager) deleteVM(ctx context.Context, name, status string, graceful bool) error {
-	if graceful && status == lima.StatusRunning {
-		if err := m.Lima.Stop(ctx, name); err != nil {
+	if graceful && status == vm.StatusRunning {
+		if err := m.VM.Stop(ctx, name); err != nil {
 			m.Log.Printf("%s: graceful stop before delete failed (%v); deleting with --force", name, err)
 		}
 	}
-	return m.Lima.Delete(ctx, name)
+	return m.VM.Delete(ctx, name)
 }
 
-// ensureCacheDisk makes sure the persistent Lima disk for VM n of pool exists,
-// is not stuck with a stale attachment lock, and is at least pool.Runner.CacheDisk.
+// ensureCacheDisk makes sure the persistent cache disk/volume for VM n of pool
+// exists, has no stale lock, and is at least pool.Runner.CacheDisk.
 func (m *Manager) ensureCacheDisk(ctx context.Context, pool *config.Pool, n int) error {
 	diskName := vmspec.CacheDiskFor(pool, n)
 	if diskName == "" {
 		return nil
 	}
 	vmName := vmspec.VMName(pool.Name, n)
-	disks, err := m.Lima.ListDisks(ctx)
+	disks, err := m.VM.ListDisks(ctx)
 	if err != nil {
 		return err
 	}
-	var found *lima.Disk
+	var found *vm.Disk
 	for i := range disks {
 		if disks[i].Name == diskName {
 			found = &disks[i]
@@ -1495,28 +1507,30 @@ func (m *Manager) ensureCacheDisk(ctx context.Context, pool *config.Pool, n int)
 	}
 	if found == nil {
 		m.Log.Printf("%s: creating %s cache disk %s", vmName, pool.Runner.CacheDisk, diskName)
-		return m.Lima.CreateDisk(ctx, diskName, pool.Runner.CacheDisk)
+		return m.VM.CreateDisk(ctx, diskName, pool.Runner.CacheDisk)
 	}
 	if found.Instance != "" {
-		insts, err := m.Lima.List(ctx)
+		insts, err := m.VM.List(ctx)
 		if err != nil {
 			return err
 		}
 		for _, in := range insts {
-			if in.Name == found.Instance && (in.Status == lima.StatusRunning || in.DriverPID > 0) {
+			if in.Name == found.Instance && (in.Status == vm.StatusRunning || in.DriverPID > 0) {
 				return fmt.Errorf("cache disk %s is still attached to VM %s (%s)", diskName, in.Name, in.Status)
 			}
 		}
-		m.Log.Printf("%s: unlocking stale cache disk %s (was attached to %s)", vmName, diskName, found.Instance)
-		if err := m.Lima.UnlockDisk(ctx, diskName); err != nil {
-			return err
+		if unlocker, ok := m.VM.(vm.DiskUnlocker); ok {
+			m.Log.Printf("%s: unlocking stale cache disk %s (was attached to %s)", vmName, diskName, found.Instance)
+			if err := unlocker.UnlockDisk(ctx, diskName); err != nil {
+				return err
+			}
 		}
 	}
 	// CreateDisk and ResizeDisk pass whole MiB, so compare on the same boundary.
 	wantBytes := pool.Runner.CacheDisk.MiB() * int64(config.MiB)
 	if found.Size < wantBytes {
 		m.Log.Printf("%s: growing cache disk %s from %s to %s", vmName, diskName, config.Size(found.Size), pool.Runner.CacheDisk)
-		if err := m.Lima.ResizeDisk(ctx, diskName, pool.Runner.CacheDisk); err != nil {
+		if err := m.VM.ResizeDisk(ctx, diskName, pool.Runner.CacheDisk); err != nil {
 			return err
 		}
 	}
@@ -1570,8 +1584,8 @@ func baseMarkerPath(stateDir, pool, spec string) string {
 	return filepath.Join(stateDir, "bases", pool+"."+spec+".ok")
 }
 
-func (m *Manager) baseValid(pool, spec string, base *lima.Instance) bool {
-	if base == nil || base.Params()[vmspec.ParamSpec] != spec {
+func (m *Manager) baseValid(pool, spec string, base *vm.Instance) bool {
+	if base == nil || base.Meta(vmspec.ParamSpec) != spec {
 		return false
 	}
 	_, err := os.Stat(m.baseMarker(pool, spec))
@@ -1614,7 +1628,7 @@ func (m *Manager) tryBaseBuildLock(ctx context.Context, pool string) (*state.Loc
 // or half-provisioned by an earlier agent restart, SIGKILL, or host reboot,
 // whenever no base build is currently in progress. Returns a refreshed instance
 // list if any base VM was changed.
-func (m *Manager) cleanupLeftoverBases(ctx context.Context, insts []lima.Instance) ([]lima.Instance, error) {
+func (m *Manager) cleanupLeftoverBases(ctx context.Context, insts []vm.Instance) ([]vm.Instance, error) {
 	m.mu.Lock()
 	inflight := make(map[string]string, len(m.inflight)+len(m.listedInflight))
 	for k, v := range m.listedInflight {
@@ -1639,7 +1653,7 @@ func (m *Manager) cleanupLeftoverBases(ctx context.Context, insts []lima.Instanc
 		if inflight[base.Name] != "" || hasInflightPoolCreate(inflight, pool.Name) || m.baseBuilding(base) {
 			continue
 		}
-		_, spec, err := vmspec.Base(m.Cfg, pool)
+		spec, err := m.specHash(pool)
 		if err != nil {
 			continue
 		}
@@ -1661,13 +1675,13 @@ func (m *Manager) cleanupLeftoverBases(ctx context.Context, insts []lima.Instanc
 			}
 			// Re-check StartLock now that we hold BaseBuildLock.
 			if m.Store != nil && m.Store.Dir != "" {
-				if locked, _ := m.Store.Locked(lima.StartLock(base.Name)); locked {
+				if locked, _ := m.Store.Locked(vm.StartLock(base.Name)); locked {
 					return
 				}
 			}
 			// Re-list under the lock so a concurrent packmule CLI that just
 			// finished building the base is never mistaken for a leftover.
-			freshInsts, err := m.Lima.List(ctx)
+			freshInsts, err := m.VM.List(ctx)
 			if err != nil {
 				return
 			}
@@ -1679,11 +1693,11 @@ func (m *Manager) cleanupLeftoverBases(ctx context.Context, insts []lima.Instanc
 			if leftover == nil {
 				return
 			}
-			if m.baseValid(pool.Name, spec, curBase) && (curBase.Status == lima.StatusRunning || curBase.DriverPID > 0) {
+			if m.baseValid(pool.Name, spec, curBase) && (curBase.Status == vm.StatusRunning || curBase.DriverPID > 0) {
 				m.Log.Printf("%s: stopping leftover running base image VM", curBase.Name)
-				if err := m.Lima.Stop(ctx, curBase.Name); err != nil {
+				if err := m.VM.Stop(ctx, curBase.Name); err != nil {
 					m.Log.Printf("%s: stop failed (%v); forcing stop", curBase.Name, err)
-					if ferr := m.Lima.ForceStop(ctx, curBase.Name); ferr != nil {
+					if ferr := m.VM.ForceStop(ctx, curBase.Name); ferr != nil {
 						m.Log.Printf("%s: cannot stop leftover base image VM: %v", curBase.Name, ferr)
 						return
 					}
@@ -1692,11 +1706,11 @@ func (m *Manager) cleanupLeftoverBases(ctx context.Context, insts []lima.Instanc
 				return
 			}
 			m.Log.Printf("%s: deleting leftover base image VM (%s)", curBase.Name, leftover.Reason)
-			if baseSpec := curBase.Params()[vmspec.ParamSpec]; baseSpec != "" {
+			if baseSpec := curBase.Meta(vmspec.ParamSpec); baseSpec != "" {
 				_ = os.Remove(m.baseMarker(pool.Name, baseSpec))
 			}
 			_ = os.Remove(m.baseMarker(pool.Name, spec))
-			if err := m.Lima.Delete(ctx, curBase.Name); err != nil {
+			if err := m.VM.Delete(ctx, curBase.Name); err != nil {
 				m.Log.Printf("%s: cannot delete leftover base image VM: %v", curBase.Name, err)
 				return
 			}
@@ -1706,7 +1720,7 @@ func (m *Manager) cleanupLeftoverBases(ctx context.Context, insts []lima.Instanc
 	if !changed {
 		return insts, nil
 	}
-	return m.Lima.List(ctx)
+	return m.VM.List(ctx)
 }
 
 func (m *Manager) baseBackoffAge(pool string) (time.Duration, bool) {
@@ -1734,12 +1748,12 @@ func (m *Manager) ensureBase(ctx context.Context, pool *config.Pool) error {
 	if buildLock != nil {
 		defer buildLock.Release()
 	}
-	tmpl, spec, err := vmspec.Base(m.Cfg, pool)
+	spec, err := m.specHash(pool)
 	if err != nil {
 		return err
 	}
 	name := vmspec.BaseName(pool.Name)
-	insts, err := m.Lima.List(ctx)
+	insts, err := m.VM.List(ctx)
 	if err != nil {
 		return err
 	}
@@ -1748,20 +1762,20 @@ func (m *Manager) ensureBase(ctx context.Context, pool *config.Pool) error {
 	if base != nil {
 		good := m.baseValid(pool.Name, spec, base)
 		switch {
-		case good && base.Status == lima.StatusStopped && base.DriverPID == 0:
+		case good && base.Status == vm.StatusStopped && base.DriverPID == 0:
 			return nil
-		case good && (base.Status == lima.StatusRunning || base.DriverPID > 0):
-			if err := m.Lima.Stop(ctx, name); err != nil {
+		case good && (base.Status == vm.StatusRunning || base.DriverPID > 0):
+			if err := m.VM.Stop(ctx, name); err != nil {
 				if ctx.Err() != nil {
 					return err
 				}
 				m.Log.Printf("%s: stop failed (%v); forcing stop", name, err)
-				return m.Lima.ForceStop(ctx, name)
+				return m.VM.ForceStop(ctx, name)
 			}
 			return nil
 		default:
 			m.Log.Printf("%s: deleting the old base image", name)
-			if err := m.Lima.Delete(ctx, name); err != nil {
+			if err := m.VM.Delete(ctx, name); err != nil {
 				return err
 			}
 		}
@@ -1779,12 +1793,12 @@ func (m *Manager) ensureBase(ctx context.Context, pool *config.Pool) error {
 		// half-provisioned base VM instead of leaving it running.
 		cleanCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
-		if derr := m.Lima.Delete(cleanCtx, name); derr != nil && !strings.Contains(strings.ToLower(derr.Error()), "not found") {
+		if derr := m.VM.Delete(cleanCtx, name); derr != nil && !strings.Contains(strings.ToLower(derr.Error()), "not found") {
 			m.Log.Printf("%s: cleanup delete failed: %v", name, derr)
 		}
 	}
 	m.Log.Printf("%s: building the base image for pool %s. The first build downloads an OS image and packages, which can take several minutes.", name, pool.Name)
-	if err := m.Lima.Create(ctx, name, tmpl); err != nil {
+	if err := m.VM.CreateBase(ctx, name, vm.BaseSpec{Config: m.Cfg, Pool: pool}); err != nil {
 		if ctx.Err() == nil {
 			m.markBaseFailed(pool.Name)
 		}
@@ -1800,7 +1814,7 @@ func (m *Manager) ensureBase(ctx context.Context, pool *config.Pool) error {
 		cleanupBase()
 		return fmt.Errorf("provisioning the base image failed: %v%s", err, detail)
 	}
-	if err := m.Lima.Stop(ctx, name); err != nil {
+	if err := m.VM.Stop(ctx, name); err != nil {
 		if ctx.Err() == nil {
 			m.markBaseFailed(pool.Name)
 		}
@@ -1826,10 +1840,10 @@ func (m *Manager) markBaseFailed(pool string) {
 	m.mu.Unlock()
 }
 
-func (m *Manager) provisionError(ctx context.Context, vm string) string {
+func (m *Manager) provisionError(ctx context.Context, name string) string {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	out, _ := m.Lima.Shell(ctx, vm, nil, "sudo", "sh", "-c", "cat /run/packmule/failed 2>/dev/null; tail -n 15 /var/log/cloud-init-output.log 2>/dev/null")
+	out, _ := m.VM.Shell(ctx, name, nil, "sudo", "sh", "-c", "cat /run/packmule/failed 2>/dev/null; tail -n 15 /var/log/cloud-init-output.log 2>/dev/null")
 	s := strings.TrimSpace(string(out))
 	if s == "" {
 		return ""
@@ -1848,12 +1862,8 @@ func (m *Manager) create(ctx context.Context, pool *config.Pool, n int, verdict 
 	lock.Lock()
 	err := m.ensureBase(ctx, pool)
 	if err == nil {
-		var sets []string
-		sets, err = vmspec.CloneSets(pool, n)
-		if err == nil {
-			m.Log.Printf("%s: creating from the base image", name)
-			err = m.Lima.Clone(ctx, vmspec.BaseName(pool.Name), name, sets)
-		}
+		m.Log.Printf("%s: creating from the base image", name)
+		err = m.VM.Clone(ctx, vmspec.BaseName(pool.Name), name, vm.CloneSpec{Pool: pool, N: n})
 	}
 	lock.Unlock()
 	if err != nil {
@@ -1866,12 +1876,12 @@ func (m *Manager) create(ctx context.Context, pool *config.Pool, n int, verdict 
 			// a fresh timeout context and do not record a failure backoff.
 			cleanCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
-			if derr := m.Lima.Delete(cleanCtx, name); derr != nil && !strings.Contains(strings.ToLower(derr.Error()), "not found") {
+			if derr := m.VM.Delete(cleanCtx, name); derr != nil && !strings.Contains(strings.ToLower(derr.Error()), "not found") {
 				m.Log.Printf("%s: cleanup delete failed: %v", name, derr)
 			}
 			return err
 		}
-		var be *lima.BootError
+		var be *vm.BootError
 		if !errors.As(err, &be) {
 			// A provisioning failure (for example a cache disk that did not
 			// mount or Docker failing to start) leaves the VM Running with
@@ -1880,7 +1890,7 @@ func (m *Manager) create(ctx context.Context, pool *config.Pool, n int, verdict 
 			detail := m.provisionError(ctx, name)
 			m.saveLogs(name)
 			m.markVMCreateFailed(name)
-			_ = m.Lima.Delete(ctx, name)
+			_ = m.VM.Delete(ctx, name)
 			return fmt.Errorf("%v%s", err, detail)
 		}
 		m.markVMCreateFailed(name)
@@ -1910,7 +1920,7 @@ func (m *Manager) startRunnerWithLabels(ctx context.Context, pool *config.Pool, 
 		return 0, "", fmt.Errorf("cannot register a runner: %w", err)
 	}
 	stdin := strings.NewReader(jit.EncodedJITConfig + "\n")
-	if _, err := m.Lima.Shell(ctx, ref.VM, stdin, "sudo", guest.GuestPath, "slot-start", strconv.Itoa(ref.Slot), strconv.FormatInt(jit.Runner.ID, 10)); err != nil {
+	if _, err := m.VM.Shell(ctx, ref.VM, stdin, "sudo", guest.GuestPath, "slot-start", strconv.Itoa(ref.Slot), strconv.FormatInt(jit.Runner.ID, 10)); err != nil {
 		if derr := m.GH.DeleteRunner(ctx, scope, jit.Runner.ID); derr != nil {
 			m.Log.Printf("%s: cannot remove runner %s after it failed to start: %v", ref.VM, name, derr)
 		}
@@ -1922,7 +1932,7 @@ func (m *Manager) startRunnerWithLabels(ctx context.Context, pool *config.Pool, 
 
 // forgetGone drops the state of VMs that no longer exist, for example after
 // a pool was removed from the config.
-func (m *Manager) forgetGone(insts []lima.Instance) {
+func (m *Manager) forgetGone(insts []vm.Instance) {
 	have := make(map[string]bool, len(insts))
 	for _, in := range insts {
 		have[in.Name] = true
@@ -1967,7 +1977,7 @@ func (m *Manager) forgetGone(insts []lima.Instance) {
 	}
 	running := map[string]bool{}
 	for _, in := range insts {
-		if in.Status == lima.StatusRunning {
+		if in.Status == vm.StatusRunning {
 			running[in.Name] = true
 		}
 	}

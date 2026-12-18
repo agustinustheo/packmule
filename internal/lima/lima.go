@@ -19,16 +19,16 @@ import (
 	"time"
 
 	"github.com/agustinustheo/packmule/internal/config"
-	"github.com/agustinustheo/packmule/internal/diskio"
 	"github.com/agustinustheo/packmule/internal/state"
+	"github.com/agustinustheo/packmule/internal/vm"
 	"github.com/agustinustheo/packmule/internal/vmspec"
 )
 
 // Status values reported by limactl.
 const (
-	StatusRunning = "Running"
-	StatusStopped = "Stopped"
-	StatusBroken  = "Broken"
+	StatusRunning = vm.StatusRunning
+	StatusStopped = vm.StatusStopped
+	StatusBroken  = vm.StatusBroken
 )
 
 // Instance is one Lima VM as limactl lists it.
@@ -58,45 +58,23 @@ func (i Instance) Params() map[string]string {
 	return i.Param
 }
 
-// Driver is what packmule needs from Lima. Tests use a fake.
-type Driver interface {
-	List(ctx context.Context) ([]Instance, error)
-	Create(ctx context.Context, name string, template []byte) error
-	Clone(ctx context.Context, from, to string, sets []string) error
-	Start(ctx context.Context, name string) error
-	Stop(ctx context.Context, name string) error
-	// ForceStop stops the VM's processes, also when Lima reports it as Broken.
-	ForceStop(ctx context.Context, name string) error
-	Delete(ctx context.Context, name string) error
-	// SaveLogs copies Lima's logs of the VM into the state directory and
-	// returns the folder, or "" when there is nothing to save.
-	SaveLogs(name string) (string, error)
-	// Shell runs a command in the VM as the default Lima user and returns
-	// its standard output.
-	Shell(ctx context.Context, name string, stdin io.Reader, args ...string) ([]byte, error)
-	Version(ctx context.Context) (string, error)
-	// SetDiskIO gives a running VM's disks the caps and its QEMU process the
-	// disk priority, and returns what it changed.
-	SetDiskIO(name string, lim diskio.Limits, priority string) ([]string, error)
-	// DiskIO reads the disk limits a running VM has now.
-	DiskIO(name string) (DiskState, error)
-	// HasBalloon reports whether a running QEMU VM has an active virtio-balloon
-	// device. Non-QEMU VMs return false, nil.
-	HasBalloon(name string) (bool, error)
-	// TrustHostKey makes Lima's own SSH connections to the VM accept the
-	// public host key pub, next to the key Lima pinned at the first boot.
-	// With pin, pub becomes the key that Lima checks when it starts the VM.
-	TrustHostKey(name, pub string, pin bool) error
-	// ListDisks returns the persistent Lima disks in this fleet's Lima home.
-	ListDisks(ctx context.Context) ([]Disk, error)
-	// CreateDisk creates a persistent Lima disk with the given size.
-	CreateDisk(ctx context.Context, name string, size config.Size) error
-	// ResizeDisk grows an existing persistent Lima disk to size.
-	ResizeDisk(ctx context.Context, name string, size config.Size) error
-	// UnlockDisk clears a stale attachment lock on a Lima disk.
-	UnlockDisk(ctx context.Context, name string) error
-	// DeleteDisk removes a persistent Lima disk.
-	DeleteDisk(ctx context.Context, name string) error
+// toVM converts a Lima JSON instance entry into a backend-neutral vm.Instance.
+func (i Instance) toVM() vm.Instance {
+	params := i.Params()
+	meta := make(map[string]string, len(params))
+	for k, v := range params {
+		meta[k] = v
+	}
+	return vm.Instance{
+		Name:      i.Name,
+		Status:    i.Status,
+		CPUs:      i.CPUs,
+		Memory:    i.Memory,
+		DriverPID: i.DriverPID,
+		VMType:    i.VMType,
+		TracksRSS: i.VMType == "qemu",
+		Metadata:  meta,
+	}
 }
 
 // Limactl runs the real limactl binary.
@@ -110,7 +88,21 @@ type Limactl struct {
 	Log io.Writer
 }
 
-var _ Driver = (*Limactl)(nil)
+var (
+	_ vm.Driver         = (*Limactl)(nil)
+	_ vm.BalloonProber  = (*Limactl)(nil)
+	_ vm.HostKeyTruster = (*Limactl)(nil)
+	_ vm.DiskUnlocker   = (*Limactl)(nil)
+)
+
+// Name returns the backend identifier.
+func (l *Limactl) Name() string { return "lima" }
+
+// SpecHash returns the deterministic Lima base-image spec hash for pool.
+func (l *Limactl) SpecHash(cfg *config.Config, pool *config.Pool) (string, error) {
+	_, hash, err := vmspec.Base(cfg, pool)
+	return hash, err
+}
 
 func (l *Limactl) cmd(ctx context.Context, args ...string) *exec.Cmd {
 	return l.cmdWithEnv(ctx, nil, args...)
@@ -169,11 +161,11 @@ func (l *Limactl) Version(ctx context.Context) (string, error) {
 }
 
 // List returns all Lima instances.
-func (l *Limactl) List(ctx context.Context) ([]Instance, error) {
+func (l *Limactl) List(ctx context.Context) ([]vm.Instance, error) {
 	return l.list(ctx, true)
 }
 
-func (l *Limactl) list(ctx context.Context, retry bool) ([]Instance, error) {
+func (l *Limactl) list(ctx context.Context, retry bool) ([]vm.Instance, error) {
 	c := l.cmd(ctx, "list", "--json")
 	var stderr bytes.Buffer
 	c.Stderr = &stderr
@@ -185,7 +177,7 @@ func (l *Limactl) list(ctx context.Context, retry bool) ([]Instance, error) {
 	if err != nil {
 		return nil, err
 	}
-	visible := insts[:0]
+	visible := make([]vm.Instance, 0, len(insts))
 	for _, in := range insts {
 		owner := in.Params()[vmspec.ParamOwner]
 		// Lima exposes the destination directory before copying lima.yaml.
@@ -207,7 +199,7 @@ func (l *Limactl) list(ctx context.Context, retry bool) ([]Instance, error) {
 		if l.Owner == "" || owner != l.Owner {
 			return nil, fmt.Errorf("refusing to manage %s in %s: VM does not belong to this config", in.Name, l.Home)
 		}
-		visible = append(visible, in)
+		visible = append(visible, in.toVM())
 	}
 	return visible, nil
 }
@@ -229,6 +221,15 @@ func ParseList(out []byte) ([]Instance, error) {
 		list = append(list, inst)
 	}
 	return list, sc.Err()
+}
+
+// CreateBase renders the pool's Lima template and creates the base instance.
+func (l *Limactl) CreateBase(ctx context.Context, name string, spec vm.BaseSpec) error {
+	tmpl, _, err := vmspec.Base(spec.Config, spec.Pool)
+	if err != nil {
+		return err
+	}
+	return l.Create(ctx, name, tmpl)
 }
 
 // Create writes the template to a file and creates the instance from it.
@@ -274,8 +275,12 @@ const (
 	lockRetry = 20 * time.Millisecond
 )
 
-// Clone copies a stopped instance. Sets are yq expressions applied to the copy.
-func (l *Limactl) Clone(ctx context.Context, from, to string, sets []string) error {
+// Clone copies a stopped base instance and applies pool VM settings.
+func (l *Limactl) Clone(ctx context.Context, from, to string, spec vm.CloneSpec) error {
+	sets, err := vmspec.CloneSets(spec.Pool, spec.N)
+	if err != nil {
+		return err
+	}
 	lock, err := l.tryLock("clone-"+to, "already cloning "+to)
 	if err != nil {
 		return err
@@ -343,7 +348,7 @@ func (l *Limactl) Start(ctx context.Context, name string) error {
 }
 
 // StartLock is the name of the state lock that Start holds.
-func StartLock(name string) string { return "start-" + name }
+func StartLock(name string) string { return vm.StartLock(name) }
 
 // Stop shuts the instance down.
 func (l *Limactl) Stop(ctx context.Context, name string) error {
@@ -415,9 +420,20 @@ func (l *Limactl) Delete(ctx context.Context, name string) error {
 	return l.run(ctx, "deleting VM "+name, "delete", "--tty=false", "--force", name)
 }
 
-// InteractiveShell uses the same Lima home as the fleet manager.
-func (l *Limactl) InteractiveShell(ctx context.Context, args []string) *exec.Cmd {
-	return l.cmd(ctx, append([]string{"shell", "--workdir", "/"}, args...)...)
+// InteractiveShell runs an interactive shell or command in the Lima VM.
+func (l *Limactl) InteractiveShell(ctx context.Context, name string, args []string, stdin io.Reader, stdout, stderr io.Writer) (int, error) {
+	cmdArgs := append([]string{"shell", "--workdir", "/", name}, args...)
+	c := l.cmd(ctx, cmdArgs...)
+	c.Stdin, c.Stdout, c.Stderr = stdin, stdout, stderr
+	err := c.Run()
+	var ee *exec.ExitError
+	if errors.As(err, &ee) {
+		return ee.ExitCode(), nil
+	}
+	if err != nil {
+		return 1, err
+	}
+	return 0, nil
 }
 
 // Shell runs a command in the instance.
@@ -496,19 +512,7 @@ func (l *Limactl) TrustHostKey(name, pub string, pin bool) error {
 }
 
 // ShellError is a command in a VM that failed.
-type ShellError struct {
-	VM     string
-	Err    error
-	Stderr string
-	Code   int
-}
-
-func (e *ShellError) Error() string {
-	if e.Stderr != "" {
-		return fmt.Sprintf("command in VM %s failed (%v): %s", e.VM, e.Err, e.Stderr)
-	}
-	return fmt.Sprintf("command in VM %s failed: %v", e.VM, e.Err)
-}
+type ShellError = vm.ShellError
 
 func exitCode(err error) int {
 	if ee, ok := err.(*exec.ExitError); ok {

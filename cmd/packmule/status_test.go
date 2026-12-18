@@ -7,13 +7,13 @@ import (
 
 	"github.com/agustinustheo/packmule/internal/fleet"
 	"github.com/agustinustheo/packmule/internal/guest"
-	"github.com/agustinustheo/packmule/internal/lima"
+	"github.com/agustinustheo/packmule/internal/vm"
 )
 
 // A build box whose forwarded port refuses connections shows so in status and
 // in status --json.
 func TestStatusShowsClosedPort(t *testing.T) {
-	v := fleet.VMView{Name: "packmule-build-2", Status: lima.StatusRunning, Guest: &guest.Status{Kind: "buildbox"}, PortClosed: true}
+	v := fleet.VMView{Name: "packmule-build-2", Status: vm.StatusRunning, Guest: &guest.Status{Kind: "buildbox"}, PortClosed: true}
 	if got := vmState(v); got != "running, port closed" {
 		t.Fatalf("vmState = %q", got)
 	}

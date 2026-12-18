@@ -18,8 +18,8 @@ import (
 	"github.com/agustinustheo/packmule/internal/coordinator"
 	"github.com/agustinustheo/packmule/internal/github"
 	"github.com/agustinustheo/packmule/internal/hostload"
-	"github.com/agustinustheo/packmule/internal/lima"
 	"github.com/agustinustheo/packmule/internal/state"
+	"github.com/agustinustheo/packmule/internal/vm"
 )
 
 type coordHarness struct {
@@ -79,7 +79,7 @@ func newCoordinatedManager(t *testing.T, h *coordHarness, yml string) (*Manager,
 	var logs bytes.Buffer
 	m := &Manager{
 		Cfg:         cfg,
-		Lima:        fl,
+		VM:          fl,
 		GH:          gh,
 		Coordinator: h.agent,
 		Store:       st,
@@ -452,7 +452,7 @@ pools:
 	// Simulate agent restart: fresh Manager with empty in-memory reservation map, same Lima + GitHub + Coordinator.
 	m2 := &Manager{
 		Cfg:         m1.Cfg,
-		Lima:        fl,
+		VM:          fl,
 		GH:          gh,
 		Coordinator: h.agent,
 		Store:       m1.Store,
@@ -589,7 +589,7 @@ func TestCoordinatedBrokenVMDuringBaseBackoff(t *testing.T) {
 	m.mu.Lock()
 	m.baseFail["ci"] = m.Now()
 	m.mu.Unlock()
-	broken := VMView{Name: "packmule-ci-1", N: 1, Status: lima.StatusBroken}
+	broken := VMView{Name: "packmule-ci-1", N: 1, Status: vm.StatusBroken}
 	cs := &coordPoolState{pool: runnerPool(1, 2, 1), views: []VMView{broken, runnerVM(2, "empty")}, verdict: allow}
 	r, _ := m.buildPoolReport(cs, false)
 	if r.UnavailableSlots != 1 || r.WarmIdleSlots != 1 {

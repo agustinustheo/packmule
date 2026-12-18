@@ -3,12 +3,13 @@ package lima
 import (
 	"bytes"
 	"context"
-	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/agustinustheo/packmule/internal/vm"
 )
 
 // A guest that cannot mount its disk stops in the initramfs shell or waits
@@ -27,15 +28,7 @@ var bootMarkers = []string{
 var bootPoll = 2 * time.Second
 
 // BootError is a start that ended because the guest stopped booting.
-type BootError struct {
-	VM string
-	// Line is the serial log line with the marker.
-	Line string
-}
-
-func (e *BootError) Error() string {
-	return fmt.Sprintf("starting VM %s failed: the guest stopped booting; its serial log shows %q", e.VM, e.Line)
-}
+type BootError = vm.BootError
 
 // serialLogs returns the serial logs of a VM: serial.log, serialp.log and
 // serialv.log with QEMU, serialv.log with VZ.

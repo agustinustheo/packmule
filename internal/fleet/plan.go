@@ -9,7 +9,7 @@ import (
 	"github.com/agustinustheo/packmule/internal/config"
 	"github.com/agustinustheo/packmule/internal/guest"
 	"github.com/agustinustheo/packmule/internal/hostload"
-	"github.com/agustinustheo/packmule/internal/lima"
+	"github.com/agustinustheo/packmule/internal/vm"
 )
 
 // VMView is what the planner knows about one pool VM.
@@ -148,77 +148,77 @@ func Decide(in Input) Plan {
 	// vms.min, but they do no work: queued and running jobs need healthy VMs,
 	// and they never let a healthy VM go.
 	capacity, recovering := 0, 0
-	for _, vm := range in.VMs {
-		exists[vm.N] = true
+	for _, v := range in.VMs {
+		exists[v.N] = true
 		switch {
-		case vm.InFlight:
+		case v.InFlight:
 			switch {
-			case !vm.Leaving:
+			case !v.Leaving:
 				// A create or start: Lima shows a VM that still boots as
 				// Broken, so this counts whatever the status.
 				capacity++
-			case vm.Status == lima.StatusBroken:
+			case v.Status == vm.StatusBroken:
 				// The stop a Broken VM gets: it does no work yet.
 				capacity++
 				recovering++
 			}
-		case vm.Status == lima.StatusBroken:
-			acted[vm.Name] = true
+		case v.Status == vm.StatusBroken:
+			acted[v.Name] = true
 			switch {
-			case vm.BrokenFor < brokenAfter:
+			case v.BrokenFor < brokenAfter:
 				// It may come back: no new VM takes its place yet.
 				capacity++
 				recovering++
-				plan.note("%s is broken in Lima; checking it again in a minute", vm.Name)
-			case !vm.BrokenStopped:
+				plan.note("%s is broken in Lima; checking it again in a minute", v.Name)
+			case !v.BrokenStopped:
 				// A stopped VM starts again from its own disk, which is
 				// faster than a new clone.
 				capacity++
 				recovering++
-				plan.Stop = append(plan.Stop, vm.Name)
-				plan.note("%s is still broken in Lima; stopping it", vm.Name)
+				plan.Stop = append(plan.Stop, v.Name)
+				plan.note("%s is still broken in Lima; stopping it", v.Name)
 			default:
-				plan.Delete = append(plan.Delete, vm.Name)
-				plan.note("%s is still broken in Lima after a stop; deleting it", vm.Name)
+				plan.Delete = append(plan.Delete, v.Name)
+				plan.note("%s is still broken in Lima after a stop; deleting it", v.Name)
 			}
-		case vm.Status == lima.StatusRunning:
-			if vm.Outdated && vm.Guest != nil && !vm.activeWork() {
-				plan.Delete = append(plan.Delete, vm.Name)
-				acted[vm.Name] = true
-				plan.note("%s was built from an older config; replacing it", vm.Name)
+		case v.Status == vm.StatusRunning:
+			if v.Outdated && v.Guest != nil && !v.activeWork() {
+				plan.Delete = append(plan.Delete, v.Name)
+				acted[v.Name] = true
+				plan.note("%s was built from an older config; replacing it", v.Name)
 				continue
 			}
-			if stuckUnready(vm) {
-				acted[vm.Name] = true
+			if stuckUnready(v) {
+				acted[v.Name] = true
 				if pool.ScaleDown == config.ScaleDownDelete || recycleVM {
-					plan.Delete = append(plan.Delete, vm.Name)
-					plan.note("%s did not finish provisioning after %s; deleting it", vm.Name, grace)
+					plan.Delete = append(plan.Delete, v.Name)
+					plan.note("%s did not finish provisioning after %s; deleting it", v.Name, grace)
 				} else {
 					capacity++
 					recovering++
-					plan.Stop = append(plan.Stop, vm.Name)
-					plan.note("%s did not finish provisioning after %s; stopping it", vm.Name, grace)
+					plan.Stop = append(plan.Stop, v.Name)
+					plan.note("%s did not finish provisioning after %s; stopping it", v.Name, grace)
 				}
 				continue
 			}
-			if vm.PortClosed {
+			if v.PortClosed {
 				// No client reaches it. Like a Broken VM it holds a place for
 				// vms.min, but it does no work.
-				acted[vm.Name] = true
+				acted[v.Name] = true
 				capacity++
 				recovering++
-				closed = append(closed, vm)
+				closed = append(closed, v)
 				continue
 			}
-			running = append(running, vm)
+			running = append(running, v)
 			capacity++
 		default:
-			if vm.Outdated {
-				plan.Delete = append(plan.Delete, vm.Name)
-				acted[vm.Name] = true
+			if v.Outdated {
+				plan.Delete = append(plan.Delete, v.Name)
+				acted[v.Name] = true
 				continue
 			}
-			stopped = append(stopped, vm)
+			stopped = append(stopped, v)
 		}
 	}
 	sort.Slice(running, func(i, j int) bool { return running[i].N < running[j].N })

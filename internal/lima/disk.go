@@ -12,17 +12,11 @@ import (
 	"strings"
 
 	"github.com/agustinustheo/packmule/internal/config"
+	"github.com/agustinustheo/packmule/internal/vm"
 )
 
 // Disk is one Lima persistent disk as `limactl disk list --json` reports it.
-type Disk struct {
-	Name       string `json:"name"`
-	Size       int64  `json:"size"`
-	Format     string `json:"format"`
-	Dir        string `json:"dir"`
-	Instance   string `json:"instance"`
-	MountPoint string `json:"mountPoint"`
-}
+type Disk = vm.Disk
 
 // ListDisks lists all Lima disks in this fleet's Lima home.
 func (l *Limactl) ListDisks(ctx context.Context) ([]Disk, error) {
