@@ -7,23 +7,37 @@ step: 1
 
 ## Requirements
 
-- **Linux (recommended: Incus):** [Incus](https://linuxcontainers.org/incus/docs/main/installing/) 6.0+, QEMU, UEFI firmware, and a copy-on-write storage pool (Btrfs, ZFS, or LVM thin). On Ubuntu 24.04 or Debian:
+- **Linux (recommended: Incus):** [Incus](https://linuxcontainers.org/incus/docs/main/installing/) 6.0+, QEMU, UEFI firmware, and a storage pool. Use LVM thin, ZFS, or Btrfs on a real partition or block device for instant copy-on-write clones. Avoid small loop-backed Btrfs image files on slow SATA SSDs: a full thin pool pauses running VMs, and loop-over-ext4 adds write overhead. Size any loop pool larger than your configured VM disks and cache volumes. On Ubuntu 24.04, Linux Mint 22, or Debian, install the upstream Zabbly `lts-6.0` package. It bundles QEMU and UEFI firmware and avoids a `cowsql` daemon crash in Ubuntu 24.04's unpatched `6.0.0` package:
 
   ```sh
-  sudo apt install incus qemu-system-x86 ovmf btrfs-progs   # arm64: qemu-system-arm qemu-efi-aarch64
+  sudo mkdir -p /etc/apt/keyrings
+  sudo curl -fsSL https://pkgs.zabbly.com/key.asc -o /etc/apt/keyrings/zabbly.asc
+  sudo tee /etc/apt/sources.list.d/zabbly-incus-lts-6.0.sources >/dev/null <<'EOF'
+  Enabled: yes
+  Types: deb
+  URIs: https://pkgs.zabbly.com/incus/lts-6.0
+  Suites: noble
+  Components: main
+  Architectures: amd64
+  Signed-By: /etc/apt/keyrings/zabbly.asc
+  EOF
+  sudo apt update && sudo apt install -y incus btrfs-progs
   sudo usermod -aG incus-admin "$USER"                       # then log out and back in
-  sudo incus admin init                                      # pick btrfs, zfs, or lvm thin + incusbr0
+  sudo incus admin init                                      # pick lvm thin, zfs, or btrfs + incusbr0
+  incus config set images.auto_update_cached false           # optional: skip 6h image re-downloads on slow disks
   ```
 
-  If UFW is enabled on the host, allow the Incus bridge so VMs can get DHCP addresses and reach the internet:
+  Change `Suites:` and `Architectures:` above if you run Debian or `arm64`. If UFW is enabled on the host, allow DHCP and forwarding on the Incus bridge (limiting host input to DHCP port 67):
 
   ```sh
-  sudo ufw allow in on incusbr0
+  sudo ufw allow in on incusbr0 to any port 67 proto udp
   sudo ufw route allow in on incusbr0
   sudo ufw route allow out on incusbr0
   ```
 
-- **macOS (Lima):** [Lima](https://lima-vm.io/docs/installation/) 2.0+ (`brew install lima`). Lima is the only macOS backend. Lima also works as a secondary backend on Linux (`packmule init --backend lima`), though it copies full disks on clone and runs slower on Linux than Incus.
+  If Docker or `firewalld` is also installed on the host, make sure forwarding on `incusbr0` is allowed.
+
+- **macOS (Lima):** [Lima](https://lima-vm.io/docs/installation/) 2.0+ (`brew install lima`). Lima is the only macOS backend. Lima also works as a secondary backend on Linux (`packmule init --backend lima`), though it copies full disks on clone and runs a host agent and SSH forwarder per VM.
 - **Linux with Lima:** QEMU (`sudo apt install qemu-system-x86 ovmf`, or arm64) and `/dev/kvm` (`sudo usermod -aG kvm $USER`).
 - `git`, `ssh`, `ssh-keygen`
 - Go 1.27.5+ (only for `go install` or source builds)

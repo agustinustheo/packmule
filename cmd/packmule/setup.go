@@ -188,14 +188,17 @@ func (a *app) cmdDoctor(ctx context.Context, args []string) (int, error) {
 			hint = ""
 		}
 	}
-	useIncus := cfg != nil && cfg.IsIncus()
+	useIncus := (cfg != nil && cfg.IsIncus()) || (cfg == nil && runtime.GOOS == "linux")
 	var (
 		drv         vm.Driver
 		incusInfo   *incus.ServerInfo
 		storagePath string
 	)
 	if useIncus {
-		incusDrv := incusFor(cfg, io.Discard)
+		incusDrv := &incus.Driver{}
+		if cfg != nil {
+			incusDrv = incusFor(cfg, io.Discard)
+		}
 		drv = incusDrv
 		info, err := incusDrv.Inspect(ctx)
 		if err != nil {
@@ -207,16 +210,44 @@ func (a *app) cmdDoctor(ctx context.Context, args []string) (int, error) {
 			} else {
 				add(true, "Incus: version %s (project %s)", info.Version, info.Project)
 			}
+			if info.QEMUAvailable {
+				add(true, "Incus VM driver: qemu available")
+			} else {
+				add(false, "Incus VM driver: qemu is not active in incusd. Install qemu-system and OVMF/AAVMF (or the upstream Zabbly Incus package) and restart incusd")
+			}
 			if info.StoragePool == "" {
 				add(false, "Incus storage pool: none found. Run `sudo incus admin init` or set incus.storage_pool")
 			} else {
-				storagePath = info.StorageSource
-				if storagePath == "" {
-					storagePath = "/var/lib/incus"
+				if filepath.IsAbs(info.StorageSource) {
+					storagePath = info.StorageSource
 				}
-				add(true, "Incus storage pool %s: %s (%s)", info.StoragePool, info.StorageDriver, info.StorageSource)
+				poolDesc := info.StorageDriver
+				if info.StorageSource != "" {
+					poolDesc += " (" + info.StorageSource + ")"
+				}
+				if info.StorageTotal > 0 {
+					poolDesc += fmt.Sprintf(", %s free of %s", sizeText(info.StorageFree), sizeText(info.StorageTotal))
+				}
+				add(true, "Incus storage pool %s: %s", info.StoragePool, poolDesc)
 				if info.StorageDriver == "dir" {
-					warn("Incus storage pool %s uses the dir driver (full copies on clone). Use btrfs, zfs, or lvm thin for instant copy-on-write VM clones and lower SSD wear", info.StoragePool)
+					warn("Incus storage pool %s uses the dir driver (full copies on clone). Use lvm thin, zfs, or btrfs on a real block device for instant copy-on-write VM clones", info.StoragePool)
+				}
+				if isLoopStorageSource(info.StorageSource) {
+					warn("Incus storage pool %s is backed by a loop image file (%s). Running VMs pause or hit I/O errors if the pool fills up, and loop-backed btrfs adds write overhead on slow SSDs; prefer a dedicated partition, LVM thin pool, or ZFS pool", info.StoragePool, info.StorageSource)
+				}
+				if cfg != nil && info.StorageTotal > 0 {
+					var maxFootprint int64
+					for _, p := range cfg.Pools {
+						maxFootprint += int64(p.Disk) * int64(p.VMs.Max)
+						if p.Kind == config.KindRunner && p.Runner != nil && p.Runner.CacheDisk > 0 {
+							maxFootprint += int64(p.Runner.CacheDisk) * int64(p.VMs.Max)
+						}
+					}
+					if maxFootprint > 0 && info.StorageTotal < maxFootprint {
+						warn("Incus storage pool %s has %s total (%s free), less than the %s configured across pool disks and cache volumes: thin-provisioned VMs can hit ENOSPC under heavy builds", info.StoragePool, sizeText(info.StorageTotal), sizeText(info.StorageFree), sizeText(maxFootprint))
+					} else if maxFootprint > 0 && info.StorageFree < int64(10*config.GiB) {
+						warn("Incus storage pool %s has only %s free of %s", info.StoragePool, sizeText(info.StorageFree), sizeText(info.StorageTotal))
+					}
 				}
 			}
 			if info.Network == "" {
@@ -251,6 +282,12 @@ func (a *app) cmdDoctor(ctx context.Context, args []string) (int, error) {
 		if useIncus {
 			_, err := os.Stat("/dev/kvm")
 			add(err == nil, "KVM: %s", errText(err, "/dev/kvm present"))
+			if incusInfo == nil {
+				// Could not inspect incusd; check host QEMU/OVMF as a fallback hint.
+				if _, err := exec.LookPath("qemu-system-" + qemuArch()); err != nil {
+					warn("QEMU: qemu-system-%s not on PATH (ignore if using upstream Zabbly Incus packages under /opt/incus)", qemuArch())
+				}
+			}
 		} else {
 			f, err := os.OpenFile("/dev/kvm", os.O_RDWR, 0)
 			if err == nil {
@@ -260,24 +297,15 @@ func (a *app) cmdDoctor(ctx context.Context, args []string) (int, error) {
 			if err != nil {
 				warn("add yourself to the kvm group (`sudo usermod -aG kvm $USER`) and log in again")
 			}
-		}
-		if _, err := exec.LookPath("qemu-system-" + qemuArch()); err != nil {
-			add(false, "QEMU: qemu-system-%s is missing. Install the qemu-system package", qemuArch())
-		} else {
-			add(true, "QEMU: found")
-			if !useIncus {
+			if _, err := exec.LookPath("qemu-system-" + qemuArch()); err != nil {
+				add(false, "QEMU: qemu-system-%s is missing. Install the qemu-system package", qemuArch())
+			} else {
+				add(true, "QEMU: found")
 				if lima.QEMUBalloonSupported() {
 					add(true, "QEMU memory reclaim: virtio-balloon free-page-reporting supported")
 				} else {
 					warn("QEMU memory reclaim: qemu-system-%s does not report virtio-balloon free-page-reporting (needs QEMU 5.1+)", qemuArch())
 				}
-			}
-		}
-		if useIncus {
-			if fw := findUEFIFirmware(runtime.GOARCH); fw == "" {
-				add(false, "UEFI firmware (OVMF/AAVMF): missing. Install `ovmf` (amd64) or `qemu-efi-aarch64` (arm64) for Incus VMs")
-			} else {
-				add(true, "UEFI firmware: %s", fw)
 			}
 		}
 	}
@@ -364,7 +392,11 @@ func (a *app) cmdDoctor(ctx context.Context, args []string) (int, error) {
 	if need > 0 && load.MemAvailable > 0 && int64(need+cfg.Host.ReserveMemory) > load.MemAvailable {
 		warn("memory: the minimum VMs that do not run yet ask for %s and the reserve is %s, but %s is available now: some of them will wait", need, cfg.Host.ReserveMemory, config.Size(load.MemAvailable))
 	}
-	memoryChecks(cfg, load, hostload.OtherVMs("/proc", cfg.Lima.Home, ownedPIDs), add, warn)
+	limaHomeForScan := cfg.Lima.Home
+	if useIncus {
+		limaHomeForScan = ""
+	}
+	memoryChecks(cfg, load, hostload.OtherVMs("/proc", limaHomeForScan, ownedPIDs), add, warn)
 	for i := range cfg.Pools {
 		p := &cfg.Pools[i]
 		if p.Kind == config.KindBuildbox {
@@ -489,17 +521,26 @@ func diskChecks(cfg *config.Config, storagePath string, ownedPIDs map[int]bool, 
 	if !capped && priority == "normal" {
 		return
 	}
+	if cfg.IsIncus() && priority != "normal" {
+		warn("disk caps: disk_io.priority (%s) is ignored by Incus QEMU VMs (Incus applies limits.disk.priority only to containers); set read_bandwidth and write_bandwidth instead", priority)
+	}
 	if cfg.HasIOPSCaps() {
 		warn("disk caps: read_iops or write_iops caps are set. Small-file workloads such as pnpm install and Docker builds slow down sharply under IOPS caps; prefer read_bandwidth and write_bandwidth instead")
 	}
 	if capped && runtime.GOOS == "darwin" && cfg.Lima.VMType != "qemu" {
 		warn("disk caps: VMs on vz have no QEMU monitor, so packmule cannot cap their disks. Set lima.vm_type: qemu; VMs made after that get the caps")
 	}
+	hostLimaHome := cfg.Lima.Home
+	hostPriority := priority
+	if cfg.IsIncus() {
+		hostLimaHome = ""
+		hostPriority = "normal"
+	}
 	findings := diskio.Host{
-		LimaHome:    cfg.Lima.Home,
+		LimaHome:    hostLimaHome,
 		StoragePath: storagePath,
 		OwnedPIDs:   ownedPIDs,
-		Priority:    priority,
+		Priority:    hostPriority,
 	}.Check()
 	for _, f := range findings {
 		warn("disk: %s. Fix:\n        %s", f.Message, strings.ReplaceAll(f.Fix, "\n", "\n        "))
@@ -509,62 +550,55 @@ func diskChecks(cfg *config.Config, storagePath string, ownedPIDs map[int]bool, 
 	}
 }
 
-func findUEFIFirmware(goarch string) string {
-	var paths []string
-	if goarch == "arm64" {
-		paths = []string{
-			"/usr/share/AAVMF/AAVMF_CODE.fd",
-			"/usr/share/qemu-efi-aarch64/QEMU_EFI.fd",
-			"/usr/share/edk2/aarch64/QEMU_EFI.fd",
-		}
-	} else {
-		paths = []string{
-			"/usr/share/OVMF/OVMF_CODE_4M.fd",
-			"/usr/share/OVMF/OVMF_CODE.fd",
-			"/usr/share/edk2/ovmf/OVMF_CODE.fd",
-			"/usr/share/qemu/OVMF.fd",
-		}
+func isLoopStorageSource(src string) bool {
+	src = strings.TrimSpace(src)
+	if src == "" {
+		return false
 	}
-	for _, p := range paths {
-		if _, err := os.Stat(p); err == nil {
-			return p
-		}
-	}
-	return ""
+	return strings.HasPrefix(src, "/var/lib/incus/disks/") || strings.HasSuffix(src, ".img")
 }
 
-// checkIncusUFW warns when UFW is enabled on Linux and does not allow traffic
-// on the Incus bridge, which blocks VM DHCP and outbound networking.
+// checkIncusUFW warns when a host firewall (UFW, firewalld, or Docker's
+// FORWARD DROP policy) may block traffic on the Incus bridge.
 func checkIncusUFW(ctx context.Context, bridge string, anyVMHasIP bool, warn func(string, ...any)) {
 	if runtime.GOOS != "linux" || bridge == "" {
 		return
 	}
+	const ufwFix = "sudo ufw allow in on %[1]s to any port 67 proto udp && sudo ufw route allow in on %[1]s && sudo ufw route allow out on %[1]s"
 	confBytes, err := os.ReadFile("/etc/ufw/ufw.conf")
-	if err != nil || !ufwEnabled(string(confBytes)) {
+	if err == nil && ufwEnabled(string(confBytes)) {
+		// /etc/ufw/user.rules holds user-added rules and is root-only (0640) on
+		// Ubuntu, while before.rules may be 0644; only skip sudo fallback when
+		// user.rules itself was readable.
+		if userRules, uerr := os.ReadFile("/etc/ufw/user.rules"); uerr == nil {
+			combined := string(userRules)
+			if before, berr := os.ReadFile("/etc/ufw/before.rules"); berr == nil {
+				combined += "\n" + string(before)
+			}
+			if ufwBlocksBridge(string(confBytes), combined, bridge) {
+				warn("firewall (UFW): UFW is active and does not allow DHCP and routing on %[1]s (VMs may get no IP or internet). Allow it with:\n        "+ufwFix, bridge)
+			}
+			return
+		}
+		if out, serr := exec.CommandContext(ctx, "sudo", "-n", "ufw", "status").Output(); serr == nil {
+			if ufwBlocksBridge(string(confBytes), string(out), bridge) {
+				warn("firewall (UFW): UFW is active and does not allow DHCP and routing on %[1]s (VMs may get no IP or internet). Allow it with:\n        "+ufwFix, bridge)
+			}
+			return
+		}
+		if !anyVMHasIP {
+			warn("firewall (UFW): UFW is active (rules need root to inspect). If VMs fail to get an IP or reach the internet, allow %[1]s with:\n        "+ufwFix, bridge)
+		}
 		return
 	}
-	var rules strings.Builder
-	for _, p := range []string{"/etc/ufw/user.rules", "/etc/ufw/before.rules"} {
-		if b, err := os.ReadFile(p); err == nil {
-			rules.Write(b)
-			rules.WriteByte('\n')
-		}
-	}
-	if rules.Len() > 0 {
-		if !strings.Contains(rules.String(), bridge) {
-			warn("firewall (UFW): UFW is active and does not allow %[1]s (VMs may get no IP or internet). Allow it with:\n        sudo ufw allow in on %[1]s && sudo ufw route allow in on %[1]s && sudo ufw route allow out on %[1]s", bridge)
-		}
-		return
-	}
-	// /etc/ufw/user.rules is root-only on Ubuntu; try non-interactive sudo if available.
-	if out, err := exec.CommandContext(ctx, "sudo", "-n", "ufw", "status").Output(); err == nil {
-		if ufwBlocksBridge(string(confBytes), string(out), bridge) {
-			warn("firewall (UFW): UFW is active and does not allow %[1]s (VMs may get no IP or internet). Allow it with:\n        sudo ufw allow in on %[1]s && sudo ufw route allow in on %[1]s && sudo ufw route allow out on %[1]s", bridge)
-		}
-		return
-	}
+	// Check for other common Linux firewalls that drop bridge forwarding.
 	if !anyVMHasIP {
-		warn("firewall (UFW): UFW is active (rules need root to inspect). If VMs fail to get an IP or reach the internet, allow %[1]s with:\n        sudo ufw allow in on %[1]s && sudo ufw route allow in on %[1]s && sudo ufw route allow out on %[1]s", bridge)
+		if _, err := os.Stat("/sys/class/net/docker0"); err == nil {
+			warn("firewall (Docker): Docker is present on this host and sets the iptables FORWARD policy to DROP, which can block Incus VM internet access. If VMs lack internet, allow %[1]s in DOCKER-USER:\n        sudo iptables -I DOCKER-USER -i %[1]s -j ACCEPT && sudo iptables -I DOCKER-USER -o %[1]s -j ACCEPT", bridge)
+		}
+		if _, err := os.Stat("/run/firewalld/firewalld.pid"); err == nil {
+			warn("firewall (firewalld): firewalld is active on this host; ensure %[1]s is in the trusted zone (`sudo firewall-cmd --zone=trusted --change-interface=%[1]s --permanent && sudo firewall-cmd --reload`)", bridge)
+		}
 	}
 }
 
@@ -582,6 +616,8 @@ func ufwEnabled(ufwConf string) bool {
 	return enabled
 }
 
+// ufwBlocksBridge reports whether an active UFW configuration is missing
+// either an input allow rule or a route/forward allow rule for bridge.
 func ufwBlocksBridge(ufwConf, rules, bridge string) bool {
 	if bridge == "" || !ufwEnabled(ufwConf) {
 		return false
@@ -589,7 +625,23 @@ func ufwBlocksBridge(ufwConf, rules, bridge string) bool {
 	if strings.TrimSpace(rules) == "" {
 		return false
 	}
-	return !strings.Contains(rules, bridge)
+	hasIn := false
+	hasRoute := false
+	for _, raw := range strings.Split(rules, "\n") {
+		line := strings.TrimSpace(raw)
+		if line == "" || strings.HasPrefix(line, "#") || !strings.Contains(line, bridge) {
+			continue
+		}
+		upper := strings.ToUpper(line)
+		// Match both `ufw status` output ("ALLOW IN ... on incusbr0", "ALLOW FWD ...")
+		// and `/etc/ufw/user.rules` iptables rules ("ufw-user-input -i incusbr0", "ufw-user-forward ...").
+		if strings.Contains(upper, "ALLOW FWD") || strings.Contains(line, "ufw-user-forward") || strings.Contains(line, "ufw-before-forward") {
+			hasRoute = true
+		} else if strings.Contains(upper, "ALLOW IN") || strings.Contains(upper, " ALLOW ") || strings.Contains(line, "ufw-user-input") || strings.Contains(line, "ufw-before-input") {
+			hasIn = true
+		}
+	}
+	return !(hasIn && hasRoute)
 }
 
 func (a *app) printChecks(checks []check) (int, error) {

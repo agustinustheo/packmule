@@ -200,12 +200,16 @@ func (m *Manager) Status(ctx context.Context) (*Report, error) {
 				ownedPIDs[in.DriverPID] = true
 			}
 		}
+		limaHome := m.Cfg.Lima.Home
+		if m.Cfg.IsIncus() {
+			limaHome = ""
+		}
 		rep.Memory = &MemoryReport{
 			Total: load.MemTotal, Available: load.MemAvailable, Reserve: int64(m.Cfg.Host.ReserveMemory),
 			MinAvailable: int64(m.Cfg.Host.MinAvailableMemory),
 			VMs:          running, Budget: int64(m.Cfg.Host.MaxVMMemory),
 			Pressure: load.MemPressure, PSI: load.MemPSI, MaxPSI: maxPSI,
-			Other: hostload.OtherVMs("/proc", m.Cfg.Lima.Home, ownedPIDs),
+			Other: hostload.OtherVMs("/proc", limaHome, ownedPIDs),
 		}
 	}
 	known := map[string]bool{}
@@ -231,10 +235,10 @@ func (m *Manager) Status(ctx context.Context) (*Report, error) {
 					if in.Address != "" {
 						r.Endpoint = net.JoinHostPort(in.Address, strconv.Itoa(vmspec.BuilderGuestPort))
 					} else if !m.Cfg.IsIncus() {
-						r.Endpoint = pool.Buildbox.Listen + ":" + strconv.Itoa(vmspec.BuilderPort(&pool, v.N))
+						r.Endpoint = net.JoinHostPort(pool.Buildbox.Listen, strconv.Itoa(vmspec.BuilderPort(&pool, v.N)))
 					}
 				} else {
-					r.Endpoint = pool.Buildbox.Listen + ":" + strconv.Itoa(vmspec.BuilderPort(&pool, v.N))
+					r.Endpoint = net.JoinHostPort(pool.Buildbox.Listen, strconv.Itoa(vmspec.BuilderPort(&pool, v.N)))
 				}
 			}
 			if v.Status != vm.StatusRunning && !v.InFlight {

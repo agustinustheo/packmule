@@ -55,7 +55,11 @@ func (h Host) Disk(path string) (string, error) {
 		}
 		path = parent
 	}
-	major, minor := (st.Dev>>8)&0xfff|(st.Dev>>32)&^0xfff, st.Dev&0xff|(st.Dev>>12)&^0xff
+	dev := uint64(st.Dev)
+	if st.Mode&syscall.S_IFMT == syscall.S_IFBLK {
+		dev = uint64(st.Rdev)
+	}
+	major, minor := (dev>>8)&0xfff|(dev>>32)&^0xfff, dev&0xff|(dev>>12)&^0xff
 	return h.diskOfDev(fmt.Sprintf("%d:%d", major, minor))
 }
 

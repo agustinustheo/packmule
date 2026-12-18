@@ -53,12 +53,29 @@ type ServerInfo struct {
 	Version        string
 	Socket         string
 	Project        string
+	QEMUAvailable  bool
 	StoragePool    string
 	StorageDriver  string
 	StorageSource  string
+	StorageTotal   int64
+	StorageUsed    int64
+	StorageFree    int64
 	Network        string
 	NetworkSubnet  string
 	NetworkManaged bool
+}
+
+var errEmptyOwner = errors.New("incus driver requires a non-empty fleet owner")
+
+func (d *Driver) requireOwner() error {
+	if strings.TrimSpace(d.Owner) == "" {
+		return errEmptyOwner
+	}
+	return nil
+}
+
+func (d *Driver) owns(cfg map[string]string) bool {
+	return d.Owner != "" && cfg[cfgKeyOwner] == d.Owner
 }
 
 // Name returns the backend identifier.
@@ -157,15 +174,28 @@ func (d *Driver) Inspect(ctx context.Context) (*ServerInfo, error) {
 		return nil, err
 	}
 	out := &ServerInfo{
-		Version: sv.Environment.ServerVersion,
-		Socket:  d.socketPath(),
-		Project: d.project(),
+		Version:       sv.Environment.ServerVersion,
+		Socket:        d.socketPath(),
+		Project:       d.project(),
+		QEMUAvailable: strings.Contains(strings.ToLower(sv.Environment.Driver), "qemu"),
+	}
+	if proj := d.project(); proj != "default" {
+		if _, _, err := srv.GetProject(proj); err != nil {
+			return nil, fmt.Errorf("Incus project %q is not accessible: %w", proj, err)
+		}
 	}
 	if poolName, err := d.resolveStoragePool(srv); err == nil {
 		out.StoragePool = poolName
 		if sp, _, err := srv.GetStoragePool(poolName); err == nil {
 			out.StorageDriver = sp.Driver
 			out.StorageSource = sp.Config["source"]
+		}
+		if res, err := srv.GetStoragePoolResources(poolName); err == nil && res != nil {
+			out.StorageTotal = int64(res.Space.Total)
+			out.StorageUsed = int64(res.Space.Used)
+			if res.Space.Total > res.Space.Used {
+				out.StorageFree = int64(res.Space.Total - res.Space.Used)
+			}
 		}
 	}
 	if netName, err := d.resolveNetwork(srv); err == nil {
@@ -214,30 +244,42 @@ func (d *Driver) resolveNetwork(srv incusclient.InstanceServer) (string, error) 
 }
 
 // List returns all Incus VMs belonging to this packmule config.
+// It queries instance metadata with recursion=1 first and fetches live guest
+// state only for owned non-stopped VMs so unrelated VMs in the same project
+// never trigger incus-agent RPCs.
 func (d *Driver) List(ctx context.Context) ([]vm.Instance, error) {
 	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := d.requireOwner(); err != nil {
 		return nil, err
 	}
 	srv, err := d.server()
 	if err != nil {
 		return nil, err
 	}
-	insts, err := srv.GetInstancesFull(api.InstanceTypeVM)
+	insts, err := srv.GetInstances(api.InstanceTypeVM)
 	if err != nil {
 		return nil, fmt.Errorf("listing Incus VMs failed: %w", err)
 	}
 	visible := make([]vm.Instance, 0, len(insts))
 	for _, in := range insts {
-		if in.Config[cfgKeyOwner] != d.Owner {
+		if !d.owns(in.Config) {
 			continue
 		}
-		visible = append(visible, instanceToVM(in))
+		var st *api.InstanceState
+		if in.StatusCode != api.Stopped {
+			if s, _, serr := srv.GetInstanceState(in.Name); serr == nil {
+				st = s
+			}
+		}
+		visible = append(visible, instanceToVM(in, st))
 	}
 	sort.Slice(visible, func(i, j int) bool { return visible[i].Name < visible[j].Name })
 	return visible, nil
 }
 
-func instanceToVM(in api.InstanceFull) vm.Instance {
+func instanceToVM(in api.Instance, st *api.InstanceState) vm.Instance {
 	status := vm.StatusBroken
 	switch in.StatusCode {
 	case api.Running:
@@ -249,9 +291,18 @@ func instanceToVM(in api.InstanceFull) vm.Instance {
 	mem := parseByteSize(in.ExpandedConfig["limits.memory"])
 	var pid int
 	var addr string
-	if in.State != nil && in.StatusCode == api.Running {
-		pid = int(in.State.Pid)
-		addr = primaryIPv4(in.State.Network)
+	if st != nil {
+		if st.Pid > 0 {
+			pid = int(st.Pid)
+		}
+		if in.StatusCode == api.Running {
+			hwaddr := in.ExpandedConfig["volatile.eth0.hwaddr"]
+			staticIP := ""
+			if eth0, ok := in.ExpandedDevices["eth0"]; ok {
+				staticIP = strings.TrimSpace(eth0["ipv4.address"])
+			}
+			addr = primaryIPv4(st.Network, hwaddr, staticIP)
+		}
 	}
 	meta := map[string]string{
 		vm.MetaOwner:     in.Config[cfgKeyOwner],
@@ -273,13 +324,35 @@ func instanceToVM(in api.InstanceFull) vm.Instance {
 	}
 }
 
-func primaryIPv4(nets map[string]api.InstanceStateNetwork) string {
+func primaryIPv4(nets map[string]api.InstanceStateNetwork, hwaddr, staticIP string) string {
 	if len(nets) == 0 {
 		return ""
 	}
+	if hwaddr != "" {
+		for _, n := range nets {
+			if !strings.EqualFold(n.Hwaddr, hwaddr) {
+				continue
+			}
+			for _, a := range n.Addresses {
+				if a.Family == "inet" && a.Scope == "global" && a.Address != "" {
+					return a.Address
+				}
+			}
+			return ""
+		}
+	}
+	if staticIP != "" {
+		for _, n := range nets {
+			for _, a := range n.Addresses {
+				if a.Family == "inet" && a.Address == staticIP {
+					return a.Address
+				}
+			}
+		}
+	}
 	names := make([]string, 0, len(nets))
 	for name := range nets {
-		if name == "lo" || name == "docker0" || strings.HasPrefix(name, "br-") || strings.HasPrefix(name, "veth") {
+		if isIgnoredGuestIF(name) {
 			continue
 		}
 		names = append(names, name)
@@ -295,9 +368,24 @@ func primaryIPv4(nets map[string]api.InstanceStateNetwork) string {
 	return ""
 }
 
+func isIgnoredGuestIF(name string) bool {
+	if name == "lo" || name == "docker0" {
+		return true
+	}
+	for _, pfx := range []string{"br-", "veth", "cni", "virbr", "incusbr", "lxdbr", "tailscale", "wg", "flannel", "kube"} {
+		if strings.HasPrefix(name, pfx) {
+			return true
+		}
+	}
+	return false
+}
+
 // CreateBase creates the stopped base image VM for a pool.
 func (d *Driver) CreateBase(ctx context.Context, name string, spec vm.BaseSpec) error {
 	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := d.requireOwner(); err != nil {
 		return err
 	}
 	srv, err := d.server()
@@ -335,6 +423,7 @@ func (d *Driver) CreateBase(ctx context.Context, name string, spec vm.BaseSpec) 
 	}
 
 	instCfg := map[string]string{
+		"boot.autostart":            "false",
 		"limits.cpu":                strconv.Itoa(spec.Pool.CPUs),
 		"limits.memory":             fmt.Sprintf("%dMiB", spec.Pool.Memory.MiB()),
 		"security.secureboot":       "false",
@@ -353,20 +442,26 @@ func (d *Driver) CreateBase(ctx context.Context, name string, spec vm.BaseSpec) 
 		"size":     fmt.Sprintf("%dMiB", spec.Pool.Disk.MiB()),
 		"io.cache": "none",
 	}
-	applyPoolDiskIOConfig(spec.Config, spec.Pool, instCfg, rootDev)
+	applyPoolDiskIOToDevice(spec.Config, spec.Pool, rootDev)
+
+	eth0Dev := map[string]string{
+		"type":                    "nic",
+		"name":                    "eth0",
+		"network":                 netName,
+		"security.port_isolation": "true",
+		"security.mac_filtering":  "true",
+		"security.ipv4_filtering": "true",
+	}
 
 	req := api.InstancesPost{
 		Name: name,
 		Type: api.InstanceTypeVM,
 		InstancePut: api.InstancePut{
-			Config: instCfg,
+			Profiles: []string{},
+			Config:   instCfg,
 			Devices: map[string]map[string]string{
 				"root": rootDev,
-				"eth0": {
-					"type":    "nic",
-					"name":    "eth0",
-					"network": netName,
-				},
+				"eth0": eth0Dev,
 			},
 		},
 	}
@@ -374,7 +469,11 @@ func (d *Driver) CreateBase(ctx context.Context, name string, spec vm.BaseSpec) 
 	imgRef := ResolveImage(spec.Pool.Template)
 	fmt.Fprintf(d.logw(), "incus: creating base VM %s from %s\n", name, imgRef.Alias)
 	if imgRef.Local {
-		req.Source = api.InstanceSource{Type: "image", Alias: imgRef.Alias}
+		if alias, _, err := srv.GetImageAliasType("virtual-machine", imgRef.Alias); err == nil {
+			req.Source = api.InstanceSource{Type: "image", Fingerprint: alias.Target}
+		} else {
+			req.Source = api.InstanceSource{Type: "image", Alias: imgRef.Alias}
+		}
 		op, err := srv.CreateInstance(req)
 		if err != nil {
 			return fmt.Errorf("creating base VM %s from local image %q failed: %w", name, imgRef.Alias, err)
@@ -386,20 +485,23 @@ func (d *Driver) CreateBase(ctx context.Context, name string, spec vm.BaseSpec) 
 		return nil
 	}
 
-	imgSrv, err := d.imageServer(imgRef.Server)
-	if err != nil {
-		return fmt.Errorf("connecting to image server %s failed: %w", imgRef.Server, err)
-	}
-	aliasEntry, _, err := imgSrv.GetImageAliasType("virtual-machine", imgRef.Alias)
-	if err != nil {
-		aliasEntry, _, err = imgSrv.GetImageAlias(imgRef.Alias)
-		if err != nil {
-			return fmt.Errorf("resolving Incus VM image %q on %s failed: %w", imgRef.Alias, imgRef.Server, err)
+	img, imgSrv, remoteErr := d.resolveRemoteVMImage(imgRef)
+	if remoteErr != nil {
+		// Fall back to a locally cached VM image matching imgRef so base rebuilds
+		// still work offline when the image was downloaded before.
+		if fp := d.findCachedVMImage(srv, imgRef); fp != "" {
+			req.Source = api.InstanceSource{Type: "image", Fingerprint: fp}
+			op, err := srv.CreateInstance(req)
+			if err != nil {
+				return fmt.Errorf("creating base VM %s from cached image failed: %w", name, err)
+			}
+			if err := op.WaitContext(ctx); err != nil {
+				d.cleanupPartial(name)
+				return fmt.Errorf("creating base VM %s failed: %w", name, err)
+			}
+			return nil
 		}
-	}
-	img, _, err := imgSrv.GetImage(aliasEntry.Target)
-	if err != nil {
-		return fmt.Errorf("reading image metadata for %q failed: %w", imgRef.Alias, err)
+		return remoteErr
 	}
 
 	// Reuse the locally cached image if already present in incusd.
@@ -427,10 +529,72 @@ func (d *Driver) CreateBase(ctx context.Context, name string, spec vm.BaseSpec) 
 	return nil
 }
 
+func (d *Driver) resolveRemoteVMImage(imgRef ImageRef) (*api.Image, incusclient.ImageServer, error) {
+	imgSrv, err := d.imageServer(imgRef.Server)
+	if err != nil {
+		return nil, nil, fmt.Errorf("connecting to image server %s failed: %w", imgRef.Server, err)
+	}
+	aliasEntry, _, err := imgSrv.GetImageAliasType("virtual-machine", imgRef.Alias)
+	if err != nil {
+		if anyAlias, _, aerr := imgSrv.GetImageAlias(imgRef.Alias); aerr == nil {
+			if anyImg, _, ierr := imgSrv.GetImage(anyAlias.Target); ierr == nil && anyImg.Type != "virtual-machine" {
+				return nil, nil, fmt.Errorf("Incus image %q on %s is a %s image, not a virtual-machine image", imgRef.Alias, imgRef.Server, anyImg.Type)
+			}
+		}
+		return nil, nil, fmt.Errorf("resolving Incus VM image %q on %s failed: %w", imgRef.Alias, imgRef.Server, err)
+	}
+	img, _, err := imgSrv.GetImage(aliasEntry.Target)
+	if err != nil {
+		return nil, nil, fmt.Errorf("reading image metadata for %q failed: %w", imgRef.Alias, err)
+	}
+	if img.Type != "" && img.Type != "virtual-machine" {
+		return nil, nil, fmt.Errorf("Incus image %q is type %q, expected virtual-machine", imgRef.Alias, img.Type)
+	}
+	return img, imgSrv, nil
+}
+
+func (d *Driver) findCachedVMImage(srv incusclient.InstanceServer, imgRef ImageRef) string {
+	if alias, _, err := srv.GetImageAliasType("virtual-machine", imgRef.Alias); err == nil && alias.Target != "" {
+		return alias.Target
+	}
+	parts := strings.Split(strings.Trim(imgRef.Alias, "/"), "/")
+	if len(parts) < 2 {
+		return ""
+	}
+	wantOS, wantRel := strings.ToLower(parts[0]), strings.ToLower(parts[1])
+	wantVariant := ""
+	if len(parts) >= 3 {
+		wantVariant = strings.ToLower(parts[2])
+	}
+	imgs, err := srv.GetImages()
+	if err != nil {
+		return ""
+	}
+	var best api.Image
+	for _, img := range imgs {
+		if img.Type != "virtual-machine" {
+			continue
+		}
+		if !strings.EqualFold(img.Properties["os"], wantOS) || !strings.EqualFold(img.Properties["release"], wantRel) {
+			continue
+		}
+		if wantVariant != "" && !strings.EqualFold(img.Properties["variant"], wantVariant) {
+			continue
+		}
+		if best.Fingerprint == "" || img.CreatedAt.After(best.CreatedAt) {
+			best = img
+		}
+	}
+	return best.Fingerprint
+}
+
 // Clone copies the stopped base image VM into a pool VM and configures its
 // cache volume, buildbox NAT proxy (when non-loopback), and disk limits.
 func (d *Driver) Clone(ctx context.Context, from, to string, spec vm.CloneSpec) error {
 	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := d.requireOwner(); err != nil {
 		return err
 	}
 	if d.StateDir != "" {
@@ -451,15 +615,18 @@ func (d *Driver) Clone(ctx context.Context, from, to string, spec vm.CloneSpec) 
 	if err != nil {
 		return fmt.Errorf("reading base VM %s failed: %w", from, err)
 	}
-	if srcInst.Config[cfgKeyOwner] != d.Owner {
+	if !d.owns(srcInst.Config) {
 		return fmt.Errorf("refusing to clone %s: base VM does not belong to this packmule config", from)
 	}
+	baseSpec := srcInst.Config[cfgKeySpec]
 
 	// Strip instance-specific volatile keys (MAC address, UUID, vsock CID,
-	// cloud-init instance-id) so Incus assigns fresh identities to the clone
-	// and cloud-init runs write_files on the clone's first boot.
+	// cloud-init instance-id) and cfgKeySpec so Incus assigns fresh identities
+	// to the clone and an interrupted clone before configureClone is treated as
+	// outdated rather than ready.
 	copySrc := *srcInst
 	copySrc.Config = stripVolatileForCopy(srcInst.Config)
+	delete(copySrc.Config, cfgKeySpec)
 
 	fmt.Fprintf(d.logw(), "incus: cloning %s to %s\n", from, to)
 	rop, err := srv.CopyInstance(srv, copySrc, &incusclient.InstanceCopyArgs{
@@ -474,14 +641,14 @@ func (d *Driver) Clone(ctx context.Context, from, to string, spec vm.CloneSpec) 
 		return fmt.Errorf("cloning %s to %s failed: %w", from, to, err)
 	}
 
-	if err := d.configureClone(ctx, srv, to, spec); err != nil {
+	if err := d.configureClone(ctx, srv, to, baseSpec, spec); err != nil {
 		d.cleanupPartial(to)
 		return err
 	}
 	return nil
 }
 
-func (d *Driver) configureClone(ctx context.Context, srv incusclient.InstanceServer, name string, spec vm.CloneSpec) error {
+func (d *Driver) configureClone(ctx context.Context, srv incusclient.InstanceServer, name, baseSpec string, spec vm.CloneSpec) error {
 	needStaticIP := spec.Pool.Kind == config.KindBuildbox && spec.Pool.Buildbox != nil && !isLoopbackIP(spec.Pool.Buildbox.Listen)
 	var netName string
 	if needStaticIP {
@@ -491,7 +658,7 @@ func (d *Driver) configureClone(ctx context.Context, srv incusclient.InstanceSer
 			return err
 		}
 		if d.StateDir != "" {
-			ipLock, err := d.tryLock("incus-ip-"+netName, "another clone is allocating an IP on "+netName)
+			ipLock, err := d.tryLockWait(ctx, "incus-ip-"+netName, "another clone is allocating an IP on "+netName, 5*time.Second)
 			if err != nil {
 				return err
 			}
@@ -511,12 +678,13 @@ func (d *Driver) configureClone(ctx context.Context, srv incusclient.InstanceSer
 		put.Devices = map[string]map[string]string{}
 	}
 
+	put.Config["boot.autostart"] = "false"
 	cacheDisk := vmspec.CacheDiskFor(spec.Pool, spec.N)
 	meta := map[string]string{
 		vm.MetaOwner:     d.Owner,
 		vm.MetaPool:      spec.Pool.Name,
 		vm.MetaKind:      spec.Pool.Kind,
-		vm.MetaSpec:      inst.Config[cfgKeySpec],
+		vm.MetaSpec:      baseSpec,
 		vm.MetaCacheDisk: cacheDisk,
 	}
 	userData, err := RenderCloudInit(spec.Config, spec.Pool, meta, false)
@@ -524,6 +692,7 @@ func (d *Driver) configureClone(ctx context.Context, srv incusclient.InstanceSer
 		return err
 	}
 	put.Config["cloud-init.user-data"] = userData
+	put.Config[cfgKeySpec] = baseSpec
 	if cacheDisk != "" {
 		put.Config[cfgKeyCacheDisk] = cacheDisk
 		poolName, err := d.resolveStoragePool(srv)
@@ -534,6 +703,7 @@ func (d *Driver) configureClone(ctx context.Context, srv incusclient.InstanceSer
 			"type":     "disk",
 			"pool":     poolName,
 			"source":   cacheDisk,
+			"io.bus":   "virtio-scsi",
 			"io.cache": "none",
 		}
 		if spec.Config != nil {
@@ -550,7 +720,7 @@ func (d *Driver) configureClone(ctx context.Context, srv incusclient.InstanceSer
 		if len(rootDev) == 0 {
 			rootDev = cloneMap(inst.ExpandedDevices["root"])
 		}
-		applyPoolDiskIOConfig(spec.Config, spec.Pool, put.Config, rootDev)
+		applyPoolDiskIOToDevice(spec.Config, spec.Pool, rootDev)
 		put.Devices["root"] = rootDev
 	}
 
@@ -572,7 +742,7 @@ func (d *Driver) configureClone(ctx context.Context, srv incusclient.InstanceSer
 		put.Devices["eth0"] = eth0
 		put.Devices["ssh"] = map[string]string{
 			"type":    "proxy",
-			"listen":  fmt.Sprintf("tcp:%s:%d", spec.Pool.Buildbox.Listen, vmspec.BuilderPort(spec.Pool, spec.N)),
+			"listen":  "tcp:" + net.JoinHostPort(spec.Pool.Buildbox.Listen, strconv.Itoa(vmspec.BuilderPort(spec.Pool, spec.N))),
 			"connect": fmt.Sprintf("tcp:0.0.0.0:%d", vmspec.BuilderGuestPort),
 			"nat":     "true",
 		}
@@ -586,19 +756,6 @@ func (d *Driver) configureClone(ctx context.Context, srv incusclient.InstanceSer
 		return fmt.Errorf("waiting for cloned VM %s configuration failed: %w", name, err)
 	}
 	return nil
-}
-
-func applyPoolDiskIOConfig(cfg *config.Config, pool *config.Pool, instCfg map[string]string, rootDev map[string]string) {
-	if cfg == nil || pool == nil {
-		return
-	}
-	applyPoolDiskIOToDevice(cfg, pool, rootDev)
-	d := cfg.PoolDiskIO(pool)
-	if p := priorityToIncus(d.Priority); p != "" {
-		instCfg["limits.disk.priority"] = p
-	} else {
-		delete(instCfg, "limits.disk.priority")
-	}
 }
 
 func applyPoolDiskIOToDevice(cfg *config.Config, pool *config.Pool, dev map[string]string) {
@@ -628,6 +785,9 @@ func applyPoolDiskIOToDevice(cfg *config.Config, pool *config.Pool, dev map[stri
 // packmule provisioning has created /run/packmule/ready.
 func (d *Driver) Start(ctx context.Context, name string) error {
 	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := d.requireOwner(); err != nil {
 		return err
 	}
 	if d.StateDir != "" {
@@ -678,7 +838,7 @@ func (d *Driver) waitReady(ctx context.Context, srv incusclient.InstanceServer, 
 	ticker := time.NewTicker(readyPollInterval)
 	defer ticker.Stop()
 
-	const probeScript = `if [ -f /run/packmule/failed ]; then echo FAILED; cat /run/packmule/failed; elif [ -f /run/packmule/ready ]; then echo READY; else echo WAITING; fi`
+	const probeScript = `if [ -f /run/packmule/ready ]; then echo READY; elif [ -f /run/packmule/failed ] || systemctl is-failed --quiet packmule-boot.service 2>/dev/null; then echo FAILED; cat /run/packmule/failed 2>/dev/null || true; journalctl -u packmule-boot.service -n 25 --no-pager 2>/dev/null || true; else echo WAITING; fi`
 	stoppedCount := 0
 	for {
 		st, _, err := srv.GetInstanceState(name)
@@ -727,6 +887,9 @@ func (d *Driver) Stop(ctx context.Context, name string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if err := d.requireOwner(); err != nil {
+		return err
+	}
 	srv, err := d.server()
 	if err != nil {
 		return err
@@ -751,6 +914,9 @@ func (d *Driver) Stop(ctx context.Context, name string) error {
 	if poErr == nil {
 		if stopped := d.waitStopped(ctx, srv, name, 30*time.Second); stopped {
 			return nil
+		}
+		if err := ctx.Err(); err != nil {
+			return err
 		}
 	}
 
@@ -799,6 +965,9 @@ func (d *Driver) ForceStop(ctx context.Context, name string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if err := d.requireOwner(); err != nil {
+		return err
+	}
 	srv, err := d.server()
 	if err != nil {
 		return err
@@ -824,13 +993,22 @@ func (d *Driver) ForceStop(ctx context.Context, name string) error {
 		}
 		return fmt.Errorf("force-stopping Incus VM %s failed: %w", name, err)
 	}
-	return op.WaitContext(ctx)
+	if err := op.WaitContext(ctx); err != nil {
+		if st2, _, serr := srv.GetInstanceState(name); serr == nil && st2.StatusCode == api.Stopped {
+			return nil
+		}
+		return err
+	}
+	return nil
 }
 
 // Delete removes the Incus VM and its root disk, force-stopping it first if
 // needed.
 func (d *Driver) Delete(ctx context.Context, name string) error {
 	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := d.requireOwner(); err != nil {
 		return err
 	}
 	srv, err := d.server()
@@ -844,7 +1022,7 @@ func (d *Driver) Delete(ctx context.Context, name string) error {
 		}
 		return fmt.Errorf("reading Incus VM %s failed: %w", name, err)
 	}
-	if inst.Config[cfgKeyOwner] != d.Owner {
+	if !d.owns(inst.Config) {
 		return fmt.Errorf("refusing to delete Incus VM %s: VM does not belong to this packmule config", name)
 	}
 	if inst.StatusCode != api.Stopped {
@@ -870,6 +1048,9 @@ func (d *Driver) SaveLogs(ctx context.Context, name string) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
+	if err := d.requireOwner(); err != nil {
+		return "", err
+	}
 	if d.StateDir == "" {
 		return "", nil
 	}
@@ -882,6 +1063,9 @@ func (d *Driver) SaveLogs(ctx context.Context, name string) (string, error) {
 	saved := 0
 
 	if inst, _, err := srv.GetInstance(name); err == nil {
+		if !d.owns(inst.Config) {
+			return "", fmt.Errorf("refusing to read logs of Incus VM %s: VM does not belong to this packmule config", name)
+		}
 		if raw, merr := yaml.Marshal(inst); merr == nil {
 			if err := os.MkdirAll(dst, 0o700); err != nil {
 				return "", err
@@ -945,9 +1129,12 @@ func (d *Driver) SaveLogs(ctx context.Context, name string) (string, error) {
 func (d *Driver) ensureNotForeign(srv incusclient.InstanceServer, name string) error {
 	existing, _, err := srv.GetInstance(name)
 	if err != nil {
-		return nil
+		if isNotFound(err) {
+			return nil
+		}
+		return fmt.Errorf("checking Incus VM %q in project %q failed: %w", name, d.project(), err)
 	}
-	if existing.Config[cfgKeyOwner] != d.Owner {
+	if !d.owns(existing.Config) {
 		return fmt.Errorf("Incus VM %q in project %q already exists and does not belong to this packmule config (set incus.project to separate fleets)", name, d.project())
 	}
 	return nil
@@ -968,13 +1155,26 @@ func (d *Driver) allocateStaticIPv4(srv incusclient.InstanceServer, netName, sel
 	if subnet == "" || subnet == "none" {
 		return "", fmt.Errorf("Incus network %q has no IPv4 subnet configured", netName)
 	}
+	insts, err := srv.GetInstancesAllProjects(api.InstanceTypeAny)
+	if err != nil {
+		return "", fmt.Errorf("listing Incus instances across projects for static IP allocation failed: %w", err)
+	}
 	used := map[netip.Addr]bool{}
-	if insts, err := srv.GetInstancesAllProjects(api.InstanceTypeAny); err == nil {
-		for _, in := range insts {
-			if in.Name == self {
-				continue
-			}
-			for _, dev := range in.Devices {
+	sameNameOtherProject := false
+	myProject := d.project()
+	for _, in := range insts {
+		inProj := in.Project
+		if inProj == "" {
+			inProj = "default"
+		}
+		if in.Name == self && inProj == myProject {
+			continue
+		}
+		if in.Name == self && inProj != myProject {
+			sameNameOtherProject = true
+		}
+		for _, devs := range []map[string]map[string]string{in.Devices, in.ExpandedDevices} {
+			for _, dev := range devs {
 				if ip, err := netip.ParseAddr(strings.TrimSpace(dev["ipv4.address"])); err == nil {
 					used[ip] = true
 				}
@@ -983,7 +1183,7 @@ func (d *Driver) allocateStaticIPv4(srv incusclient.InstanceServer, netName, sel
 	}
 	if leases, err := srv.GetNetworkLeases(netName); err == nil {
 		for _, l := range leases {
-			if l.Hostname == self {
+			if l.Hostname == self && !sameNameOtherProject {
 				continue
 			}
 			if ip, err := netip.ParseAddr(strings.TrimSpace(l.Address)); err == nil {
@@ -1106,6 +1306,31 @@ func (d *Driver) tryLock(lockName, busyMsg string) (*state.Lock, error) {
 			return nil, errors.New(busyMsg)
 		}
 		time.Sleep(lockRetry)
+	}
+}
+
+func (d *Driver) tryLockWait(ctx context.Context, lockName, busyMsg string, wait time.Duration) (*state.Lock, error) {
+	store, err := state.Open(d.StateDir)
+	if err != nil {
+		return nil, err
+	}
+	deadline := time.Now().Add(wait)
+	for {
+		lock, ok, err := store.TryLock(lockName)
+		if err != nil {
+			return nil, err
+		}
+		if ok {
+			return lock, nil
+		}
+		if time.Now().After(deadline) {
+			return nil, errors.New(busyMsg)
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(lockRetry):
+		}
 	}
 }
 

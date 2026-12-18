@@ -21,8 +21,8 @@ const (
 	// QEMU VMs so guest page-cache reclaim returns memory to the host.
 	balloonQEMUConf = "[device \"qemu_balloon\"]\nfree-page-reporting = \"on\"\n"
 	// bootScriptVersion bumps the base spec hash when the Incus boot wrapper
-	// changes.
-	bootScriptVersion = "v1"
+	// or network config changes.
+	bootScriptVersion = "v2"
 )
 
 var shortImageRe = regexp.MustCompile(`^([a-z]+)-([a-z0-9.]+)$`)
@@ -61,7 +61,14 @@ const bootWrapperScript = `#!/bin/bash
 set -Eeuo pipefail
 mkdir -p /run/packmule /var/lib/packmule /etc/packmule
 rm -f /run/packmule/ready /run/packmule/failed
-trap 'printf "packmule boot failed at line %s: %s\n" "$LINENO" "$BASH_COMMAND" > /run/packmule/failed' ERR
+
+on_exit() {
+  local rc=$?
+  if [ "$rc" -ne 0 ] && [ ! -f /run/packmule/ready ] && [ ! -f /run/packmule/failed ]; then
+    printf "packmule boot failed (exit %s)\n" "$rc" > /run/packmule/failed
+  fi
+}
+trap on_exit EXIT
 
 if [ -f /etc/packmule/env ]; then
   set -a
@@ -79,32 +86,56 @@ if [ -n "$cache_disk" ]; then
   case $cache_disk in
     *[!a-z0-9-]*|-*) echo "packmule: cache disk name '$cache_disk' is not valid" >&2; exit 1 ;;
   esac
-  dev="/dev/disk/by-id/scsi-0QEMU_QEMU_HARDDISK_incus_cache"
-  for _ in $(seq 1 30); do
-    [ -b "$dev" ] && break
-    sleep 0.5
-  done
-  if [ ! -b "$dev" ]; then
-    echo "packmule: cache disk device $dev did not appear" >&2
-    exit 1
-  fi
-  fstype=$(blkid -o value -s TYPE "$dev" 2>/dev/null || true)
-  if [ -z "$fstype" ]; then
-    mkfs.ext4 -F -L "lima-${cache_disk}" "$dev"
-  elif [ "$fstype" = "ext4" ]; then
-    # Repair minor inconsistencies after an unclean stop and expand the
-    # filesystem automatically if the custom block volume was resized.
-    e2fsck -pf "$dev" >/dev/null 2>&1 || [ $? -le 2 ]
-    resize2fs "$dev" >/dev/null 2>&1 || true
-  fi
   cache_mnt="/mnt/lima-${cache_disk}"
   mkdir -p "$cache_mnt"
   if ! mountpoint -q "$cache_mnt"; then
+    dev=""
+    for _ in $(seq 1 30); do
+      for cand in /dev/disk/by-id/scsi-0QEMU_QEMU_HARDDISK_incus_cache /dev/disk/by-id/virtio-incus_cache; do
+        if [ -b "$cand" ]; then
+          dev="$cand"
+          break
+        fi
+      done
+      [ -n "$dev" ] && break
+      sleep 0.5
+    done
+    if [ -z "$dev" ]; then
+      echo "packmule: cache disk device for incus_cache did not appear" >&2
+      exit 1
+    fi
+    rc=0
+    fstype=$(blkid -p -o value -s TYPE "$dev" 2>/dev/null) || rc=$?
+    if [ "$rc" -eq 2 ]; then
+      mkfs.ext4 -F -L "lima-${cache_disk}" "$dev"
+    elif [ "$rc" -ne 0 ]; then
+      echo "packmule: blkid failed on $dev (exit $rc); refusing to format" >&2
+      exit 1
+    elif [ "$fstype" = "ext4" ]; then
+      # Replay journal and repair minor inconsistencies only if dirty.
+      fsck_rc=0
+      e2fsck -p "$dev" >/dev/null 2>&1 || fsck_rc=$?
+      if [ "$fsck_rc" -ge 4 ]; then
+        echo "packmule: e2fsck failed on $dev (exit $fsck_rc)" >&2
+        exit 1
+      fi
+    fi
     mount -o noatime,commit=30 "$dev" "$cache_mnt"
+    # Grow ext4 online if the custom block volume was resized.
+    if [ "$rc" -eq 0 ] && [ "$fstype" = "ext4" ]; then
+      resize2fs "$dev" >/dev/null 2>&1 || true
+    fi
   fi
 fi
 
-exec /etc/packmule/provision.sh
+/etc/packmule/provision.sh
+
+# Reset machine-id on the base image after provisioning so each clone gets its
+# own unique machine-id (and DHCP DUID) on first boot.
+if [ "${PARAM_PackmuleBase:-}" = "1" ]; then
+  truncate -s 0 /etc/machine-id 2>/dev/null || true
+  rm -f /var/lib/dbus/machine-id
+fi
 `
 
 const bootServiceUnit = `[Unit]
@@ -134,7 +165,7 @@ type cloudConfig struct {
 }
 
 // renderEnv formats /etc/packmule/env with safely single-quoted values.
-func renderEnv(meta map[string]string) string {
+func renderEnv(meta map[string]string, base bool) string {
 	keys := []string{vm.MetaOwner, vm.MetaPool, vm.MetaKind, vm.MetaSpec, vm.MetaCacheDisk}
 	var b strings.Builder
 	for _, k := range keys {
@@ -144,6 +175,9 @@ func renderEnv(meta map[string]string) string {
 		}
 		quoted := "'" + strings.ReplaceAll(v, "'", `'\''`) + "'"
 		fmt.Fprintf(&b, "PARAM_%s=%s\n", k, quoted)
+	}
+	if base {
+		b.WriteString("PARAM_PackmuleBase='1'\n")
 	}
 	return b.String()
 }
@@ -163,6 +197,7 @@ type netplanConfig struct {
 type netplanEthSpec struct {
 	Match          map[string]string      `yaml:"match"`
 	DHCP4          bool                   `yaml:"dhcp4"`
+	DHCPIdentifier string                 `yaml:"dhcp-identifier,omitempty"`
 	DHCP4Overrides map[string]bool        `yaml:"dhcp4-overrides,omitempty"`
 	Nameservers    *netplanNameserverSpec `yaml:"nameservers,omitempty"`
 }
@@ -172,12 +207,13 @@ type netplanNameserverSpec struct {
 }
 
 // RenderNetworkConfig builds cloud-init.network-config so the VM's VirtIO NIC
-// uses DHCPv4 for addressing and routing while sending DNS queries directly to
-// cfg.Incus.DNS (public resolvers that egress: internet allows).
+// uses DHCPv4 keyed by MAC address (preventing DUID collisions across clones)
+// while sending DNS queries directly to cfg.Incus.DNS.
 func RenderNetworkConfig(dns []string) (string, error) {
 	spec := netplanEthSpec{
-		Match: map[string]string{"driver": "virtio_net"},
-		DHCP4: true,
+		Match:          map[string]string{"driver": "virtio_net"},
+		DHCP4:          true,
+		DHCPIdentifier: "mac",
 	}
 	if len(dns) > 0 {
 		spec.DHCP4Overrides = map[string]bool{"use-dns": false}
@@ -203,7 +239,7 @@ func RenderCloudInit(cfg *config.Config, pool *config.Pool, meta map[string]stri
 		{
 			Path:        "/etc/packmule/env",
 			Permissions: "0600",
-			Content:     renderEnv(meta),
+			Content:     renderEnv(meta, base),
 		},
 	}
 	if base {
@@ -252,17 +288,21 @@ func RenderCloudInit(cfg *config.Config, pool *config.Pool, meta map[string]stri
 }
 
 type specFingerprint struct {
-	Backend     string   `json:"backend"`
-	BootVersion string   `json:"boot_version"`
-	Image       ImageRef `json:"image"`
-	CPUs        int      `json:"cpus"`
-	MemoryMiB   int64    `json:"memory_mib"`
-	DiskMiB     int64    `json:"disk_mib"`
-	DNS         []string `json:"dns"`
-	Balloon     string   `json:"balloon"`
-	Pool        string   `json:"pool"`
-	Kind        string   `json:"kind"`
-	Provision   string   `json:"provision"`
+	Backend        string   `json:"backend"`
+	BootVersion    string   `json:"boot_version"`
+	Image          ImageRef `json:"image"`
+	CPUs           int      `json:"cpus"`
+	MemoryMiB      int64    `json:"memory_mib"`
+	DiskMiB        int64    `json:"disk_mib"`
+	StoragePool    string   `json:"storage_pool,omitempty"`
+	Network        string   `json:"network,omitempty"`
+	DNS            []string `json:"dns"`
+	Balloon        string   `json:"balloon"`
+	Pool           string   `json:"pool"`
+	Kind           string   `json:"kind"`
+	BuildboxListen string   `json:"buildbox_listen,omitempty"`
+	BuildboxPort   int      `json:"buildbox_port,omitempty"`
+	Provision      string   `json:"provision"`
 }
 
 // ComputeSpecHash returns the deterministic 16-hex spec hash for an Incus pool
@@ -280,11 +320,17 @@ func ComputeSpecHash(cfg *config.Config, pool *config.Pool) (string, error) {
 		CPUs:        pool.CPUs,
 		MemoryMiB:   pool.Memory.MiB(),
 		DiskMiB:     pool.Disk.MiB(),
+		StoragePool: cfg.Incus.StoragePool,
+		Network:     cfg.Incus.Network,
 		DNS:         cfg.Incus.DNS,
 		Balloon:     balloonQEMUConf,
 		Pool:        pool.Name,
 		Kind:        pool.Kind,
 		Provision:   script,
+	}
+	if pool.Kind == config.KindBuildbox && pool.Buildbox != nil {
+		fp.BuildboxListen = pool.Buildbox.Listen
+		fp.BuildboxPort = pool.Buildbox.Port
 	}
 	b, err := json.Marshal(fp)
 	if err != nil {

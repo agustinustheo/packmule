@@ -29,6 +29,9 @@ func (d *Driver) ListDisks(ctx context.Context) ([]vm.Disk, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	if err := d.requireOwner(); err != nil {
+		return nil, err
+	}
 	srv, err := d.server()
 	if err != nil {
 		return nil, err
@@ -43,7 +46,7 @@ func (d *Driver) ListDisks(ctx context.Context) ([]vm.Disk, error) {
 	}
 	var out []vm.Disk
 	for _, v := range vols {
-		if v.Type != "custom" || v.Config[cfgKeyOwner] != d.Owner {
+		if v.Type != "custom" || !d.owns(v.Config) {
 			continue
 		}
 		out = append(out, vm.Disk{
@@ -62,6 +65,9 @@ func (d *Driver) CreateDisk(ctx context.Context, name string, size config.Size) 
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if err := d.requireOwner(); err != nil {
+		return err
+	}
 	srv, err := d.server()
 	if err != nil {
 		return err
@@ -71,7 +77,7 @@ func (d *Driver) CreateDisk(ctx context.Context, name string, size config.Size) 
 		return err
 	}
 	if existing, _, err := srv.GetStoragePoolVolume(pool, "custom", name); err == nil {
-		if existing.Config[cfgKeyOwner] != d.Owner {
+		if !d.owns(existing.Config) {
 			return fmt.Errorf("Incus volume %q in pool %q already exists and does not belong to this packmule config (set incus.project to separate fleets)", name, pool)
 		}
 		return nil
@@ -99,6 +105,9 @@ func (d *Driver) ResizeDisk(ctx context.Context, name string, size config.Size) 
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if err := d.requireOwner(); err != nil {
+		return err
+	}
 	srv, err := d.server()
 	if err != nil {
 		return err
@@ -111,7 +120,7 @@ func (d *Driver) ResizeDisk(ctx context.Context, name string, size config.Size) 
 	if err != nil {
 		return fmt.Errorf("reading Incus cache volume %s failed: %w", name, err)
 	}
-	if vol.Config[cfgKeyOwner] != d.Owner {
+	if !d.owns(vol.Config) {
 		return fmt.Errorf("refusing to resize Incus volume %q: volume does not belong to this packmule config", name)
 	}
 	put := vol.Writable()
@@ -130,6 +139,9 @@ func (d *Driver) DeleteDisk(ctx context.Context, name string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if err := d.requireOwner(); err != nil {
+		return err
+	}
 	srv, err := d.server()
 	if err != nil {
 		return err
@@ -145,7 +157,7 @@ func (d *Driver) DeleteDisk(ctx context.Context, name string) error {
 		}
 		return fmt.Errorf("reading Incus cache volume %s failed: %w", name, err)
 	}
-	if vol.Config[cfgKeyOwner] != d.Owner {
+	if !d.owns(vol.Config) {
 		return fmt.Errorf("refusing to delete Incus volume %q: volume does not belong to this packmule config", name)
 	}
 	if err := srv.DeleteStoragePoolVolume(pool, "custom", name); err != nil && !isNotFound(err) {
@@ -154,11 +166,14 @@ func (d *Driver) DeleteDisk(ctx context.Context, name string) error {
 	return nil
 }
 
-// SetDiskIO applies disk I/O caps to an Incus VM's disk devices (live) and
-// disk priority (when stopped; Incus 6.0 rejects live priority updates, so
-// priority is applied declaratively in CreateBase and Clone).
-func (d *Driver) SetDiskIO(ctx context.Context, name string, lim diskio.Limits, priority string) ([]string, error) {
+// SetDiskIO applies disk I/O bandwidth or IOPS caps to an Incus VM's disk
+// devices. Incus QEMU VMs do not enforce limits.disk.priority (that setting
+// applies only to LXC containers), so priority is ignored here.
+func (d *Driver) SetDiskIO(ctx context.Context, name string, lim diskio.Limits, _ string) ([]string, error) {
 	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := d.requireOwner(); err != nil {
 		return nil, err
 	}
 	srv, err := d.server()
@@ -169,7 +184,7 @@ func (d *Driver) SetDiskIO(ctx context.Context, name string, lim diskio.Limits, 
 	if err != nil {
 		return nil, fmt.Errorf("reading Incus VM %s failed: %w", name, err)
 	}
-	if inst.Config[cfgKeyOwner] != d.Owner {
+	if !d.owns(inst.Config) {
 		return nil, fmt.Errorf("refusing to modify Incus VM %s: VM does not belong to this packmule config", name)
 	}
 	put := inst.Writable()
@@ -215,29 +230,10 @@ func (d *Driver) SetDiskIO(ctx context.Context, name string, lim diskio.Limits, 
 		changedDevs = append(changedDevs, devName)
 	}
 
-	var changed []string
-	if len(changedDevs) > 0 {
-		changed = append(changed, "caps on "+strings.Join(changedDevs, ", "))
-	}
-
-	wantPrio := priorityToIncus(priority)
-	curPrio := inst.ExpandedConfig["limits.disk.priority"]
-	if inst.StatusCode != api.Running && curPrio != wantPrio {
-		if wantPrio == "" {
-			delete(put.Config, "limits.disk.priority")
-		} else {
-			put.Config["limits.disk.priority"] = wantPrio
-		}
-		p := priority
-		if p == "" {
-			p = "normal"
-		}
-		changed = append(changed, "priority "+p)
-	}
-
-	if len(changed) == 0 {
+	if len(changedDevs) == 0 {
 		return nil, nil
 	}
+	changed := []string{"caps on " + strings.Join(changedDevs, ", ")}
 	op, err := srv.UpdateInstance(name, put, etag)
 	if err != nil {
 		return nil, fmt.Errorf("updating disk limits on Incus VM %s failed: %w", name, err)
@@ -248,10 +244,14 @@ func (d *Driver) SetDiskIO(ctx context.Context, name string, lim diskio.Limits, 
 	return changed, nil
 }
 
-// DiskIO reads the disk limits and I/O priority configured on an Incus VM.
+// DiskIO reads the disk limits configured on an Incus VM. Priority is always
+// reported as "normal" because Incus QEMU VMs do not enforce disk priority.
 func (d *Driver) DiskIO(ctx context.Context, name string) (vm.DiskState, error) {
 	st := vm.DiskState{QEMU: true, Priority: "normal"}
 	if err := ctx.Err(); err != nil {
+		return st, err
+	}
+	if err := d.requireOwner(); err != nil {
 		return st, err
 	}
 	srv, err := d.server()
@@ -262,7 +262,9 @@ func (d *Driver) DiskIO(ctx context.Context, name string) (vm.DiskState, error) 
 	if err != nil {
 		return st, err
 	}
-	st.Priority = incusToPriority(inst.ExpandedConfig["limits.disk.priority"])
+	if !d.owns(inst.Config) {
+		return st, fmt.Errorf("refusing to read Incus VM %s: VM does not belong to this packmule config", name)
+	}
 	if root, ok := inst.ExpandedDevices["root"]; ok {
 		st.Limits.ReadBps, st.Limits.ReadIOPS = parseIOLimit(root["limits.read"])
 		st.Limits.WriteBps, st.Limits.WriteIOPS = parseIOLimit(root["limits.write"])
@@ -302,36 +304,6 @@ func parseIOLimit(s string) (bps, iops int64) {
 		return 0, v
 	}
 	return parseByteSize(s), 0
-}
-
-func priorityToIncus(p string) string {
-	switch p {
-	case "low":
-		return "2"
-	case "idle":
-		return "0"
-	default:
-		return ""
-	}
-}
-
-func incusToPriority(v string) string {
-	v = strings.TrimSpace(v)
-	if v == "" {
-		return "normal"
-	}
-	n, err := strconv.Atoi(v)
-	if err != nil {
-		return "normal"
-	}
-	switch {
-	case n <= 0:
-		return "idle"
-	case n <= 3:
-		return "low"
-	default:
-		return "normal"
-	}
 }
 
 // parseVolumeInstance extracts the attached instance name from an Incus

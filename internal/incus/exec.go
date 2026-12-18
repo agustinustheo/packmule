@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/agustinustheo/packmule/internal/vm"
 	"github.com/gorilla/websocket"
@@ -17,6 +18,78 @@ import (
 	"github.com/lxc/incus/v6/shared/api"
 	"golang.org/x/term"
 )
+
+// syncBuffer is a concurrency-safe bytes.Buffer for Incus exec stdout/stderr
+// streams, which the Incus client writes to from background websocket
+// goroutines.
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) Bytes() []byte {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	out := make([]byte, b.buf.Len())
+	copy(out, b.buf.Bytes())
+	return out
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+// execControl serializes writes to the Incus exec control websocket so two
+// goroutines can never write concurrently (which panics in gorilla/websocket).
+type execControl struct {
+	mu       sync.Mutex
+	conn     *websocket.Conn
+	signaled bool
+	closed   bool
+}
+
+func (c *execControl) attach(conn *websocket.Conn) {
+	c.mu.Lock()
+	c.conn = conn
+	c.mu.Unlock()
+}
+
+func (c *execControl) detach() {
+	c.mu.Lock()
+	c.closed = true
+	c.conn = nil
+	c.mu.Unlock()
+}
+
+func (c *execControl) send(msg api.InstanceExecControl) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed || c.conn == nil {
+		return nil
+	}
+	return c.conn.WriteJSON(msg)
+}
+
+func (c *execControl) killOnce() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed || c.conn == nil || c.signaled {
+		return
+	}
+	c.signaled = true
+	_ = c.conn.WriteJSON(api.InstanceExecControl{
+		Command: "signal",
+		Signal:  sigkillNum(),
+	})
+}
 
 func defaultGuestEnv(interactive bool) map[string]string {
 	env := map[string]string{
@@ -33,30 +106,37 @@ func defaultGuestEnv(interactive bool) map[string]string {
 	return env
 }
 
-func sendExecControl(conn *websocket.Conn, msg api.InstanceExecControl) error {
-	if conn == nil {
-		return nil
+// stripLeadingSudo removes a bare leading "sudo" (with no flags such as "-u")
+// because Incus ExecInstance already executes as UID 0. Avoiding sudo on every
+// 15-second guest probe saves fork/PAM overhead and auth.log SSD writes.
+func stripLeadingSudo(args []string) []string {
+	if len(args) > 1 && args[0] == "sudo" && !strings.HasPrefix(args[1], "-") {
+		return args[1:]
 	}
-	return conn.WriteJSON(msg)
+	return args
 }
 
-func execReturnCode(op incusclient.Operation) int {
+func execReturnCode(op incusclient.Operation) (int, error) {
 	if op == nil {
-		return -1
+		return -1, errors.New("incus exec returned nil operation")
 	}
 	meta := op.Get().Metadata
 	if meta == nil {
-		return 0
+		return -1, errors.New("incus exec completed without exit-code metadata")
 	}
-	switch v := meta["return"].(type) {
+	raw, ok := meta["return"]
+	if !ok {
+		return -1, errors.New("incus exec completed without a return code")
+	}
+	switch v := raw.(type) {
 	case float64:
-		return int(v)
+		return int(v), nil
 	case int:
-		return v
+		return v, nil
 	case int64:
-		return int(v)
+		return int(v), nil
 	default:
-		return 0
+		return -1, fmt.Errorf("incus exec returned unexpected exit-code type %T", raw)
 	}
 }
 
@@ -66,9 +146,13 @@ func (d *Driver) Shell(ctx context.Context, name string, stdin io.Reader, args .
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	if err := d.requireOwner(); err != nil {
+		return nil, err
+	}
 	if len(args) == 0 {
 		return nil, fmt.Errorf("command in VM %s failed: empty command", name)
 	}
+	args = stripLeadingSudo(args)
 	srv, err := d.server()
 	if err != nil {
 		return nil, err
@@ -76,11 +160,10 @@ func (d *Driver) Shell(ctx context.Context, name string, stdin io.Reader, args .
 	if stdin == nil {
 		stdin = bytes.NewReader(nil)
 	}
-	var stdout, stderr bytes.Buffer
+	var stdout, stderr syncBuffer
 	dataDone := make(chan bool)
 	execDone := make(chan struct{})
-	var ctrlMu sync.Mutex
-	var ctrlConn *websocket.Conn
+	var ctrl execControl
 
 	execArgs := &incusclient.InstanceExecArgs{
 		Stdin:    stdin,
@@ -88,15 +171,11 @@ func (d *Driver) Shell(ctx context.Context, name string, stdin io.Reader, args .
 		Stderr:   &stderr,
 		DataDone: dataDone,
 		Control: func(conn *websocket.Conn) {
-			ctrlMu.Lock()
-			ctrlConn = conn
-			ctrlMu.Unlock()
+			ctrl.attach(conn)
+			defer ctrl.detach()
 			select {
 			case <-ctx.Done():
-				_ = sendExecControl(conn, api.InstanceExecControl{
-					Command: "signal",
-					Signal:  sigkillNum(),
-				})
+				ctrl.killOnce()
 			case <-execDone:
 			}
 		},
@@ -116,21 +195,18 @@ func (d *Driver) Shell(ctx context.Context, name string, stdin io.Reader, args .
 	}
 
 	waitErr := op.WaitContext(ctx)
-	close(execDone)
 	if waitErr != nil {
-		ctrlMu.Lock()
-		c := ctrlConn
-		ctrlMu.Unlock()
-		if c != nil {
-			_ = sendExecControl(c, api.InstanceExecControl{
-				Command: "signal",
-				Signal:  sigkillNum(),
-			})
-		}
+		ctrl.killOnce()
+		close(execDone)
 		_ = op.Cancel()
-		msg := trimStderr(stderr.String())
-		return stdout.Bytes(), &vm.ShellError{VM: name, Err: waitErr, Stderr: msg, Code: -1}
+		// Briefly allow websocket readers to flush trailing stderr before reading.
+		select {
+		case <-dataDone:
+		case <-time.After(100 * time.Millisecond):
+		}
+		return stdout.Bytes(), &vm.ShellError{VM: name, Err: waitErr, Stderr: trimStderr(stderr.String()), Code: -1}
 	}
+	close(execDone)
 
 	select {
 	case <-dataDone:
@@ -138,7 +214,16 @@ func (d *Driver) Shell(ctx context.Context, name string, stdin io.Reader, args .
 		return stdout.Bytes(), &vm.ShellError{VM: name, Err: ctx.Err(), Stderr: trimStderr(stderr.String()), Code: -1}
 	}
 
-	if code := execReturnCode(op); code != 0 {
+	code, cerr := execReturnCode(op)
+	if cerr != nil {
+		return stdout.Bytes(), &vm.ShellError{
+			VM:     name,
+			Err:    cerr,
+			Stderr: trimStderr(stderr.String()),
+			Code:   -1,
+		}
+	}
+	if code != 0 {
 		return stdout.Bytes(), &vm.ShellError{
 			VM:     name,
 			Err:    fmt.Errorf("exit status %d", code),
@@ -154,6 +239,9 @@ func (d *Driver) Shell(ctx context.Context, name string, stdin io.Reader, args .
 // is a terminal.
 func (d *Driver) InteractiveShell(ctx context.Context, name string, args []string, stdin io.Reader, stdout, stderr io.Writer) (int, error) {
 	if err := ctx.Err(); err != nil {
+		return 1, err
+	}
+	if err := d.requireOwner(); err != nil {
 		return 1, err
 	}
 	srv, err := d.server()
@@ -185,10 +273,13 @@ func (d *Driver) InteractiveShell(ctx context.Context, name string, args []strin
 	}
 	dataDone := make(chan bool)
 	execDone := make(chan struct{})
+	var ctrl execControl
 
 	var controlFn func(*websocket.Conn)
 	if interactive {
 		controlFn = func(conn *websocket.Conn) {
+			ctrl.attach(conn)
+			defer ctrl.detach()
 			winch := make(chan os.Signal, 4)
 			notifyWinch(winch)
 			defer stopNotify(winch)
@@ -197,7 +288,7 @@ func (d *Driver) InteractiveShell(ctx context.Context, name string, args []strin
 				if err != nil || w <= 0 || h <= 0 {
 					return
 				}
-				_ = sendExecControl(conn, api.InstanceExecControl{
+				_ = ctrl.send(api.InstanceExecControl{
 					Command: "window-resize",
 					Args: map[string]string{
 						"width":  strconv.Itoa(w),
@@ -211,10 +302,7 @@ func (d *Driver) InteractiveShell(ctx context.Context, name string, args []strin
 				case <-winch:
 					sendResize()
 				case <-ctx.Done():
-					_ = sendExecControl(conn, api.InstanceExecControl{
-						Command: "signal",
-						Signal:  sigkillNum(),
-					})
+					ctrl.killOnce()
 					return
 				case <-execDone:
 					return
@@ -223,12 +311,11 @@ func (d *Driver) InteractiveShell(ctx context.Context, name string, args []strin
 		}
 	} else {
 		controlFn = func(conn *websocket.Conn) {
+			ctrl.attach(conn)
+			defer ctrl.detach()
 			select {
 			case <-ctx.Done():
-				_ = sendExecControl(conn, api.InstanceExecControl{
-					Command: "signal",
-					Signal:  sigkillNum(),
-				})
+				ctrl.killOnce()
 			case <-execDone:
 			}
 		}
@@ -256,20 +343,23 @@ func (d *Driver) InteractiveShell(ctx context.Context, name string, args []strin
 		return 1, err
 	}
 	waitErr := op.WaitContext(ctx)
-	close(execDone)
 	if waitErr != nil {
+		ctrl.killOnce()
+		close(execDone)
 		_ = op.Cancel()
-		if errors.Is(waitErr, context.Canceled) || errors.Is(waitErr, context.DeadlineExceeded) {
-			return 1, waitErr
-		}
 		return 1, waitErr
 	}
+	close(execDone)
 	select {
 	case <-dataDone:
 	case <-ctx.Done():
 		return 1, ctx.Err()
 	}
-	return execReturnCode(op), nil
+	code, cerr := execReturnCode(op)
+	if cerr != nil {
+		return 1, cerr
+	}
+	return code, nil
 }
 
 func trimStderr(s string) string {

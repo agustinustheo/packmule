@@ -102,10 +102,17 @@ func TestRenderCloudInitAndSpecHash(t *testing.T) {
 		"/etc/systemd/resolved.conf.d/60-packmule.conf",
 		"scsi-0QEMU_QEMU_HARDDISK_incus_cache",
 		"noatime,commit=30",
+		"PARAM_PackmuleBase='1'",
+		"trap on_exit EXIT",
+		"blkid -p",
+		"e2fsck -p ",
 	} {
 		if !strings.Contains(baseUD, want) {
 			t.Errorf("base cloud-init missing %q", want)
 		}
+	}
+	if strings.Contains(baseUD, "e2fsck -pf") {
+		t.Error("base boot wrapper must not force full e2fsck -pf on every boot")
 	}
 
 	cloneUD, err := RenderCloudInit(cfg, pool, map[string]string{
@@ -121,6 +128,9 @@ func TestRenderCloudInitAndSpecHash(t *testing.T) {
 	if !strings.Contains(cloneUD, "PARAM_PackmuleCacheDisk='ci-1'") {
 		t.Errorf("clone cloud-init missing cache disk param:\n%s", cloneUD)
 	}
+	if strings.Contains(cloneUD, "PARAM_PackmuleBase") {
+		t.Errorf("clone cloud-init must not set PARAM_PackmuleBase:\n%s", cloneUD)
+	}
 	if strings.Contains(cloneUD, "/etc/packmule/provision.sh") {
 		t.Errorf("clone cloud-init should not rewrite provision.sh")
 	}
@@ -129,14 +139,35 @@ func TestRenderCloudInitAndSpecHash(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"driver: virtio_net", "use-dns: false", "1.1.1.1", "8.8.8.8"} {
+	for _, want := range []string{"driver: virtio_net", "dhcp-identifier: mac", "use-dns: false", "1.1.1.1", "8.8.8.8"} {
 		if !strings.Contains(nc, want) {
 			t.Errorf("network-config missing %q:\n%s", want, nc)
 		}
 	}
+
+	// Changing buildbox.listen, buildbox.port, storage_pool, or network must alter SpecHash.
+	boxPool := &config.Pool{
+		Name: "build", Kind: config.KindBuildbox, CPUs: 2, Memory: 4 * config.GiB, Disk: 30 * config.GiB,
+		Template: "ubuntu-24.04", Egress: config.EgressInternet,
+		Buildbox: &config.BuildboxSpec{Listen: "127.0.0.1", Port: 2222},
+	}
+	hb1, err := ComputeSpecHash(cfg, boxPool)
+	if err != nil {
+		t.Fatal(err)
+	}
+	boxPool2 := *boxPool
+	boxPool2.Buildbox = &config.BuildboxSpec{Listen: "100.64.0.10", Port: 2222}
+	if hb2, err := ComputeSpecHash(cfg, &boxPool2); err != nil || hb2 == hb1 {
+		t.Fatalf("buildbox.listen change must alter spec hash: %q vs %q", hb2, hb1)
+	}
+	cfgPool2 := *cfg
+	cfgPool2.Incus.StoragePool = "fast"
+	if hb3, err := ComputeSpecHash(&cfgPool2, boxPool); err != nil || hb3 == hb1 {
+		t.Fatalf("incus.storage_pool change must alter spec hash: %q vs %q", hb3, hb1)
+	}
 }
 
-func TestDiskIOLimitAndPriorityConversions(t *testing.T) {
+func TestDiskIOLimitConversions(t *testing.T) {
 	if got := formatIOLimit(60<<20, 0); got != "60MiB" {
 		t.Errorf("formatIOLimit(60MiB) = %q", got)
 	}
@@ -158,23 +189,6 @@ func TestDiskIOLimitAndPriorityConversions(t *testing.T) {
 	}
 	if bps, iops := parseIOLimit("1500iops"); bps != 0 || iops != 1500 {
 		t.Errorf("parseIOLimit(1500iops) = %d, %d", bps, iops)
-	}
-
-	for _, tc := range []struct {
-		p     string
-		incus string
-		back  string
-	}{
-		{"normal", "", "normal"},
-		{"low", "2", "low"},
-		{"idle", "0", "idle"},
-	} {
-		if got := priorityToIncus(tc.p); got != tc.incus {
-			t.Errorf("priorityToIncus(%q) = %q, want %q", tc.p, got, tc.incus)
-		}
-		if got := incusToPriority(tc.incus); got != tc.back {
-			t.Errorf("incusToPriority(%q) = %q, want %q", tc.incus, got, tc.back)
-		}
 	}
 }
 
@@ -217,38 +231,47 @@ func TestParseVolumeInstanceAndByteSize(t *testing.T) {
 }
 
 func TestInstanceToVM(t *testing.T) {
-	in := api.InstanceFull{
-		Instance: api.Instance{
-			Name:       "packmule-build-1",
-			StatusCode: api.Running,
-			InstancePut: api.InstancePut{
-				Config: map[string]string{
-					cfgKeyOwner: "owner1",
-					cfgKeyPool:  "build",
-					cfgKeyKind:  config.KindBuildbox,
-					cfgKeySpec:  "deadbeef",
-				},
-			},
-			ExpandedConfig: map[string]string{
-				"limits.cpu":    "4",
-				"limits.memory": "6GiB",
+	in := api.Instance{
+		Name:       "packmule-build-1",
+		StatusCode: api.Running,
+		InstancePut: api.InstancePut{
+			Config: map[string]string{
+				cfgKeyOwner: "owner1",
+				cfgKeyPool:  "build",
+				cfgKeyKind:  config.KindBuildbox,
+				cfgKeySpec:  "deadbeef",
 			},
 		},
-		State: &api.InstanceState{
-			Pid: 4321,
-			Network: map[string]api.InstanceStateNetwork{
-				"lo":      {Addresses: []api.InstanceStateNetworkAddress{{Family: "inet", Scope: "local", Address: "127.0.0.1"}}},
-				"docker0": {Addresses: []api.InstanceStateNetworkAddress{{Family: "inet", Scope: "global", Address: "172.17.0.1"}}},
-				"enp5s0":  {Addresses: []api.InstanceStateNetworkAddress{{Family: "inet", Scope: "global", Address: "10.138.245.20"}}},
-			},
+		ExpandedConfig: map[string]string{
+			"limits.cpu":           "4",
+			"limits.memory":        "6GiB",
+			"volatile.eth0.hwaddr": "00:16:3e:aa:bb:cc",
 		},
 	}
-	got := instanceToVM(in)
+	st := &api.InstanceState{
+		Pid: 4321,
+		Network: map[string]api.InstanceStateNetwork{
+			"lo":         {Addresses: []api.InstanceStateNetworkAddress{{Family: "inet", Scope: "local", Address: "127.0.0.1"}}},
+			"cni0":       {Hwaddr: "00:11:22:33:44:55", Addresses: []api.InstanceStateNetworkAddress{{Family: "inet", Scope: "global", Address: "10.244.0.1"}}},
+			"tailscale0": {Hwaddr: "00:11:22:33:44:66", Addresses: []api.InstanceStateNetworkAddress{{Family: "inet", Scope: "global", Address: "100.64.0.9"}}},
+			"docker0":    {Addresses: []api.InstanceStateNetworkAddress{{Family: "inet", Scope: "global", Address: "172.17.0.1"}}},
+			"enp5s0":     {Hwaddr: "00:16:3e:aa:bb:cc", Addresses: []api.InstanceStateNetworkAddress{{Family: "inet", Scope: "global", Address: "10.138.245.20"}}},
+		},
+	}
+	got := instanceToVM(in, st)
 	if got.Status != vm.StatusRunning || got.CPUs != 4 || got.Memory != 6<<30 || got.DriverPID != 4321 || !got.TracksRSS || got.VMType != "incus" || got.Address != "10.138.245.20" {
 		t.Fatalf("instanceToVM = %+v", got)
 	}
 	if got.Meta(vm.MetaPool) != "build" || got.Meta(vm.MetaSpec) != "deadbeef" {
 		t.Fatalf("metadata = %+v", got.Metadata)
+	}
+
+	// Stopping VM with live QEMU PID still reports DriverPID so OtherVMs ignores it.
+	inStopping := in
+	inStopping.StatusCode = api.Stopping
+	gotStopping := instanceToVM(inStopping, &api.InstanceState{Pid: 4321})
+	if gotStopping.Status != vm.StatusBroken || gotStopping.DriverPID != 4321 || gotStopping.Address != "" {
+		t.Fatalf("stopping instanceToVM = %+v", gotStopping)
 	}
 }
 
@@ -292,9 +315,25 @@ func (f *fakeServer) UseProject(string) incusclient.InstanceServer { return f }
 
 func (f *fakeServer) GetServer() (*api.Server, string, error) {
 	return &api.Server{
-		Environment: api.ServerEnvironment{ServerVersion: f.version},
+		Environment: api.ServerEnvironment{ServerVersion: f.version, Driver: "lxc | qemu"},
 	}, "etag", nil
 }
+
+func (f *fakeServer) GetProject(name string) (*api.Project, string, error) {
+	return &api.Project{Name: name}, "etag", nil
+}
+
+func (f *fakeServer) GetStoragePoolResources(string) (*api.ResourcesStoragePool, error) {
+	return &api.ResourcesStoragePool{
+		Space: api.ResourcesStoragePoolSpace{Total: 100 << 30, Used: 20 << 30},
+	}, nil
+}
+
+func (f *fakeServer) GetImageAliasType(imageType, name string) (*api.ImageAliasesEntry, string, error) {
+	return nil, "", api.StatusErrorf(404, "not found")
+}
+
+func (f *fakeServer) GetImages() ([]api.Image, error) { return nil, nil }
 
 func (f *fakeServer) GetProfile(name string) (*api.Profile, string, error) {
 	return &api.Profile{
@@ -329,6 +368,14 @@ func (f *fakeServer) GetNetwork(name string) (*api.Network, string, error) {
 }
 
 func (f *fakeServer) GetNetworkLeases(string) ([]api.NetworkLease, error) { return nil, nil }
+
+func (f *fakeServer) GetInstances(api.InstanceType) ([]api.Instance, error) {
+	var out []api.Instance
+	for _, in := range f.instances {
+		out = append(out, in.Instance)
+	}
+	return out, nil
+}
 
 func (f *fakeServer) GetInstancesFull(api.InstanceType) ([]api.InstanceFull, error) {
 	var out []api.InstanceFull
@@ -532,8 +579,26 @@ func TestDriverLifecycleAndIsolation(t *testing.T) {
 		t.Fatalf("Version = %q, %v", ver, err)
 	}
 	info, err := drv.Inspect(ctx)
-	if err != nil || info.StoragePool != "default" || info.StorageDriver != "btrfs" || info.Network != "incusbr0" {
+	if err != nil || !info.QEMUAvailable || info.StoragePool != "default" || info.StorageDriver != "btrfs" || info.StorageTotal != 100<<30 || info.StorageFree != 80<<30 || info.Network != "incusbr0" {
 		t.Fatalf("Inspect = %+v, err=%v", info, err)
+	}
+
+	// Empty Owner must be rejected on all fleet operations so foreign VMs/volumes are never adopted.
+	emptyOwnerDrv := &Driver{
+		Owner:   "",
+		connect: func(string) (incusclient.InstanceServer, error) { return fs, nil },
+	}
+	if _, err := emptyOwnerDrv.List(ctx); err == nil {
+		t.Fatal("empty Owner must reject List")
+	}
+	if _, err := emptyOwnerDrv.ListDisks(ctx); err == nil {
+		t.Fatal("empty Owner must reject ListDisks")
+	}
+	if err := emptyOwnerDrv.Delete(ctx, "user-dev-vm"); err == nil {
+		t.Fatal("empty Owner must reject Delete on foreign VM")
+	}
+	if _, err := emptyOwnerDrv.Shell(ctx, "user-dev-vm", nil, "true"); err == nil {
+		t.Fatal("empty Owner must reject Shell")
 	}
 
 	// List hides foreign VMs.
@@ -581,14 +646,25 @@ func TestDriverLifecycleAndIsolation(t *testing.T) {
 	base.Config["volatile.vsock_id"] = "12345"
 	base.Config["volatile.cloud-init.instance-id"] = "old-ci-id"
 	base.Config["volatile.base_image"] = "img-fp"
+	if base.Config["boot.autostart"] != "false" {
+		t.Errorf("base boot.autostart = %q, want false", base.Config["boot.autostart"])
+	}
+	if len(base.Profiles) != 0 {
+		t.Errorf("base must not inherit default profile: %v", base.Profiles)
+	}
 	if base.Config["raw.qemu.conf"] != balloonQEMUConf {
 		t.Errorf("missing balloon raw.qemu.conf: %q", base.Config["raw.qemu.conf"])
 	}
 	if base.Devices["root"]["io.cache"] != "none" || base.Devices["root"]["limits.read"] != "60MiB" {
 		t.Errorf("unexpected root device: %+v", base.Devices["root"])
 	}
-	if base.Config["limits.disk.priority"] != "2" {
-		t.Errorf("limits.disk.priority = %q, want 2", base.Config["limits.disk.priority"])
+	if _, ok := base.Config["limits.disk.priority"]; ok {
+		t.Errorf("Incus QEMU VMs must not set inert limits.disk.priority: %q", base.Config["limits.disk.priority"])
+	}
+	for _, k := range []string{"security.port_isolation", "security.mac_filtering", "security.ipv4_filtering"} {
+		if base.Devices["eth0"][k] != "true" {
+			t.Errorf("eth0 missing %s=true: %+v", k, base.Devices["eth0"])
+		}
 	}
 
 	if err := drv.Clone(ctx, "packmule-ci-base", "packmule-ci-1", vm.CloneSpec{Config: cfg, Pool: runnerPool, N: 1}); err != nil {
@@ -603,7 +679,10 @@ func TestDriverLifecycleAndIsolation(t *testing.T) {
 	if cloned.Config["volatile.base_image"] != "img-fp" {
 		t.Errorf("Clone dropped volatile.base_image: %q", cloned.Config["volatile.base_image"])
 	}
-	if cloned.Config[cfgKeyCacheDisk] != "ci-1" || cloned.Devices["cache"]["source"] != "ci-1" || cloned.Devices["cache"]["limits.write"] != "30MiB" {
+	if cloned.Config[cfgKeySpec] != base.Config[cfgKeySpec] {
+		t.Errorf("Clone did not restore cfgKeySpec: got %q want %q", cloned.Config[cfgKeySpec], base.Config[cfgKeySpec])
+	}
+	if cloned.Config[cfgKeyCacheDisk] != "ci-1" || cloned.Devices["cache"]["source"] != "ci-1" || cloned.Devices["cache"]["limits.write"] != "30MiB" || cloned.Devices["cache"]["io.bus"] != "virtio-scsi" {
 		t.Errorf("unexpected cloned cache config: cfg=%+v dev=%+v", cloned.Config[cfgKeyCacheDisk], cloned.Devices["cache"])
 	}
 
@@ -613,15 +692,11 @@ func TestDriverLifecycleAndIsolation(t *testing.T) {
 	if err != nil || len(changed) != 1 || changed[0] != "caps on cache, root" {
 		t.Fatalf("SetDiskIO = %v, %v", changed, err)
 	}
-	// Priority is not modified while running (stays "2").
-	if cloned.Config["limits.disk.priority"] != "2" {
-		t.Errorf("running VM priority must not be mutated: %q", cloned.Config["limits.disk.priority"])
-	}
 	if again, err := drv.SetDiskIO(ctx, "packmule-ci-1", diskio.Limits{ReadBps: 80 << 20, WriteBps: 40 << 20}, "idle"); err != nil || len(again) != 0 {
 		t.Fatalf("second SetDiskIO should be no-op, got %v, %v", again, err)
 	}
 	st, err := drv.DiskIO(ctx, "packmule-ci-1")
-	if err != nil || !st.QEMU || st.Limits.ReadBps != 80<<20 || st.Limits.WriteBps != 40<<20 || st.Priority != "low" {
+	if err != nil || !st.QEMU || st.Limits.ReadBps != 80<<20 || st.Limits.WriteBps != 40<<20 || st.Priority != "normal" {
 		t.Fatalf("DiskIO = %+v, err=%v", st, err)
 	}
 

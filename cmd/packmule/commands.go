@@ -140,6 +140,8 @@ func (a *app) cmdAgent(ctx context.Context, args []string) (int, error) {
 			logger.Printf("config not reloaded: fleet identity or state directory changed; restart the agent to use it")
 		} else if fresh.Backend() != cfg.Backend() {
 			logger.Printf("config not reloaded: host.backend changed (%s -> %s); restart the agent to switch backends", cfg.Backend(), fresh.Backend())
+		} else if incusInfraChanged(cfg, fresh) {
+			logger.Printf("config not reloaded: incus socket, project, storage_pool or network changed; restart the agent to use it")
 		} else {
 			cfg = fresh
 			m.Cfg = cfg
@@ -154,6 +156,16 @@ func (a *app) cmdAgent(ctx context.Context, args []string) (int, error) {
 			}
 		}
 	}
+}
+
+func incusInfraChanged(old, fresh *config.Config) bool {
+	if !old.IsIncus() || !fresh.IsIncus() {
+		return false
+	}
+	return old.Incus.Socket != fresh.Incus.Socket ||
+		old.Incus.Project != fresh.Incus.Project ||
+		old.Incus.StoragePool != fresh.Incus.StoragePool ||
+		old.Incus.Network != fresh.Incus.Network
 }
 
 func waitNextPass(ctx context.Context, m *fleet.Manager, interval time.Duration) (stop bool) {
@@ -308,11 +320,15 @@ func (a *app) cmdStatus(ctx context.Context, args []string) (int, error) {
 	}
 	if len(rep.StrayDisks) > 0 {
 		if cfg.IsIncus() {
+			proj := ""
+			if cfg.Incus.Project != "" && cfg.Incus.Project != "default" {
+				proj = " --project " + cfg.Incus.Project
+			}
 			pool := cfg.Incus.StoragePool
 			if pool == "" {
 				pool = "default"
 			}
-			fmt.Fprintf(a.stdout, "\nThese cache volumes belong to no pool in the config: %s. Remove them with `incus storage volume delete %s <name>`.\n", strings.Join(rep.StrayDisks, ", "), pool)
+			fmt.Fprintf(a.stdout, "\nThese cache volumes belong to no pool in the config: %s. Remove them with `incus storage volume delete%s %s <name>`.\n", strings.Join(rep.StrayDisks, ", "), proj, pool)
 		} else {
 			fmt.Fprintf(a.stdout, "\nThese cache disks belong to no pool in the config: %s. Remove them with LIMA_HOME=%q limactl disk delete <name>.\n", strings.Join(rep.StrayDisks, ", "), cfg.Lima.Home)
 		}

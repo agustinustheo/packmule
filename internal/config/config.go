@@ -372,17 +372,18 @@ type Target struct {
 }
 
 var (
-	poolName     = regexp.MustCompile(`^[a-z][a-z0-9]{0,15}$`)
-	hostName     = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9-]{0,30}$`)
-	nonHostChar  = regexp.MustCompile(`[^a-z0-9-]`)
-	repoName     = regexp.MustCompile(`^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$`)
-	ownerName    = regexp.MustCompile(`^[A-Za-z0-9-]+$`)
-	labelName    = regexp.MustCompile(`^[A-Za-z0-9_.:-]{1,64}$`)
-	versionNum   = regexp.MustCompile(`^[0-9]+\.[0-9]+\.[0-9]+$`)
-	templateRe   = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]*$`)
-	incusImageRe = regexp.MustCompile(`^[a-z0-9][a-z0-9._:/-]*$`)
-	incusNameRe  = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$`)
-	packageRe    = regexp.MustCompile(`^[a-z0-9][a-z0-9+.:=~-]*$`)
+	poolName          = regexp.MustCompile(`^[a-z][a-z0-9]{0,15}$`)
+	hostName          = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9-]{0,30}$`)
+	nonHostChar       = regexp.MustCompile(`[^a-z0-9-]`)
+	repoName          = regexp.MustCompile(`^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$`)
+	ownerName         = regexp.MustCompile(`^[A-Za-z0-9-]+$`)
+	labelName         = regexp.MustCompile(`^[A-Za-z0-9_.:-]{1,64}$`)
+	versionNum        = regexp.MustCompile(`^[0-9]+\.[0-9]+\.[0-9]+$`)
+	templateRe        = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]*$`)
+	incusImageRe      = regexp.MustCompile(`^[a-z0-9][a-z0-9._:/-]*$`)
+	incusShortImageRe = regexp.MustCompile(`^[a-z]+-[a-z0-9.]+$`)
+	incusNameRe       = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$`)
+	packageRe         = regexp.MustCompile(`^[a-z0-9][a-z0-9+.:=~-]*$`)
 )
 
 func validIncusImage(s string) bool {
@@ -392,7 +393,19 @@ func validIncusImage(s string) bool {
 	if strings.HasSuffix(s, "/") || strings.HasSuffix(s, ":") {
 		return false
 	}
-	return true
+	if alias, ok := strings.CutPrefix(s, "local:"); ok {
+		return alias != "" && !strings.HasPrefix(alias, "/")
+	}
+	if alias, ok := strings.CutPrefix(s, "images:"); ok {
+		return strings.HasSuffix(alias, "/cloud") && strings.Count(alias, "/") >= 2
+	}
+	if strings.Contains(s, "/") {
+		return strings.HasSuffix(s, "/cloud") && strings.Count(s, "/") >= 2
+	}
+	if s == "ubuntu-lts" {
+		return false
+	}
+	return incusShortImageRe.MatchString(s)
 }
 
 // DefaultPath is where packmule looks for its config.
@@ -449,10 +462,9 @@ func Load(path string) (*Config, error) {
 	short := cfg.Owner[:16]
 	cfg.Host.StateDir = filepath.Join(root, short)
 	// Lima puts Unix sockets below the instance directory. Keep paths short
-	// even when the state root is deep.
-	if !cfg.IsIncus() {
-		cfg.Lima.Home = filepath.Join(home, ".packmule", short)
-	}
+	// even when the state root is deep. Always derive it as part of the fleet
+	// identity; the Incus driver never creates or reads this directory.
+	cfg.Lima.Home = filepath.Join(home, ".packmule", short)
 	return cfg, nil
 }
 
@@ -770,7 +782,7 @@ func (c *Config) Validate() error {
 			}
 			validateDiskIO(where+": disk_io", d, false, add)
 		}
-		if c.IsIncus() {
+		if c.IsIncus() && p.DiskIO != nil {
 			eff := c.PoolDiskIO(&p)
 			if eff.ReadBandwidth > 0 && eff.ReadIOPS > 0 {
 				add("%s: disk_io: Incus supports either read_bandwidth or read_iops, not both; prefer read_bandwidth", where)
@@ -899,6 +911,8 @@ func (c *Config) Validate() error {
 				add("%s: buildbox.listen %q must be an IP address", where, b.Listen)
 			} else if c.IsIncus() && ip.IsUnspecified() {
 				add("%s: buildbox.listen %q cannot be a wildcard address with host.backend incus; use 127.0.0.1 for local-only access or a specific host LAN/Tailscale IP", where, b.Listen)
+			} else if c.IsIncus() && !ip.IsLoopback() && ip.To4() == nil {
+				add("%s: buildbox.listen %q must be an IPv4 address (or ::1 for local-only access) with host.backend incus; Incus NAT proxy forwarding uses IPv4", where, b.Listen)
 			}
 			if b.Port < 1024 || b.Port+p.VMs.Max > 65535 {
 				add("%s: buildbox.port must leave room for one port per VM between 1024 and 65535", where)

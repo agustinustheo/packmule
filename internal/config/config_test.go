@@ -1,6 +1,8 @@
 package config
 
 import (
+	"os"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
@@ -491,22 +493,67 @@ incus:
 		}
 	}
 
-	// Incus rejects wildcard buildbox.listen and combined bandwidth+IOPS per direction.
+	// Incus rejects wildcard buildbox.listen, non-loopback IPv6 listen,
+	// non-cloud images, and combined bandwidth+IOPS per direction (reported once).
 	_, err = Parse([]byte(`
 host:
   backend: incus
   disk_io: {read_bandwidth: 60M, read_iops: 1500}
+incus:
+  image: images:ubuntu/24.04
 pools:
   - name: build
     kind: buildbox
     buildbox: {listen: 0.0.0.0}
+  - name: v6
+    kind: buildbox
+    buildbox: {listen: "2001:db8::1", port: 2230}
 `))
 	for _, want := range []string{
 		"cannot be a wildcard address with host.backend incus",
+		"must be an IPv4 address",
+		"incus.image",
 		"Incus supports either read_bandwidth or read_iops, not both",
 	} {
 		if err == nil || !strings.Contains(err.Error(), want) {
 			t.Errorf("error lacks %q: %v", want, err)
 		}
+	}
+	if err != nil && strings.Count(err.Error(), "Incus supports either read_bandwidth or read_iops") != 1 {
+		t.Errorf("host.disk_io conflict must not duplicate per pool: %v", err)
+	}
+	for _, badImg := range []string{"default", "ubuntu-lts", "images:ubuntu/24.04", "ubuntu/24.04"} {
+		if validIncusImage(badImg) {
+			t.Errorf("validIncusImage(%q) = true, want false", badImg)
+		}
+	}
+	for _, goodImg := range []string{"ubuntu-24.04", "debian-12", "images:ubuntu/24.04/cloud", "ubuntu/24.04/cloud", "local:custom-vm"} {
+		if !validIncusImage(goodImg) {
+			t.Errorf("validIncusImage(%q) = false, want true", goodImg)
+		}
+	}
+
+	// Independent Incus configs must get distinct Owner, StateDir, and Lima.Home.
+	dir := t.TempDir()
+	t.Setenv("HOME", dir)
+	t.Setenv("XDG_STATE_HOME", dir)
+	pA, pB := filepath.Join(dir, "a.yaml"), filepath.Join(dir, "b.yaml")
+	body := []byte("id: same\nhost: {backend: incus}\n")
+	if err := os.WriteFile(pA, body, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(pB, body, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cA, err := Load(pA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cB, err := Load(pB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cA.Owner == cB.Owner || cA.Lima.Home == "" || cA.Lima.Home == cB.Lima.Home || cA.Host.StateDir == cB.Host.StateDir {
+		t.Fatalf("independent Incus configs shared identity: A=%+v B=%+v", cA.Lima, cB.Lima)
 	}
 }

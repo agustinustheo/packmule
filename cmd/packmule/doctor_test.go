@@ -84,11 +84,43 @@ func TestUFWBlocksBridge(t *testing.T) {
 	if !ufwBlocksBridge("ENABLED=yes\n", "22/tcp ALLOW Anywhere\n", "incusbr0") {
 		t.Error("enabled UFW without bridge rule must warn")
 	}
-	if ufwBlocksBridge("ENABLED=yes\n", "Anywhere on incusbr0 ALLOW Anywhere\n", "incusbr0") {
-		t.Error("enabled UFW with bridge rule must not warn")
+	if !ufwBlocksBridge("ENABLED=yes\n", "Anywhere on incusbr0 ALLOW Anywhere\n", "incusbr0") {
+		t.Error("enabled UFW with only input rule (missing route rule) must warn")
+	}
+	if ufwBlocksBridge("ENABLED=yes\n", "67/udp on incusbr0 ALLOW Anywhere\nAnywhere ALLOW FWD Anywhere on incusbr0\n", "incusbr0") {
+		t.Error("enabled UFW with both input and route bridge rules must not warn")
+	}
+	if ufwBlocksBridge("ENABLED=yes\n", "-A ufw-user-input -i incusbr0 -p udp --dport 67 -j ACCEPT\n-A ufw-user-forward -i incusbr0 -j ACCEPT\n", "incusbr0") {
+		t.Error("user.rules with both input and forward rules must not warn")
 	}
 	if ufwBlocksBridge("ENABLED=yes\n", "", "incusbr0") {
 		t.Error("empty rules string must not trigger false positive")
+	}
+}
+
+func TestLoopStorageSource(t *testing.T) {
+	if !isLoopStorageSource("/var/lib/incus/disks/default.img") {
+		t.Error("expected loop image under /var/lib/incus/disks to be flagged")
+	}
+	if isLoopStorageSource("/dev/sda3") || isLoopStorageSource("tank/incus") || isLoopStorageSource("") {
+		t.Error("real block/dataset storage source must not be flagged as loop")
+	}
+}
+
+func TestIncusInfraChanged(t *testing.T) {
+	a := &config.Config{Host: config.Host{Backend: config.BackendIncus}, Incus: config.Incus{Project: "default", StoragePool: "default", Network: "incusbr0"}}
+	b := &config.Config{Host: config.Host{Backend: config.BackendIncus}, Incus: config.Incus{Project: "default", StoragePool: "default", Network: "incusbr0"}}
+	if incusInfraChanged(a, b) {
+		t.Error("identical Incus configs must not trigger reload refusal")
+	}
+	b.Incus.Project = "ci"
+	if !incusInfraChanged(a, b) {
+		t.Error("project change must trigger reload refusal")
+	}
+	b.Incus.Project = "default"
+	b.Incus.StoragePool = "fast"
+	if !incusInfraChanged(a, b) {
+		t.Error("storage_pool change must trigger reload refusal")
 	}
 }
 

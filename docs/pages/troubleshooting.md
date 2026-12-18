@@ -16,7 +16,7 @@ tail -f ~/Library/Logs/packmule-agent.log # agent logs (macOS)
 ## Common problems
 
 - **KVM or Incus permission denied:** for Incus, run `sudo usermod -aG incus-admin $USER`; for Lima on Linux, run `sudo usermod -aG kvm $USER`. Then log out and back in.
-- **Incus VMs get no IP or cannot reach the internet (UFW):** allow the Incus bridge in UFW (`sudo ufw allow in on incusbr0 && sudo ufw route allow in on incusbr0 && sudo ufw route allow out on incusbr0`). `packmule doctor` checks for this.
+- **Incus VMs get no IP or cannot reach the internet (UFW, Docker, or firewalld):** allow DHCP and routing on the Incus bridge (`sudo ufw allow in on incusbr0 to any port 67 proto udp && sudo ufw route allow in on incusbr0 && sudo ufw route allow out on incusbr0`). If Docker sets `FORWARD` to `DROP`, allow `incusbr0` in `DOCKER-USER` (`sudo iptables -I DOCKER-USER -i incusbr0 -j ACCEPT && sudo iptables -I DOCKER-USER -o incusbr0 -j ACCEPT`). `packmule doctor` checks for these.
 - **macOS `doctor` fails over SSH, but the agent works:** non-login SSH shells miss `/opt/homebrew/bin` in `PATH` and have a locked login keychain. Run in a local login session, or run `security unlock-keychain` and copy `PATH` from `~/Library/LaunchAgents/run.packmule.agent.plist`.
 - **Chromium / Electron / Puppeteer `No usable sandbox!`:** Ubuntu 24.04 restricts unprivileged user namespaces. Pass `--no-sandbox`, or set `echo 'kernel.apparmor_restrict_unprivileged_userns = 0' > /etc/sysctl.d/70-userns.conf` in `provision` if you accept weaker slot isolation.
 - **Base image build fails:** check the log tail in the error and fix `packages` or `provision`. The agent retries after 10m; `packmule up` retries immediately.

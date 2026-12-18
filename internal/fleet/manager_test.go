@@ -2189,3 +2189,16 @@ pools:
 		t.Fatalf("minimal driver with TracksRSS + guestBalloon should reclaim idle caches, calls=%v", fl.calls)
 	}
 }
+
+func TestBuildboxAddrIncusLoopbackWithoutAddress(t *testing.T) {
+	pool := &config.Pool{Name: "build", Kind: config.KindBuildbox, Buildbox: &config.BuildboxSpec{Listen: "127.0.0.1", Port: 2222}}
+	if got := buildboxAddr(true, pool, "packmule-build-1", ""); got != "" {
+		t.Fatalf("Incus loopback with empty bridge IP = %q, want empty", got)
+	}
+	if got := buildboxAddr(true, pool, "packmule-build-1", "10.138.245.20"); got != "10.138.245.20:2222" {
+		t.Fatalf("Incus loopback with bridge IP = %q, want 10.138.245.20:2222", got)
+	}
+	if got := buildboxAddr(false, pool, "packmule-build-1", ""); got != "127.0.0.1:2222" {
+		t.Fatalf("Lima loopback with empty direct IP = %q, want 127.0.0.1:2222", got)
+	}
+}

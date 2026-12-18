@@ -79,7 +79,7 @@ Each pool sets `kind: runner` (with `runner:`) or `kind: buildbox` (with `buildb
 | `runner.cache_disk` | `0` (off) | Persistent cache volume size per VM (Incus custom block volume or sparse raw Lima disk; min `1GiB`, `recycle: slot`, private repos). |
 | `runner.allow_public_repos` | `false` | Allow public repositories. |
 | `runner.coordinated` | `false` | Use coordinator reservations instead of polling. |
-| `buildbox.listen` | `127.0.0.1` | Host IP for SSH port (LAN/VPN IP to share; on Incus, `127.0.0.1` uses the VM bridge directly and `0.0.0.0` is not allowed). |
+| `buildbox.listen` | `127.0.0.1` | Host IP for SSH port (LAN/VPN IP to share; on Incus, `127.0.0.1` uses the VM bridge directly, `0.0.0.0` is not allowed, and shared listeners must be IPv4). |
 | `buildbox.port` | `2222` | Starting host port (VM `n` uses `port + n - 1`). |
 | `buildbox.authorized_keys` | `[]` | Extra client public keys or `.pub` paths. |
 | `buildbox.job_memory` | `0` (no limit) | Default per-job cgroup memory limit (min `64MiB`, max pool `memory`). |
