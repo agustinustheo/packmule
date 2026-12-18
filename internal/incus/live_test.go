@@ -101,7 +101,7 @@ func TestLiveIncusRunnerDockerCacheDisk(t *testing.T) {
 	out, err := drv.Shell(ctx, vmName, nil, "sh", "-ec", `
 		cat /etc/packmule/cache_disk
 		awk '$2 == "/mnt/lima-ltci-1" {print "MOUNT=" $3 "," $4}' /proc/mounts
-		docker info --format 'DOCKER_ROOT={{.DockerRootDir}}'
+		docker info --format 'DOCKER_ROOT={{.DockerRootDir}} DOCKER_DRIVER={{.Driver}}'
 		docker run --rm alpine:3.21 echo DOCKER_CONTAINER_OK
 		fstrim -v /mnt/lima-ltci-1
 		df -BG --output=size /mnt/lima-ltci-1 | tail -n 1
@@ -111,7 +111,7 @@ func TestLiveIncusRunnerDockerCacheDisk(t *testing.T) {
 	}
 	s := string(out)
 	t.Logf("guest verification output:\n%s", s)
-	for _, want := range []string{"/mnt/lima-ltci-1", "noatime", "commit=30", "DOCKER_ROOT=/mnt/lima-ltci-1/docker", "DOCKER_CONTAINER_OK"} {
+	for _, want := range []string{"/mnt/lima-ltci-1", "noatime", "commit=30", "DOCKER_ROOT=/mnt/lima-ltci-1/docker", "DOCKER_DRIVER=overlay2", "DOCKER_CONTAINER_OK"} {
 		if !strings.Contains(s, want) {
 			t.Errorf("guest output missing %q", want)
 		}
@@ -159,4 +159,18 @@ func TestLiveIncusRunnerDockerCacheDisk(t *testing.T) {
 		t.Fatalf("cache disk size after resize = %d bytes (%q, err=%v), want > 12GiB", bytesTotal, strings.TrimSpace(string(dfOut)), err)
 	}
 	t.Logf("cache disk grew cleanly to %.2f GiB!", float64(bytesTotal)/float64(config.GiB))
+
+	t.Log("6. Replacing the VM and checking that the Docker image stayed on the cache disk")
+	if err := drv.Delete(ctx, vmName); err != nil {
+		t.Fatalf("Delete VM: %v", err)
+	}
+	if err := drv.Clone(ctx, baseName, vmName, vm.CloneSpec{Config: cfg, Pool: pool, N: 1}); err != nil {
+		t.Fatalf("Clone replacement: %v", err)
+	}
+	if err := drv.Start(ctx, vmName); err != nil {
+		t.Fatalf("Start replacement: %v", err)
+	}
+	if out, err := drv.Shell(ctx, vmName, nil, "docker", "image", "inspect", "--format", "{{.Id}}", "alpine:3.21"); err != nil {
+		t.Fatalf("alpine:3.21 is gone after VM replacement, so Docker images are not on the cache disk: %v\n%s", err, out)
+	}
 }

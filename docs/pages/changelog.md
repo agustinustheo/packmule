@@ -8,6 +8,7 @@ User-visible changes in each packmule release, newest first.
 
 ## Unreleased (main)
 
+- **Keep Docker images and BuildKit cache on `cache_disk`.** Docker 29 stores images through containerd by default, in `/var/lib/containerd` on the VM disk, so `runner.cache_disk` kept only Docker's metadata and every new VM built its images from scratch. packmule now sets `"features": {"containerd-snapshotter": false}` next to `data-root` in `/etc/docker/daemon.json`, so images and BuildKit layers stay on the cache disk across VM replacements and base-image updates. Pools with `docker: true` and `cache_disk` rebuild their base image once on upgrade; their Docker cache starts empty one more time, and the pnpm store, tool cache and `_work` stay warm.
 - **Document `v0.8.0` benchmarks.** Add [Benchmarks](benchmarks.md) with Incus and Lima measurements across Linux and macOS hosts, plus `runner.cache_disk` warm-cache results across VM replacement.
 
 ## v0.8.0
