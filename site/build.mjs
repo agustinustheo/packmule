@@ -21,7 +21,7 @@ const BUSY_PAGES = new Set(["busy-host", "troubleshooting"]);
 const NAV = [
   ["Start", ["index"]],
   ["Steps", ["install", "first-build-box", "github-runners", "share-build-boxes", "coordinator"]],
-  ["Reference", ["commands", "config", "busy-host", "security", "troubleshooting", "faq", "development", "changelog"]],
+  ["Reference", ["commands", "config", "busy-host", "benchmarks", "security", "troubleshooting", "faq", "development", "changelog"]],
 ];
 
 function parseVersionParts(name) {
