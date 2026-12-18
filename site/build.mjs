@@ -101,7 +101,11 @@ const escape = (s) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/
 function renderBody(md, prefix) {
   // Links between pages are written as x.md so they work on GitHub and for agents.
   const html = marked.parse(md, { gfm: true });
-  return html.replace(/href="([a-z0-9-]+)\.md(#[^"]*)?"/g, (_, slug, hash = "") => `href="${href(prefix, slug)}${hash}"`);
+  return html
+    .replace(/href="([a-z0-9-]+)\.md(#[^"]*)?"/g, (_, slug, hash = "") => `href="${href(prefix, slug)}${hash}"`)
+    // A wide table scrolls sideways inside this wrapper instead of squeezing its columns.
+    .replace(/<table>/g, '<div class="table-wrap" role="region" aria-label="Table" tabindex="0"><table>')
+    .replace(/<\/table>/g, "</table></div>");
 }
 
 function renderNav(v, current) {

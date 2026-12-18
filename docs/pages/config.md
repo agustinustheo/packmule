@@ -101,6 +101,8 @@ Each pool sets `kind: runner` (with `runner:`) or `kind: buildbox` (with `buildb
 
 ## Keeping fleets separate
 
-Each config gets a unique owner hash and state directory (`<state_dir>/<hash>`), derived from the resolved config path, `host.state_dir`, and `id` (printed by `packmule doctor`). With Lima, each config also gets an isolated Lima home (`~/.packmule/<hash>`), ignores `$LIMA_HOME`, and refuses VMs with missing or mismatched ownership tags. With Incus, packmule tags every VM and custom block volume with `user.packmule.owner` and ignores other Incus instances on the same host; set distinct `incus.project` values if two configs share pool names.
+Each config gets a unique owner hash and state directory (`<state_dir>/<hash>`), derived from the resolved config path, `host.state_dir`, and `id` (printed by `packmule doctor`).
+
+With Lima, each config gets an isolated Lima home (`~/.packmule/<hash>`), ignores `$LIMA_HOME`, and refuses VMs with missing or mismatched ownership tags. With Incus, packmule tags every VM and custom block volume with `user.packmule.owner` and ignores other Incus instances on the same host; set distinct `incus.project` values if two configs share pool names.
 
 Editing pools keeps the same fleet. Moving or copying the config, changing `host.state_dir`, or running `init --force` creates a new fleet and leaves old VMs behind. Restore the original config at its original path to regain access, and stop the old agent first. Host ports are shared across fleets, so keep `buildbox.port` ranges disjoint and give fleets sharing a repo distinct `host.name` values.
