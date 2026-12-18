@@ -183,12 +183,14 @@ def build_idempotency_key(repo: str, attempt: int = 0) -> str:
 def write_outputs(runner_json: str, target: str, policy: str, reservation_id: str, reason: str) -> None:
     # Verify runner_json is valid single-line JSON before emitting.
     json.loads(runner_json)
+    run_attempt = (os.environ.get("GITHUB_RUN_ATTEMPT") or "1").strip() or "1"
     outputs = {
         "runner": runner_json,
         "target": target,
         "policy": policy,
         "reservation_id": reservation_id,
         "reason": reason,
+        "run_attempt": run_attempt,
     }
     for k, v in outputs.items():
         if "\n" in v or "\r" in v:

@@ -435,16 +435,22 @@ mount() {
     mv "$2" "$3"
     ln -s "$3" "$2"
     mounted+=("$3")
+  elif [[ $1 == -o ]]; then
+    printf 'mount:%s\n' "$*"
   fi
 }
 chown() { :; }
 cp() { :; }
 user_access() { :; }
+fstrim() { printf '%s\n' "$*" >> "$fstrim_log"; }
+timeout() { shift; "$@"; }
+flock() { return 0; }
 `
+	fstrimLog := filepath.Join(dir, "fstrim.log")
 	run := func(cmd string) string {
 		t.Helper()
 		c := exec.Command("bash", "-c", stub+cmd, "_", script)
-		c.Env = append(os.Environ(), "cache_dir="+filepath.Join(dir, "cache"))
+		c.Env = append(os.Environ(), "cache_dir="+filepath.Join(dir, "cache"), "fstrim_log="+fstrimLog)
 		out, err := c.CombinedOutput()
 		if err != nil {
 			t.Fatalf("%s: %v\n%s", cmd, err, out)
@@ -455,6 +461,24 @@ user_access() { :; }
 	out := run("wipe_user runner1")
 	if !strings.Contains(out, "useradd:--create-home --shell /bin/bash -U -u 20001 runner1") {
 		t.Fatalf("new slot user should get deterministic UID 20001, got:\n%s", out)
+	}
+	if !strings.Contains(out, "mount:-o remount,noatime,commit=30 "+filepath.Join(dir, "cache")) {
+		t.Fatalf("cache disk should be remounted with noatime,commit=30, got:\n%s", out)
+	}
+	// trim_cache_disk skips while a slot is busy, runs once when idle, and
+	// rate-limits repeat runs within an hour.
+	os.WriteFile(filepath.Join(dir, "etc", "slots"), []byte("2\n"), 0o644)
+	run("has_proc() { [[ $1 == runner2 && $2 == Runner.Worker ]]; }; trim_cache_disk")
+	if b, _ := os.ReadFile(fstrimLog); len(b) != 0 {
+		t.Fatalf("trim_cache_disk must skip while another slot is busy, got:\n%s", b)
+	}
+	run("has_proc() { return 1; }; trim_cache_disk")
+	if b, _ := os.ReadFile(fstrimLog); strings.TrimSpace(string(b)) != filepath.Join(dir, "cache") {
+		t.Fatalf("trim_cache_disk should run fstrim when idle, got:\n%s", b)
+	}
+	run("has_proc() { return 1; }; trim_cache_disk")
+	if b, _ := os.ReadFile(fstrimLog); len(strings.Split(strings.TrimSpace(string(b)), "\n")) != 1 {
+		t.Fatalf("trim_cache_disk must rate-limit within an hour, got:\n%s", b)
 	}
 	for _, kept := range []string{"_work/repo", "pnpm-store/pkg"} {
 		if _, err := os.Stat(filepath.Join(dir, "cache", "slots", "runner1", kept)); err != nil {

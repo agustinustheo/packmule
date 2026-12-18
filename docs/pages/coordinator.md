@@ -51,6 +51,7 @@ jobs:
     outputs:
       runner: ${{ steps.pick.outputs.runner }}
       target: ${{ steps.pick.outputs.target }}
+      run_attempt: ${{ steps.pick.outputs.run_attempt }}
     steps:
       - id: pick
         uses: agustinustheo/packmule/route@COMMIT_SHA
@@ -63,11 +64,13 @@ jobs:
           provision_timeout_seconds: "90"
   test:
     needs: route
-    runs-on: ${{ fromJSON(needs.route.outputs.runner) }}
+    runs-on: ${{ github.run_attempt == needs.route.outputs.run_attempt && fromJSON(needs.route.outputs.runner) || 'blacksmith-4vcpu-ubuntu-2404' }}
     steps:
       - uses: actions/checkout@v4
       - run: make test
 ```
+
+Comparing `github.run_attempt` with `needs.route.outputs.run_attempt` prevents stuck re-runs. When you click **Re-run failed jobs**, GitHub Actions skips `route` and reuses its earlier outputs, whose single-use `packmule-res-*` label is already closed. That guard sends the re-run straight to the fallback runner instead of waiting in the queue for 24 hours, while **Re-run all jobs** re-runs `route` and gets a fresh packmule reservation.
 
 Pin `COMMIT_SHA`, keep PR code out of `route`, and scope `PACKMULE_ROUTER_TOKEN` to trusted repos (never an unrestricted org secret; `--allow-repo` is not caller auth). Request one reservation per job; for a matrix, wrap `route` + build in a reusable workflow with a unique `job_key` per leg.
 

@@ -8,6 +8,9 @@ User-visible changes in each packmule release, newest first.
 
 ## Unreleased (main)
 
+- **Tune `cache_disk` mounts and trim freed blocks when idle.** `packmule-guest` now remounts attached runner cache disks in place with `noatime,commit=30` to cut metadata writes without rebuilding base images. It also runs a bounded `fstrim` at most once per hour after cleaning a slot while no other slot runs a job.
+- **Emit `run_attempt` from `route/action.yml` to prevent stuck re-runs.** The routing action now outputs `run_attempt` (`GITHUB_RUN_ATTEMPT`). Downstream jobs can compare `github.run_attempt == needs.route.outputs.run_attempt` in `runs-on` so **Re-run failed jobs** falls back right away instead of waiting on a closed `packmule-res-*` label.
+
 ## v0.7.1
 
 - **Clean up leftover base image VMs and protect provisioning VMs.** An unfinished base VM left behind by an agent restart, `SIGKILL`, or reboot is never marked `ready` in `packmule status`. On shutdown, the agent deletes aborted base and pool VMs with a fresh timeout context and skips failure backoff. On each pass, before checking `host.max_vm_memory`, the agent stops valid running base VMs and deletes incomplete or broken ones so the pool rebuilds and starts right away. `packmule status` and `packmule doctor` both report leftover base VMs, and `status` also lists stray base VMs from removed pools. Provisioning VMs are skipped by `stop_vms_when_busy`, automatic idle stops, and closed-port restarts until `lima.start_timeout` passes, after which a stuck unready VM is stopped or deleted.

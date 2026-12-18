@@ -120,12 +120,62 @@ create_slot_user() {
   useradd --create-home --shell /bin/bash "$user"
 }
 
+tune_cache_mount() {
+  local cache_mnt opts
+  [[ -f $etc/cache_disk ]] || return 0
+  IFS= read -r cache_mnt < "$etc/cache_disk" || true
+  [[ -n $cache_mnt ]] && mountpoint -q "$cache_mnt" 2>/dev/null || return 0
+  opts=$(awk -v m="$cache_mnt" '$2 == m {print $4; exit}' /proc/mounts 2>/dev/null || true)
+  case ",$opts," in
+    *,noatime,*,commit=30,*|*,commit=30,*,noatime,*) return 0 ;;
+  esac
+  mount -o remount,noatime,commit=30 "$cache_mnt" 2>/dev/null || true
+}
+
+any_slot_busy() {
+  local n i
+  n=$(slot_count)
+  for ((i = 1; i <= n; i++)); do
+    if has_proc "runner$i" 'Runner.Worker'; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+trim_cache_disk() {
+  local cache_mnt now last=0
+  [[ -f $etc/cache_disk ]] || return 0
+  command -v fstrim >/dev/null 2>&1 || return 0
+  IFS= read -r cache_mnt < "$etc/cache_disk" || true
+  [[ -n $cache_mnt ]] && mountpoint -q "$cache_mnt" 2>/dev/null || return 0
+  any_slot_busy && return 0
+  now=$(date +%s)
+  if [[ -f $lib/last-fstrim ]]; then
+    IFS= read -r last < "$lib/last-fstrim" || true
+    [[ $last =~ ^[0-9]+$ ]] || last=0
+  fi
+  (( now - last >= 3600 )) || return 0
+  install -d -m 700 "$lib/locks"
+  (
+    flock -n 8 || exit 0
+    any_slot_busy && exit 0
+    printf '%s\n' "$now" > "$lib/last-fstrim"
+    if command -v timeout >/dev/null 2>&1; then
+      timeout 30 fstrim "$cache_mnt" >/dev/null 2>&1 || true
+    else
+      fstrim "$cache_mnt" >/dev/null 2>&1 || true
+    fi
+  ) 8> "$lib/locks/fstrim"
+}
+
 ensure_slot_mount() {
   local user=$1 home=$homes/$1 cache_mnt
   [[ -f $etc/cache_disk ]] || return 0
   IFS= read -r cache_mnt < "$etc/cache_disk" || true
   [[ -n $cache_mnt ]] || return 0
   mountpoint -q "$cache_mnt" || die "cache disk $cache_mnt is not mounted"
+  tune_cache_mount
   install -d -m 755 "$cache_mnt/slots"
   install -d -m 750 -o "$user" -g "$user" "$cache_mnt/slots/$user" "$home"
   if ! mountpoint -q "$home"; then
@@ -303,6 +353,7 @@ cmd_slot_clean() {
     (umask 077 && tail -c 1048576 "$homes/$user/runner.log" > "$lib/slot-$slot.last.log") || true
   fi
   prepare_slot "$user"
+  trim_cache_disk
   # A runner update or new settings during the wipe make it stale.
   if [[ $(clean_stamp) == "$stamp" ]]; then
     local token
@@ -526,6 +577,8 @@ cmd_configure() {
   fi
   if [[ $kind_val == buildbox ]]; then
     ensure_builder_cgroup || cgroup_rc=$?
+  elif [[ $kind_val == runner ]]; then
+    tune_cache_mount
   fi
   if ((restart_ssh)); then
     systemctl restart ssh.service

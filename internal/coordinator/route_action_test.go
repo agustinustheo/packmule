@@ -99,6 +99,9 @@ func TestRouteActionYAMLStructureAndNoRunInterpolation(t *testing.T) {
 	if doc.Outputs["runner"].Value == "" {
 		t.Fatal("missing runner output")
 	}
+	if doc.Outputs["run_attempt"].Value == "" {
+		t.Fatal("missing run_attempt output")
+	}
 	for _, step := range doc.Runs.Steps {
 		if strings.Contains(step.Run, "${{") {
 			t.Fatalf("step %q run script must not interpolate ${{ }} expressions: %s", step.ID, step.Run)
@@ -143,8 +146,15 @@ func TestRouteActionPoliciesAndSecurity(t *testing.T) {
 	if err := json.Unmarshal([]byte(outs["runner"]), &fbRunner); err != nil || fbRunner != "blacksmith-4vcpu-ubuntu-2404" {
 		t.Fatalf("blacksmith-only runner JSON = %q, err=%v", outs["runner"], err)
 	}
-	if outs["target"] != "fallback" || outs["policy"] != "blacksmith-only" {
+	if outs["target"] != "fallback" || outs["policy"] != "blacksmith-only" || outs["run_attempt"] != "1" {
 		t.Fatalf("unexpected outputs: %v", outs)
+	}
+	outsAttempt, stderr, err := runRouteAction(t, map[string]string{
+		"INPUT_POLICY":       "blacksmith-only",
+		"GITHUB_RUN_ATTEMPT": "3",
+	})
+	if err != nil || outsAttempt["run_attempt"] != "3" {
+		t.Fatalf("GITHUB_RUN_ATTEMPT=3: outs=%v err=%v stderr=%s", outsAttempt, err, stderr)
 	}
 
 	// 3) packmule-preferred: immediate fallback when full (must not wait for timeout).
