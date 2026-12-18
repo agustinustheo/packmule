@@ -89,14 +89,19 @@ type Limactl struct {
 }
 
 var (
-	_ vm.Driver         = (*Limactl)(nil)
-	_ vm.BalloonProber  = (*Limactl)(nil)
-	_ vm.HostKeyTruster = (*Limactl)(nil)
-	_ vm.DiskUnlocker   = (*Limactl)(nil)
+	_ vm.Driver           = (*Limactl)(nil)
+	_ vm.BalloonProber    = (*Limactl)(nil)
+	_ vm.HostKeyTruster   = (*Limactl)(nil)
+	_ vm.DiskUnlocker     = (*Limactl)(nil)
+	_ vm.LiveDiskIOPoller = (*Limactl)(nil)
 )
 
 // Name returns the backend identifier.
 func (l *Limactl) Name() string { return "lima" }
+
+// PollsDiskIODuringStart reports that Lima applies QMP disk caps and QEMU
+// priority dynamically while Start is booting the VM.
+func (l *Limactl) PollsDiskIODuringStart() bool { return true }
 
 // SpecHash returns the deterministic Lima base-image spec hash for pool.
 func (l *Limactl) SpecHash(cfg *config.Config, pool *config.Pool) (string, error) {
@@ -365,7 +370,10 @@ const keepLogs = 5
 
 // SaveLogs copies lima.yaml and the host agent and serial logs of the VM to
 // <state_dir>/broken/<vm>-<time>, and keeps the newest keepLogs folders.
-func (l *Limactl) SaveLogs(name string) (string, error) {
+func (l *Limactl) SaveLogs(ctx context.Context, name string) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	if l.StateDir == "" || l.Home == "" {
 		return "", nil
 	}
@@ -422,7 +430,11 @@ func (l *Limactl) Delete(ctx context.Context, name string) error {
 
 // InteractiveShell runs an interactive shell or command in the Lima VM.
 func (l *Limactl) InteractiveShell(ctx context.Context, name string, args []string, stdin io.Reader, stdout, stderr io.Writer) (int, error) {
-	cmdArgs := append([]string{"shell", "--workdir", "/", name}, args...)
+	cmdArgs := []string{"shell", "--workdir", "/", name}
+	if len(args) > 0 {
+		cmdArgs = append(cmdArgs, "--")
+		cmdArgs = append(cmdArgs, args...)
+	}
 	c := l.cmd(ctx, cmdArgs...)
 	c.Stdin, c.Stdout, c.Stderr = stdin, stdout, stderr
 	err := c.Run()

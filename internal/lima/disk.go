@@ -15,8 +15,26 @@ import (
 	"github.com/agustinustheo/packmule/internal/vm"
 )
 
-// Disk is one Lima persistent disk as `limactl disk list --json` reports it.
+// Disk is one persistent disk reported by the Lima backend.
 type Disk = vm.Disk
+
+// limaDisk matches the JSON wire format printed by `limactl disk list --json`.
+type limaDisk struct {
+	Name       string `json:"name"`
+	Size       int64  `json:"size"`
+	Format     string `json:"format"`
+	Dir        string `json:"dir"`
+	Instance   string `json:"instance"`
+	MountPoint string `json:"mountPoint"`
+}
+
+func (d limaDisk) toVM() Disk {
+	return Disk{
+		Name:     d.Name,
+		Size:     d.Size,
+		Instance: d.Instance,
+	}
+}
 
 // ListDisks lists all Lima disks in this fleet's Lima home.
 func (l *Limactl) ListDisks(ctx context.Context) ([]Disk, error) {
@@ -45,11 +63,11 @@ func ParseDiskList(out []byte) ([]Disk, error) {
 		if len(line) == 0 {
 			continue
 		}
-		var d Disk
+		var d limaDisk
 		if err := json.Unmarshal(line, &d); err != nil {
 			return nil, fmt.Errorf("cannot read limactl disk list output: %w", err)
 		}
-		list = append(list, d)
+		list = append(list, d.toVM())
 	}
 	return list, sc.Err()
 }

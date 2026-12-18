@@ -17,6 +17,15 @@ const (
 	StatusBroken  = "Broken"
 )
 
+// Canonical instance metadata keys used across VM backends.
+const (
+	MetaOwner     = "PackmuleOwner"
+	MetaPool      = "PackmulePool"
+	MetaKind      = "PackmuleKind"
+	MetaSpec      = "PackmuleSpec"
+	MetaCacheDisk = "PackmuleCacheDisk"
+)
+
 // StartLock returns the state lock name held while a VM is starting.
 func StartLock(name string) string { return "start-" + name }
 
@@ -31,10 +40,10 @@ type Instance struct {
 	// "krunkit", or "incus").
 	VMType string
 	// TracksRSS reports whether DriverPID holds the VM's memory directly and
-	// can be queried via ProcessRSS for memory budgeting and reclaim.
+	// can be queried via hostload.ProcessRSS for memory budgeting and reclaim.
 	TracksRSS bool
-	// Metadata holds packmule-managed labels (owner, pool, kind, spec,
-	// cache disk).
+	// Metadata holds packmule-managed labels keyed by the Meta* constants
+	// (MetaOwner, MetaPool, MetaKind, MetaSpec, MetaCacheDisk).
 	Metadata map[string]string
 }
 
@@ -48,12 +57,10 @@ func (i Instance) Meta(key string) string {
 
 // Disk is one persistent cache disk or storage volume managed by a backend.
 type Disk struct {
-	Name       string `json:"name"`
-	Size       int64  `json:"size"`
-	Format     string `json:"format"`
-	Dir        string `json:"dir"`
-	Instance   string `json:"instance"`
-	MountPoint string `json:"mountPoint"`
+	Name string `json:"name"`
+	Size int64  `json:"size"`
+	// Instance names the VM currently attached to the disk, or "" when detached.
+	Instance string `json:"instance"`
 }
 
 // DiskState is the disk limits and priority a running VM currently has.
@@ -73,8 +80,9 @@ type BaseSpec struct {
 
 // CloneSpec describes a pool VM cloned from its base image.
 type CloneSpec struct {
-	Pool *config.Pool
-	N    int
+	Config *config.Config
+	Pool   *config.Pool
+	N      int
 }
 
 // BootError reports a VM start that ended because the guest stopped booting.
@@ -115,9 +123,12 @@ type Driver interface {
 	SpecHash(cfg *config.Config, pool *config.Pool) (string, error)
 	// CreateBase creates the stopped base image VM for a pool.
 	CreateBase(ctx context.Context, name string, spec BaseSpec) error
-	// Clone copies the stopped base image VM into a pool VM.
+	// Clone copies the stopped base image VM into a pool VM. On error,
+	// implementations must clean up any partially created instance.
 	Clone(ctx context.Context, from, to string, spec CloneSpec) error
-	// Start boots a VM and waits until it is ready.
+	// Start boots a VM and waits until it is ready. Implementations must hold
+	// the state.Store lock StartLock(name) for the duration of Start so status
+	// and leftover-base checks observe in-flight starts consistently.
 	Start(ctx context.Context, name string) error
 	// Stop shuts a VM down cleanly.
 	Stop(ctx context.Context, name string) error
@@ -127,17 +138,19 @@ type Driver interface {
 	Delete(ctx context.Context, name string) error
 	// SaveLogs copies backend VM logs into the state directory and returns the
 	// folder, or "" when there is nothing to save.
-	SaveLogs(name string) (string, error)
+	SaveLogs(ctx context.Context, name string) (string, error)
 	// Shell runs a command inside the VM and returns its stdout.
 	Shell(ctx context.Context, name string, stdin io.Reader, args ...string) ([]byte, error)
 	// InteractiveShell attaches stdin/stdout/stderr to an interactive shell or
-	// command inside the VM and returns its exit code.
+	// command inside the VM and returns its exit code. args is the raw guest
+	// command (without any backend "--" option separator); empty args opens a
+	// login shell.
 	InteractiveShell(ctx context.Context, name string, args []string, stdin io.Reader, stdout, stderr io.Writer) (int, error)
 	// SetDiskIO applies disk caps and I/O priority to a running VM and returns
 	// descriptions of what changed.
-	SetDiskIO(name string, lim diskio.Limits, priority string) ([]string, error)
+	SetDiskIO(ctx context.Context, name string, lim diskio.Limits, priority string) ([]string, error)
 	// DiskIO reads the disk limits and priority a running VM currently has.
-	DiskIO(name string) (DiskState, error)
+	DiskIO(ctx context.Context, name string) (DiskState, error)
 	// ListDisks returns the persistent cache disks/volumes for this fleet.
 	ListDisks(ctx context.Context) ([]Disk, error)
 	// CreateDisk creates a persistent cache disk/volume of the given size.
@@ -147,6 +160,10 @@ type Driver interface {
 	// DeleteDisk removes a persistent cache disk/volume.
 	DeleteDisk(ctx context.Context, name string) error
 }
+
+// Optional capability interfaces below are checked via type assertions on
+// Driver. Any wrapper around a Driver that wants to preserve a capability must
+// explicitly forward the corresponding optional interface.
 
 // BalloonProber is an optional interface implemented by backends (such as Lima)
 // that must probe a hypervisor monitor socket to determine whether a running
@@ -165,4 +182,12 @@ type HostKeyTruster interface {
 // whose persistent disks can keep stale attachment locks after a crash.
 type DiskUnlocker interface {
 	UnlockDisk(ctx context.Context, name string) error
+}
+
+// LiveDiskIOPoller is an optional interface implemented by backends (such as
+// Lima) whose disk I/O caps are ephemeral per QEMU process and must be polled
+// into the hypervisor while Start is booting the VM. Backends whose disk
+// limits are declarative instance config do not implement this interface.
+type LiveDiskIOPoller interface {
+	PollsDiskIODuringStart() bool
 }

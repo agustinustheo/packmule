@@ -38,6 +38,8 @@ func (m *Manager) hasBalloon(in vm.Instance) bool {
 	}
 	prober, ok := m.VM.(vm.BalloonProber)
 	if !ok {
+		// Without a host-side monitor prober, reclaimPoolMemory still gates on
+		// v.Guest.Balloon (the guest kernel's virtio_balloon feature flag).
 		return true
 	}
 	m.mu.Lock()

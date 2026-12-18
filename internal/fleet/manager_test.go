@@ -244,14 +244,16 @@ func (f *fakeLima) Delete(ctx context.Context, name string) error {
 	return nil
 }
 
-func (f *fakeLima) SaveLogs(name string) (string, error) {
+func (f *fakeLima) PollsDiskIODuringStart() bool { return true }
+
+func (f *fakeLima) SaveLogs(ctx context.Context, name string) (string, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.record("savelogs " + name)
 	return "", nil
 }
 
-func (f *fakeLima) SetDiskIO(name string, lim diskio.Limits, priority string) ([]string, error) {
+func (f *fakeLima) SetDiskIO(ctx context.Context, name string, lim diskio.Limits, priority string) ([]string, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.diskCalls++
@@ -277,7 +279,7 @@ func (f *fakeLima) SetDiskIO(name string, lim diskio.Limits, priority string) ([
 	return changed, nil
 }
 
-func (f *fakeLima) DiskIO(name string) (vmdrv.DiskState, error) {
+func (f *fakeLima) DiskIO(ctx context.Context, name string) (vmdrv.DiskState, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if vm, ok := f.vms[name]; ok {
@@ -318,7 +320,7 @@ func (f *fakeLima) CreateDisk(ctx context.Context, name string, size config.Size
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.record(fmt.Sprintf("disk-create %s %s", name, size))
-	f.disks[name] = &vmdrv.Disk{Name: name, Size: int64(size), Format: "qcow2", MountPoint: "/mnt/lima-" + name}
+	f.disks[name] = &vmdrv.Disk{Name: name, Size: int64(size)}
 	return nil
 }
 
@@ -2093,8 +2095,8 @@ func (d minimalDriver) ForceStop(ctx context.Context, name string) error {
 func (d minimalDriver) Delete(ctx context.Context, name string) error {
 	return d.inner.Delete(ctx, name)
 }
-func (d minimalDriver) SaveLogs(name string) (string, error) {
-	return d.inner.SaveLogs(name)
+func (d minimalDriver) SaveLogs(ctx context.Context, name string) (string, error) {
+	return d.inner.SaveLogs(ctx, name)
 }
 func (d minimalDriver) Shell(ctx context.Context, name string, stdin io.Reader, args ...string) ([]byte, error) {
 	return d.inner.Shell(ctx, name, stdin, args...)
@@ -2102,11 +2104,11 @@ func (d minimalDriver) Shell(ctx context.Context, name string, stdin io.Reader, 
 func (d minimalDriver) InteractiveShell(ctx context.Context, name string, args []string, stdin io.Reader, stdout, stderr io.Writer) (int, error) {
 	return d.inner.InteractiveShell(ctx, name, args, stdin, stdout, stderr)
 }
-func (d minimalDriver) SetDiskIO(name string, lim diskio.Limits, priority string) ([]string, error) {
-	return d.inner.SetDiskIO(name, lim, priority)
+func (d minimalDriver) SetDiskIO(ctx context.Context, name string, lim diskio.Limits, priority string) ([]string, error) {
+	return d.inner.SetDiskIO(ctx, name, lim, priority)
 }
-func (d minimalDriver) DiskIO(name string) (vmdrv.DiskState, error) {
-	return d.inner.DiskIO(name)
+func (d minimalDriver) DiskIO(ctx context.Context, name string) (vmdrv.DiskState, error) {
+	return d.inner.DiskIO(ctx, name)
 }
 func (d minimalDriver) ListDisks(ctx context.Context) ([]vmdrv.Disk, error) {
 	return d.inner.ListDisks(ctx)
@@ -2126,6 +2128,7 @@ func TestMinimalDriverSkipsLimaOptionalCapabilities(t *testing.T) {
 host:
   name: test
   reserve_memory: 2GiB
+  disk_io: {read_bandwidth: 60M}
 pools:
   - name: build
     kind: buildbox
@@ -2133,17 +2136,43 @@ pools:
     slots: 2
     memory: 4GiB
     buildbox: {port: 2222}
+  - name: ci
+    kind: runner
+    vms: {min: 1, max: 1}
+    slots: 1
+    memory: 4GiB
+    runner:
+      repo: acme/app
+      labels: [packmule]
+      keep_cache: true
+      cache_disk: 20GiB
 `)
+	// Seed a cache disk marked attached to a stopped/gone VM to verify
+	// ensureCacheDisk succeeds without DiskUnlocker.
+	fl.disks["ci-1"] = &vmdrv.Disk{Name: "ci-1", Size: int64(20 * config.GiB), Instance: "packmule-ci-1"}
 	m.VM = minimalDriver{inner: fl}
 	now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
 	m.Now = func() time.Time { return now }
 	m.RSS = func(int) int64 { return int64(2 * config.GiB) }
-	m.Sampler = fixedLoad{hostload.Load{MemAvailable: int64(8 * config.GiB), MemPSI: 0}}
+	m.Sampler = fixedLoad{hostload.Load{MemAvailable: int64(16 * config.GiB), MemPSI: 0}}
 
 	pass(t, m)
+	joined := strings.Join(fl.calls, "|")
 	// HostKeyTruster is not implemented: trust must never be called.
-	if strings.Contains(strings.Join(fl.calls, "|"), "trust ") {
+	if strings.Contains(joined, "trust ") {
 		t.Fatalf("minimal driver must not call Lima TrustHostKey: %v", fl.calls)
+	}
+	// DiskUnlocker is not implemented: unlock must never be called even with a
+	// cache disk referencing a non-running VM.
+	if strings.Contains(joined, "disk-unlock ") {
+		t.Fatalf("minimal driver must not call Lima UnlockDisk: %v", fl.calls)
+	}
+	if _, ok := fl.vms["packmule-ci-1"]; !ok {
+		t.Fatalf("runner VM with cache_disk should be created without DiskUnlocker, calls=%v", fl.calls)
+	}
+	// LiveDiskIOPoller is not implemented, yet SetDiskIO still applies after Start.
+	if !strings.Contains(joined, "diskio packmule-build-1") {
+		t.Fatalf("minimal driver should apply disk_io after Start, calls=%v", fl.calls)
 	}
 	// BalloonProber is not implemented: guest virtio_balloon + TracksRSS alone enables reclaim.
 	fv := fl.vms["packmule-build-1"]

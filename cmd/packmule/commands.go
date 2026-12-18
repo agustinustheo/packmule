@@ -768,6 +768,13 @@ func shellDriver(ctx context.Context, cfg *config.Config, name string) (vm.Drive
 	return nil, fmt.Errorf("no VM named %q in this config", name)
 }
 
+func shellCommandArgs(args []string) []string {
+	if len(args) > 0 && args[0] == "--" {
+		return args[1:]
+	}
+	return args
+}
+
 func (a *app) cmdShell(ctx context.Context, args []string) (int, error) {
 	if len(args) == 0 {
 		return 2, fmt.Errorf("usage: packmule shell VM [COMMAND...]")
@@ -780,7 +787,7 @@ func (a *app) cmdShell(ctx context.Context, args []string) (int, error) {
 	if err != nil {
 		return 1, err
 	}
-	return drv.InteractiveShell(ctx, args[0], args[1:], os.Stdin, os.Stdout, os.Stderr)
+	return drv.InteractiveShell(ctx, args[0], shellCommandArgs(args[1:]), os.Stdin, os.Stdout, os.Stderr)
 }
 
 func (a *app) cmdLogs(ctx context.Context, args []string) (int, error) {

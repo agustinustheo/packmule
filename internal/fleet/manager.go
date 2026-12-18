@@ -427,11 +427,10 @@ func poolVerdict(pool *config.Pool, v hostload.Verdict) hostload.Verdict {
 }
 
 func (m *Manager) specHash(pool *config.Pool) (string, error) {
-	if m.VM != nil {
-		return m.VM.SpecHash(m.Cfg, pool)
+	if m.VM == nil {
+		return "", errors.New("no VM driver configured")
 	}
-	_, spec, err := vmspec.Base(m.Cfg, pool)
-	return spec, err
+	return m.VM.SpecHash(m.Cfg, pool)
 }
 
 func (m *Manager) observeAndMaintain(ctx context.Context, pool *config.Pool, insts []vm.Instance, verdict hostload.Verdict) (spec string, views []VMView, block string, err error) {
@@ -441,7 +440,7 @@ func (m *Manager) observeAndMaintain(ctx context.Context, pool *config.Pool, ins
 	}
 	views = m.observe(ctx, pool, insts, spec, verdict, true)
 	m.serveUntilNewBase(ctx, pool, insts, spec, views, verdict)
-	m.applyDiskIO(pool, views, insts)
+	m.applyDiskIO(ctx, pool, views, insts)
 	if pool.Kind == config.KindRunner {
 		block = m.runnerBlock(ctx, pool)
 		if block == "" {
@@ -586,7 +585,7 @@ func (m *Manager) poolLimits(pool *config.Pool) (diskio.Limits, string, bool) {
 // alone. This also covers VMs that ran before the caps were set: they need no
 // restart. A pool without disk_io leaves its VMs alone, unless this agent set
 // limits on them before.
-func (m *Manager) applyDiskIO(pool *config.Pool, views []VMView, insts []vm.Instance) {
+func (m *Manager) applyDiskIO(ctx context.Context, pool *config.Pool, views []VMView, insts []vm.Instance) {
 	var names []string
 	for _, v := range views {
 		// A VM that boots or syncs its guest is in flight, and writes a lot.
@@ -603,15 +602,15 @@ func (m *Manager) applyDiskIO(pool *config.Pool, views []VMView, insts []vm.Inst
 		set := m.diskSet[name]
 		m.mu.Unlock()
 		if configured || set {
-			m.setDiskIO(pool.Name, name, lim, prio, configured, true)
+			m.setDiskIO(ctx, pool.Name, name, lim, prio, configured, true)
 		}
 	}
 }
 
 // setDiskIO applies the limits to one VM and logs what changed. With
 // logErr it logs an error once until it changes.
-func (m *Manager) setDiskIO(pool, name string, lim diskio.Limits, prio string, configured, logErr bool) error {
-	changed, err := m.VM.SetDiskIO(name, lim, prio)
+func (m *Manager) setDiskIO(ctx context.Context, pool, name string, lim diskio.Limits, prio string, configured, logErr bool) error {
+	changed, err := m.VM.SetDiskIO(ctx, name, lim, prio)
 	msg := ""
 	if err != nil {
 		msg = err.Error()
@@ -657,7 +656,7 @@ func (m *Manager) startVM(ctx context.Context, pool *config.Pool, name string) e
 // next pass replaces it.
 func (m *Manager) bootFailed(ctx context.Context, name string, be *vm.BootError) {
 	m.Log.Printf("%s: the guest stopped booting (its serial log shows %q); handling it as Broken", name, be.Line)
-	m.saveLogs(name)
+	m.saveLogs(ctx, name)
 	if err := m.VM.ForceStop(ctx, name); err != nil {
 		m.Log.Printf("%s: cannot stop it: %v", name, err)
 		return
@@ -684,23 +683,32 @@ func (m *Manager) bootFailed(ctx context.Context, name string, be *vm.BootError)
 }
 
 // saveLogs keeps the backend's logs of a VM in the broken folder.
-func (m *Manager) saveLogs(name string) {
-	if dir, err := m.VM.SaveLogs(name); err != nil {
+func (m *Manager) saveLogs(ctx context.Context, name string) {
+	if dir, err := m.VM.SaveLogs(ctx, name); err != nil {
 		m.Log.Printf("%s: cannot save its Lima logs: %v", name, err)
 	} else if dir != "" {
 		m.Log.Printf("%s: saved its Lima logs in %s", name, dir)
 	}
 }
 
-// startWithDiskIO starts the VM. With disk_io set, it gives the VM its disk
-// limits as soon as the VM starts, so the boot and provisioning, the busiest
-// time of the disk, are capped too.
+// startWithDiskIO starts the VM. With disk_io set, backends that implement
+// vm.LiveDiskIOPoller poll limits into the booting VM during Start so boot and
+// provisioning are capped too; other backends apply declarative limits before
+// boot and sync them once Start finishes.
 func (m *Manager) startWithDiskIO(ctx context.Context, pool *config.Pool, name string) error {
 	lim, prio, configured := m.poolLimits(pool)
 	if !configured {
 		return m.VM.Start(ctx, name)
 	}
-	done := make(chan struct{})
+	poller, polls := m.VM.(vm.LiveDiskIOPoller)
+	if !polls || !poller.PollsDiskIODuringStart() {
+		err := m.VM.Start(ctx, name)
+		if err == nil {
+			m.setDiskIO(ctx, pool.Name, name, lim, prio, true, true)
+		}
+		return err
+	}
+	pollCtx, cancelPoll := context.WithCancel(ctx)
 	finished := make(chan struct{})
 	go func() {
 		defer close(finished)
@@ -708,21 +716,21 @@ func (m *Manager) startWithDiskIO(ctx context.Context, pool *config.Pool, name s
 		defer t.Stop()
 		for {
 			select {
-			case <-done:
+			case <-pollCtx.Done():
 				return
 			case <-t.C:
 			}
 			// Before the hypervisor starts there is no monitor yet: try again quietly.
-			if m.setDiskIO(pool.Name, name, lim, prio, true, false) == nil {
+			if m.setDiskIO(pollCtx, pool.Name, name, lim, prio, true, false) == nil {
 				return
 			}
 		}
 	}()
 	err := m.VM.Start(ctx, name)
-	close(done)
+	cancelPoll()
 	<-finished
 	if err == nil {
-		m.setDiskIO(pool.Name, name, lim, prio, true, true)
+		m.setDiskIO(ctx, pool.Name, name, lim, prio, true, true)
 	}
 	return err
 }
@@ -1232,7 +1240,7 @@ func (m *Manager) apply(ctx context.Context, pool *config.Pool, plan Plan, views
 			}
 			if v.Status == vm.StatusBroken {
 				// Keep backend logs: the delete removes them.
-				m.saveLogs(name)
+				m.saveLogs(ctx, name)
 			}
 			m.Log.Printf("%s: deleting", name)
 			m.clearPinnedKey(name)
@@ -1863,7 +1871,7 @@ func (m *Manager) create(ctx context.Context, pool *config.Pool, n int, verdict 
 	err := m.ensureBase(ctx, pool)
 	if err == nil {
 		m.Log.Printf("%s: creating from the base image", name)
-		err = m.VM.Clone(ctx, vmspec.BaseName(pool.Name), name, vm.CloneSpec{Pool: pool, N: n})
+		err = m.VM.Clone(ctx, vmspec.BaseName(pool.Name), name, vm.CloneSpec{Config: m.Cfg, Pool: pool, N: n})
 	}
 	lock.Unlock()
 	if err != nil {
@@ -1888,7 +1896,7 @@ func (m *Manager) create(ctx context.Context, pool *config.Pool, n int, verdict 
 			// ready=0, which would wedge the pool if kept. Delete it and back
 			// off before trying again.
 			detail := m.provisionError(ctx, name)
-			m.saveLogs(name)
+			m.saveLogs(ctx, name)
 			m.markVMCreateFailed(name)
 			_ = m.VM.Delete(ctx, name)
 			return fmt.Errorf("%v%s", err, detail)

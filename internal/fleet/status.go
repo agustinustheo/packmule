@@ -129,21 +129,16 @@ func CheckLeftoverBases(cfg *config.Config, st *state.Store, drv vm.Driver, inst
 	if st != nil {
 		stateDir = st.Dir
 	}
+	if drv == nil {
+		return nil
+	}
 	for i := range cfg.Pools {
 		pool := &cfg.Pools[i]
 		_, base := poolInstances(pool.Name, insts)
 		if base == nil {
 			continue
 		}
-		var (
-			spec string
-			err  error
-		)
-		if drv != nil {
-			spec, err = drv.SpecHash(cfg, pool)
-		} else {
-			_, spec, err = vmspec.Base(cfg, pool)
-		}
+		spec, err := drv.SpecHash(cfg, pool)
 		if err != nil {
 			continue
 		}
@@ -234,7 +229,7 @@ func (m *Manager) Status(ctx context.Context) (*Report, error) {
 				}
 			}
 			if capped, prio := m.Cfg.DiskLimits(); v.Status == vm.StatusRunning && (capped || prio != "normal") {
-				if d, err := m.VM.DiskIO(in.Name); err == nil {
+				if d, err := m.VM.DiskIO(ctx, in.Name); err == nil {
 					r.Disk = &d
 				}
 			}

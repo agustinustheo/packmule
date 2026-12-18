@@ -1,6 +1,7 @@
 package lima
 
 import (
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
@@ -24,7 +25,10 @@ type DiskState = vm.DiskState
 // SetDiskIO gives a running VM's disks the limits and its QEMU process the
 // disk priority. It changes only what differs and returns what it changed.
 // Both last until the VM stops, so the agent applies them on every pass.
-func (l *Limactl) SetDiskIO(name string, lim diskio.Limits, priority string) ([]string, error) {
+func (l *Limactl) SetDiskIO(ctx context.Context, name string, lim diskio.Limits, priority string) ([]string, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	dir := filepath.Join(l.Home, name)
 	var changed []string
 	var errs []error
@@ -69,9 +73,12 @@ func (l *Limactl) SetDiskIO(name string, lim diskio.Limits, priority string) ([]
 }
 
 // DiskIO reads the limits a running VM has now.
-func (l *Limactl) DiskIO(name string) (DiskState, error) {
-	dir := filepath.Join(l.Home, name)
+func (l *Limactl) DiskIO(ctx context.Context, name string) (DiskState, error) {
 	st := DiskState{Priority: "normal"}
+	if err := ctx.Err(); err != nil {
+		return st, err
+	}
+	dir := filepath.Join(l.Home, name)
 	q, err := diskio.DialQMP(filepath.Join(dir, "qmp.sock"))
 	if err != nil {
 		if _, statErr := os.Stat(filepath.Join(dir, "qmp.sock")); os.IsNotExist(statErr) {
