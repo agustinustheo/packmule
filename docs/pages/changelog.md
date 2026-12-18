@@ -8,6 +8,8 @@ User-visible changes in each packmule release, newest first.
 
 ## Unreleased (main)
 
+- **Update benchmarks with a uniform `v0.8.1` matrix.** Replace the mixed-size `v0.8.0` tables in [Benchmarks](benchmarks.md) with a 2 vCPU / 4 GiB matrix across ThinkPad T480, Mac Mini, and `mbp-max` on the same `bitsentry/monorepo` commit.
+
 ## v0.8.1
 
 - **Keep Docker images and BuildKit cache on `cache_disk`.** Docker 29 stores images through containerd by default, in `/var/lib/containerd` on the VM disk, so `runner.cache_disk` kept only Docker's metadata and every new VM built its images from scratch. packmule now sets `"features": {"containerd-snapshotter": false}` next to `data-root` in `/etc/docker/daemon.json`, so images and BuildKit layers stay on the cache disk across VM replacements and base-image updates. Pools with `docker: true` and `cache_disk` rebuild their base image once on upgrade; their Docker cache starts empty one more time, and the pnpm store, tool cache and `_work` stay warm.
