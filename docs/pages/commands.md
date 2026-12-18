@@ -9,8 +9,8 @@ Pass `--config FILE` (`-c FILE`) before the command. Default lookup: `$PACKMULE_
 | Command | Action |
 | --- | --- |
 | `init [--repo owner/name] [--force]` | Write starter config (`--force` starts a new fleet, keeping old VMs). |
-| `doctor` | Check Lima, virtualization, tools, ports, keys, GitHub, VM memory budget, and `disk_io` settings. |
-| `service install\|uninstall\|status` | Manage `packmule agent` as a login service (systemd or launchd). |
+| `doctor` | Check Lima, virtualization, tools, ports, keys, service `PATH`, leftover base VMs, GitHub, memory budget, and `disk_io`. |
+| `service install [--path PATH\|auto]\|uninstall\|status` | Manage `packmule agent` as a login service (systemd or launchd). |
 | `disable-sharing [--print]` | Open macOS profile disabling Handoff, Universal Control, and AirDrop. |
 | `up [--verbose]` | Match pools to config once in the foreground and print status. |
 | `agent [--verbose]` | Run continuously, scaling pools with queues and host load. |

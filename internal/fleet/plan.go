@@ -248,7 +248,7 @@ func Decide(in Input) Plan {
 	// may never restart, unlike a busy one once its job ends, so it never
 	// fills what the pool needs.
 	canStop := func(vm VMView) bool {
-		return vm.Guest != nil && !vm.activeWork() && (in.Pinned || vm.IdleFor >= pool.IdleTimeout.D())
+		return vm.Guest != nil && !vm.activeWork() && (in.Pinned || (vm.Guest.Ready && vm.IdleFor >= pool.IdleTimeout.D()))
 	}
 	for _, vm := range closed {
 		if vm.Guest != nil && !canStop(vm) {
@@ -272,7 +272,7 @@ func Decide(in Input) Plan {
 			spare++
 		}
 		switch {
-		case !in.Verdict.Allow && in.StopWhenBusy && idle:
+		case !in.Verdict.Allow && in.StopWhenBusy && idle && vm.Guest.Ready:
 			// stop_vms_when_busy stops it like the other idle VMs.
 			plan.Stop = append(plan.Stop, vm.Name)
 		case vm.PortClosedFor < portClosedAfter:
@@ -293,7 +293,7 @@ func Decide(in Input) Plan {
 			if pool.Kind == config.KindBuildbox && vm.Guest != nil && !vm.Guest.Paused {
 				plan.Pause[vm.Name] = true
 			}
-			if in.StopWhenBusy && vm.Guest != nil && !vm.activeWork() {
+			if in.StopWhenBusy && vm.Guest != nil && vm.Guest.Ready && !vm.activeWork() {
 				if recycleVM {
 					plan.Delete = append(plan.Delete, vm.Name)
 				} else {
@@ -350,7 +350,7 @@ func Decide(in Input) Plan {
 	case excess > 0:
 		for i := len(running) - 1; i >= 0 && excess > 0; i-- {
 			vm := running[i]
-			if vm.Guest == nil || vm.activeWork() {
+			if vm.Guest == nil || vm.activeWork() || (!in.Pinned && !vm.Guest.Ready) {
 				continue
 			}
 			if !in.Pinned && vm.IdleFor < pool.IdleTimeout.D() {

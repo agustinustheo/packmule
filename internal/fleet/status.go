@@ -2,6 +2,7 @@ package fleet
 
 import (
 	"context"
+	"os"
 	"sort"
 	"strconv"
 
@@ -9,6 +10,7 @@ import (
 	"github.com/agustinustheo/packmule/internal/diskio"
 	"github.com/agustinustheo/packmule/internal/hostload"
 	"github.com/agustinustheo/packmule/internal/lima"
+	"github.com/agustinustheo/packmule/internal/state"
 	"github.com/agustinustheo/packmule/internal/vmspec"
 )
 
@@ -53,9 +55,95 @@ type Report struct {
 	Strays []string `json:"strays,omitempty"`
 	// StrayDisks are Lima cache disks that belong to no configured pool VM.
 	StrayDisks []string `json:"stray_disks,omitempty"`
+	// LeftoverBases are pool base image VMs left running, broken, or
+	// half-provisioned with no build in progress.
+	LeftoverBases []BaseLeftover `json:"leftover_bases,omitempty"`
 	// DiskPressure is the host's disk pressure. Only Linux reports it.
 	DiskPressure *diskio.Pressure `json:"disk_pressure,omitempty"`
 	Memory       *MemoryReport    `json:"memory,omitempty"`
+}
+
+// BaseLeftover describes a pool base VM left running, broken, or
+// half-provisioned when no build is in progress.
+type BaseLeftover struct {
+	Pool   string `json:"pool"`
+	VM     string `json:"vm"`
+	Status string `json:"status"`
+	Reason string `json:"reason"`
+}
+
+// BaseStatus returns the human-readable base image state for a pool and, if
+// the base VM is a leftover running, broken, or half-provisioned VM with no
+// build in progress, describes it.
+func BaseStatus(stateDir, pool, spec string, base *lima.Instance, building bool) (string, *BaseLeftover) {
+	if base == nil {
+		return "none", nil
+	}
+	if building {
+		return "building", nil
+	}
+	hasMarker := func(s string) bool {
+		if stateDir == "" || s == "" {
+			return false
+		}
+		_, err := os.Stat(baseMarkerPath(stateDir, pool, s))
+		return err == nil
+	}
+	baseSpec := base.Params()[vmspec.ParamSpec]
+	if baseSpec == spec && hasMarker(spec) {
+		switch {
+		case base.Status == lima.StatusStopped && base.DriverPID == 0:
+			return "ready", nil
+		case base.Status == lima.StatusRunning || base.DriverPID > 0:
+			return "leftover (running)", &BaseLeftover{
+				Pool: pool, VM: base.Name, Status: base.Status,
+				Reason: "ready base image VM is still running",
+			}
+		default:
+			return "leftover (" + base.Status + ")", &BaseLeftover{
+				Pool: pool, VM: base.Name, Status: base.Status,
+				Reason: "base image VM is " + base.Status,
+			}
+		}
+	}
+	if base.Status == lima.StatusStopped && base.DriverPID == 0 && baseSpec != "" && baseSpec != spec && hasMarker(baseSpec) {
+		return "old (rebuilt on next scale-up)", nil
+	}
+	if base.Status == lima.StatusRunning || base.DriverPID > 0 {
+		return "incomplete (running leftover)", &BaseLeftover{
+			Pool: pool, VM: base.Name, Status: base.Status,
+			Reason: "unfinished base build is still running",
+		}
+	}
+	return "incomplete (leftover)", &BaseLeftover{
+		Pool: pool, VM: base.Name, Status: base.Status,
+		Reason: "unfinished base build (" + base.Status + ")",
+	}
+}
+
+// CheckLeftoverBases reports any pool base image VMs left running, broken, or
+// half-provisioned when no build is currently running.
+func CheckLeftoverBases(cfg *config.Config, st *state.Store, insts []lima.Instance) []BaseLeftover {
+	var out []BaseLeftover
+	stateDir := ""
+	if st != nil {
+		stateDir = st.Dir
+	}
+	for i := range cfg.Pools {
+		pool := &cfg.Pools[i]
+		_, base := poolInstances(pool.Name, insts)
+		if base == nil {
+			continue
+		}
+		_, spec, err := vmspec.Base(cfg, pool)
+		if err != nil {
+			continue
+		}
+		if _, left := BaseStatus(stateDir, pool.Name, spec, base, BaseBuilding(st, base)); left != nil {
+			out = append(out, *left)
+		}
+	}
+	return out
 }
 
 // MemoryReport is the host's memory in `packmule status`, in bytes.
@@ -120,14 +208,10 @@ func (m *Manager) Status(ctx context.Context) (*Report, error) {
 		}
 		pr := PoolReport{Name: pool.Name, Kind: pool.Kind, Coordinated: pool.IsCoordinatedRunner(), Min: pool.VMs.Min, Max: pool.VMs.Max, Slots: pool.Slots, SlotsWhenActive: pool.SlotsWhenActive, Pinned: pinned, Base: "none"}
 		vms, base := poolInstances(pool.Name, insts)
-		if base != nil {
-			pr.Base = "ready"
-			if base.Params()[vmspec.ParamSpec] != spec {
-				pr.Base = "old (rebuilt on next scale-up)"
-			}
-			if m.baseBuilding(base) {
-				pr.Base = "building"
-			}
+		baseLabel, leftover := BaseStatus(m.Store.Dir, pool.Name, spec, base, m.baseBuilding(base))
+		pr.Base = baseLabel
+		if leftover != nil {
+			rep.LeftoverBases = append(rep.LeftoverBases, *leftover)
 		}
 		for _, v := range m.observe(ctx, &pool, insts, spec, poolVerdict(&pool, rep.Verdict), false) {
 			in := vms[v.N]
@@ -167,6 +251,8 @@ func (m *Manager) Status(ctx context.Context) (*Report, error) {
 	}
 	for _, in := range insts {
 		if p, _, ok := vmspec.ParseVMName(in.Name); ok && !known[p] {
+			rep.Strays = append(rep.Strays, in.Name)
+		} else if p, ok := baseNamePool(in.Name); ok && !known[p] {
 			rep.Strays = append(rep.Strays, in.Name)
 		}
 	}

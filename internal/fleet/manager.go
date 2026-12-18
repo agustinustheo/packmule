@@ -109,7 +109,7 @@ type Manager struct {
 	reclaimDoneIdle map[string]bool
 	lastReclaimRSS  map[string]int64
 	busyReclaimRSS  map[string]int64
-	displayAwakeAt time.Time
+	displayAwakeAt  time.Time
 	// While the host refuses work only because the owner uses it,
 	// ownerFirstAt and ownerLastAt are the first and the last owner activity
 	// seen. Both are zero when it does not.
@@ -230,6 +230,9 @@ func (m *Manager) Pass(ctx context.Context) (*PassResult, error) {
 	insts, err := m.Lima.List(ctx)
 	if err != nil {
 		return nil, err
+	}
+	if refreshed, err := m.cleanupLeftoverBases(ctx, insts); err == nil {
+		insts = refreshed
 	}
 	verdict, verdictChanged := m.verdict(ctx, insts)
 	m.forgetGone(insts)
@@ -765,6 +768,11 @@ func (m *Manager) observe(ctx context.Context, pool *config.Pool, insts []lima.I
 		if !inFlight {
 			action, inFlight = m.listedInflight[in.Name]
 		}
+		if mutate && !inFlight && m.Store.Dir != "" {
+			if locked, _ := m.Store.Locked(lima.StartLock(in.Name)); locked {
+				inFlight = true
+			}
+		}
 		v.InFlight, v.Leaving = inFlight, action == "stop" || action == "delete"
 		if mutate && in.Status != lima.StatusRunning {
 			m.vmBusy[in.Name] = false
@@ -851,7 +859,7 @@ func (m *Manager) observe(ctx context.Context, pool *config.Pool, insts []lima.I
 	m.mu.Lock()
 	for i := range views {
 		v := &views[i]
-		if v.Guest != nil && v.Guest.Busy() > 0 {
+		if v.InFlight || (v.Guest != nil && (v.Guest.Busy() > 0 || !v.Guest.Ready)) {
 			m.lastBusy[v.Name] = now
 		}
 		if _, ok := m.lastBusy[v.Name]; !ok || v.Status != lima.StatusRunning {
@@ -1531,8 +1539,16 @@ func (m *Manager) baseLock(pool string) *sync.Mutex {
 	return l
 }
 
+// BaseBuildLock is the state lock held for the full lifetime of a pool's base
+// image build (create, start/provision, stop, and marker write).
+func BaseBuildLock(pool string) string { return "base-" + pool }
+
 func (m *Manager) baseMarker(pool, spec string) string {
-	return filepath.Join(m.Store.Dir, "bases", pool+"."+spec+".ok")
+	return baseMarkerPath(m.Store.Dir, pool, spec)
+}
+
+func baseMarkerPath(stateDir, pool, spec string) string {
+	return filepath.Join(stateDir, "bases", pool+"."+spec+".ok")
 }
 
 func (m *Manager) baseValid(pool, spec string, base *lima.Instance) bool {
@@ -1541,6 +1557,86 @@ func (m *Manager) baseValid(pool, spec string, base *lima.Instance) bool {
 	}
 	_, err := os.Stat(m.baseMarker(pool, spec))
 	return err == nil
+}
+
+// cleanupLeftoverBases stops or deletes any pool base VM left running, broken,
+// or half-provisioned by an earlier agent restart, SIGKILL, or host reboot,
+// whenever no base build is currently in progress. Returns a refreshed instance
+// list if any base VM was changed.
+func (m *Manager) cleanupLeftoverBases(ctx context.Context, insts []lima.Instance) ([]lima.Instance, error) {
+	m.mu.Lock()
+	inflight := make(map[string]string, len(m.inflight)+len(m.listedInflight))
+	for k, v := range m.listedInflight {
+		inflight[k] = v
+	}
+	for k, v := range m.inflight {
+		inflight[k] = v
+	}
+	m.mu.Unlock()
+
+	changed := false
+	for i := range m.Cfg.Pools {
+		pool := &m.Cfg.Pools[i]
+		_, base := poolInstances(pool.Name, insts)
+		if base == nil {
+			continue
+		}
+		if inflight[base.Name] != "" || hasInflightPoolCreate(inflight, pool.Name) || m.baseBuilding(base) {
+			continue
+		}
+		lock := m.baseLock(pool.Name)
+		if !lock.TryLock() {
+			continue
+		}
+		func() {
+			defer lock.Unlock()
+			if m.Store.Dir != "" {
+				buildLock, ok, err := m.Store.TryLock(BaseBuildLock(pool.Name))
+				if err != nil || !ok {
+					return
+				}
+				defer buildLock.Release()
+				// Re-check StartLock now that we hold BaseBuildLock.
+				if locked, _ := m.Store.Locked(lima.StartLock(base.Name)); locked {
+					return
+				}
+			}
+			_, spec, err := vmspec.Base(m.Cfg, pool)
+			if err != nil {
+				return
+			}
+			_, leftover := BaseStatus(m.Store.Dir, pool.Name, spec, base, false)
+			if leftover == nil {
+				return
+			}
+			if m.baseValid(pool.Name, spec, base) && (base.Status == lima.StatusRunning || base.DriverPID > 0) {
+				m.Log.Printf("%s: stopping leftover running base image VM", base.Name)
+				if err := m.Lima.Stop(ctx, base.Name); err != nil {
+					m.Log.Printf("%s: stop failed (%v); forcing stop", base.Name, err)
+					if ferr := m.Lima.ForceStop(ctx, base.Name); ferr != nil {
+						m.Log.Printf("%s: cannot stop leftover base image VM: %v", base.Name, ferr)
+						return
+					}
+				}
+				changed = true
+				return
+			}
+			m.Log.Printf("%s: deleting leftover base image VM (%s)", base.Name, leftover.Reason)
+			if baseSpec := base.Params()[vmspec.ParamSpec]; baseSpec != "" {
+				_ = os.Remove(m.baseMarker(pool.Name, baseSpec))
+			}
+			_ = os.Remove(m.baseMarker(pool.Name, spec))
+			if err := m.Lima.Delete(ctx, base.Name); err != nil {
+				m.Log.Printf("%s: cannot delete leftover base image VM: %v", base.Name, err)
+				return
+			}
+			changed = true
+		}()
+	}
+	if !changed {
+		return insts, nil
+	}
+	return m.Lima.List(ctx)
 }
 
 func (m *Manager) baseBackoffAge(pool string) (time.Duration, bool) {
@@ -1557,6 +1653,16 @@ func (m *Manager) baseBackoffAge(pool string) (time.Duration, bool) {
 // ensureBase builds the base image VM of a pool if it is missing or old. The
 // caller holds the base lock.
 func (m *Manager) ensureBase(ctx context.Context, pool *config.Pool) error {
+	if m.Store.Dir != "" {
+		buildLock, ok, err := m.Store.TryLock(BaseBuildLock(pool.Name))
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return fmt.Errorf("base image of pool %s is already being built by another packmule process", pool.Name)
+		}
+		defer buildLock.Release()
+	}
 	tmpl, spec, err := vmspec.Base(m.Cfg, pool)
 	if err != nil {
 		return err
@@ -1590,18 +1696,36 @@ func (m *Manager) ensureBase(ctx context.Context, pool *config.Pool) error {
 	if err := os.Remove(marker); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
+	cleanupBase := func() {
+		// Use a fresh context so agent shutdown (SIGTERM) still deletes the
+		// half-provisioned base VM instead of leaving it running.
+		cleanCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		_ = m.Lima.Delete(cleanCtx, name)
+	}
 	m.Log.Printf("%s: building the base image for pool %s. The first build downloads an OS image and packages, which can take several minutes.", name, pool.Name)
 	if err := m.Lima.Create(ctx, name, tmpl); err != nil {
-		m.markBaseFailed(pool.Name)
+		if ctx.Err() == nil {
+			m.markBaseFailed(pool.Name)
+		} else {
+			cleanupBase()
+		}
 		return err
 	}
 	if err := m.startVM(ctx, pool, name); err != nil {
-		detail := m.provisionError(ctx, name)
-		m.markBaseFailed(pool.Name)
-		_ = m.Lima.Delete(ctx, name)
+		detail := ""
+		if ctx.Err() == nil {
+			detail = m.provisionError(ctx, name)
+			m.markBaseFailed(pool.Name)
+		}
+		cleanupBase()
 		return fmt.Errorf("provisioning the base image failed: %v%s", err, detail)
 	}
 	if err := m.Lima.Stop(ctx, name); err != nil {
+		if ctx.Err() == nil {
+			m.markBaseFailed(pool.Name)
+		}
+		cleanupBase()
 		return err
 	}
 	if err := os.MkdirAll(filepath.Dir(marker), 0o700); err != nil {

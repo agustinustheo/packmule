@@ -519,3 +519,28 @@ func TestClosedPortBuildbox(t *testing.T) {
 		t.Fatalf("scaled to 0 with a job: wait, got %+v", plan)
 	}
 }
+
+// A VM still provisioning (Guest.Ready == false) must not be stopped by
+// stop_vms_when_busy or automatic idle scale-down.
+func TestUnreadyVMNotStoppedByBusyOrIdle(t *testing.T) {
+	vm := buildVM(1, 0, 2)
+	vm.Guest.Ready = false
+	vm.IdleFor = time.Hour
+
+	busy := hostload.Verdict{Reason: "low memory", Cause: "low memory"}
+	plan := Decide(Input{Pool: buildPool(0, 2, 2), Verdict: busy, StopWhenBusy: true, VMs: []VMView{vm}})
+	if len(plan.Stop)+len(plan.Delete) != 0 {
+		t.Fatalf("stop_vms_when_busy must not stop an unready provisioning VM: %+v", plan)
+	}
+
+	plan = Decide(Input{Pool: buildPool(0, 2, 2), Verdict: allow, VMs: []VMView{vm}})
+	if len(plan.Stop)+len(plan.Delete) != 0 {
+		t.Fatalf("idle scale-down must not stop an unready provisioning VM: %+v", plan)
+	}
+
+	// Explicit `packmule down` (Pinned) may still stop a non-InFlight unready VM.
+	plan = Decide(Input{Pool: buildPool(0, 0, 2), Pinned: true, Verdict: allow, VMs: []VMView{vm}})
+	if !reflect.DeepEqual(plan.Stop, []string{"packmule-build-1"}) {
+		t.Fatalf("pinned scale-down should stop unready VM, got %+v", plan)
+	}
+}

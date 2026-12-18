@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"crypto/rand"
-	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -17,6 +16,7 @@ import (
 
 	"github.com/agustinustheo/packmule/internal/config"
 	"github.com/agustinustheo/packmule/internal/diskio"
+	"github.com/agustinustheo/packmule/internal/fleet"
 	"github.com/agustinustheo/packmule/internal/hostload"
 	"github.com/agustinustheo/packmule/internal/lima"
 	"github.com/agustinustheo/packmule/internal/state"
@@ -211,6 +211,12 @@ func (a *app) cmdDoctor(ctx context.Context, args []string) (int, error) {
 			warn("agent: not running. Start it with `packmule agent` or `packmule service install`")
 		}
 	}
+	if home, herr := os.UserHomeDir(); herr == nil {
+		if unitPath, uerr := serviceUnitPath(home, runtime.GOOS); uerr == nil {
+			exe, _ := os.Executable()
+			checkServicePath(unitPath, runtime.GOOS, runtime.GOARCH, cfg, exe, exec.LookPath, os.Stat, add, warn)
+		}
+	}
 
 	load, err := (&hostload.System{}).Sample(ctx, nil)
 	if err != nil {
@@ -228,6 +234,11 @@ func (a *app) cmdDoctor(ctx context.Context, args []string) (int, error) {
 	add(err == nil, "Lima home %s: %s", lc.Home, errText(err, "ready"))
 	if err != nil {
 		sshFailed()
+	}
+	if err == nil && st != nil {
+		for _, lb := range fleet.CheckLeftoverBases(cfg, st, insts) {
+			warn("pool %s: leftover base image VM %s (%s). Start the agent or run `packmule up` to clean it up", lb.Pool, lb.VM, lb.Reason)
+		}
 	}
 	running := map[string]bool{}
 	for _, in := range insts {
@@ -430,7 +441,7 @@ TimeoutStopSec=15min
 # only the agent, so a restart or an upgrade leaves the VMs running: killing
 # QEMU can corrupt a guest's disk.
 KillMode=process
-Environment=PATH={{.Path}}
+Environment={{.Path}}
 
 [Install]
 WantedBy=default.target
@@ -459,92 +470,12 @@ const launchdPlist = `<?xml version="1.0" encoding="UTF-8"?>
 </plist>
 `
 
-func (a *app) cmdService(ctx context.Context, args []string) (int, error) {
-	if len(args) != 1 {
-		return 2, fmt.Errorf("usage: packmule service install|uninstall|status")
+func renderServiceTemplate(tmpl string, data map[string]string) (string, error) {
+	var b strings.Builder
+	if err := template.Must(template.New("unit").Parse(tmpl)).Execute(&b, data); err != nil {
+		return "", err
 	}
-	home, _ := os.UserHomeDir()
-	exe, err := os.Executable()
-	if err != nil {
-		return 1, err
-	}
-	exe, _ = filepath.EvalSymlinks(exe)
-	cfgPath, _ := filepath.Abs(a.configPath)
-	data := map[string]string{
-		"Exe": exe, "Config": cfgPath, "Path": os.Getenv("PATH"),
-		"Log": filepath.Join(home, "Library", "Logs", "packmule-agent.log"),
-	}
-	var unitPath, body string
-	var tmpl string
-	switch runtime.GOOS {
-	case "linux":
-		unitPath = filepath.Join(home, ".config", "systemd", "user", "packmule-agent.service")
-		tmpl = systemdUnit
-	case "darwin":
-		unitPath = filepath.Join(home, "Library", "LaunchAgents", "run.packmule.agent.plist")
-		tmpl = launchdPlist
-	default:
-		return 1, fmt.Errorf("services are supported on Linux (systemd) and macOS (launchd), not %s", runtime.GOOS)
-	}
-	switch args[0] {
-	case "install":
-		if _, err := config.Load(a.configPath); err != nil {
-			return 1, fmt.Errorf("fix the config before installing the service: %w", err)
-		}
-		var b strings.Builder
-		if err := template.Must(template.New("unit").Parse(tmpl)).Execute(&b, data); err != nil {
-			return 1, err
-		}
-		body = b.String()
-		if err := os.MkdirAll(filepath.Dir(unitPath), 0o755); err != nil {
-			return 1, err
-		}
-		if err := os.WriteFile(unitPath, []byte(body), 0o644); err != nil {
-			return 1, err
-		}
-		if runtime.GOOS == "linux" {
-			if err := runAll(ctx, a.stderr, [][]string{
-				{"systemctl", "--user", "daemon-reload"},
-				{"systemctl", "--user", "enable", "--now", "packmule-agent.service"},
-			}); err != nil {
-				return 1, err
-			}
-			fmt.Fprintf(a.stdout, "Installed and started %s.\nLogs: journalctl --user -u packmule-agent -f\nTo keep it running after you log out: sudo loginctl enable-linger %s\n", unitPath, os.Getenv("USER"))
-		} else {
-			uid := strconv.Itoa(os.Getuid())
-			_ = exec.CommandContext(ctx, "launchctl", "bootout", "gui/"+uid, unitPath).Run()
-			if err := runAll(ctx, a.stderr, [][]string{{"launchctl", "bootstrap", "gui/" + uid, unitPath}}); err != nil {
-				return 1, err
-			}
-			fmt.Fprintf(a.stdout, "Installed and started %s.\nLogs: tail -f %s\n", unitPath, data["Log"])
-		}
-		return 0, nil
-	case "uninstall":
-		if runtime.GOOS == "linux" {
-			_ = exec.CommandContext(ctx, "systemctl", "--user", "disable", "--now", "packmule-agent.service").Run()
-		} else {
-			_ = exec.CommandContext(ctx, "launchctl", "bootout", "gui/"+strconv.Itoa(os.Getuid()), unitPath).Run()
-		}
-		if err := os.Remove(unitPath); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return 1, err
-		}
-		if runtime.GOOS == "linux" {
-			_ = exec.CommandContext(ctx, "systemctl", "--user", "daemon-reload").Run()
-		}
-		fmt.Fprintf(a.stdout, "Removed the agent service. The VMs keep their state; stop them with `packmule down`.\n")
-		return 0, nil
-	case "status":
-		if _, err := os.Stat(unitPath); err != nil {
-			fmt.Fprintf(a.stdout, "The agent service is not installed (%s).\n", unitPath)
-			return 0, nil
-		}
-		if runtime.GOOS == "linux" {
-			return execPassthrough(ctx, "systemctl", []string{"--user", "status", "--no-pager", "packmule-agent.service"})
-		}
-		return execPassthrough(ctx, "launchctl", []string{"print", "gui/" + strconv.Itoa(os.Getuid()) + "/run.packmule.agent"})
-	default:
-		return 2, fmt.Errorf("usage: packmule service install|uninstall|status")
-	}
+	return b.String(), nil
 }
 
 func runAll(ctx context.Context, stderr io.Writer, cmds [][]string) error {

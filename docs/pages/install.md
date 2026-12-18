@@ -27,4 +27,8 @@ Prebuilt macOS/Linux (`amd64`/`arm64`) binaries and `checksums.txt` are on the [
 
 ## Upgrade
 
-Install the new binary the same way. If the agent runs as a service, rerun `packmule service install` (passing the same `--config FILE` if non-default) to update the service file. On Linux, run `systemctl --user restart packmule-agent`; macOS restarts automatically. Running VMs stay up during the restart.
+Install the new binary the same way. If the agent runs as a service, rerun `packmule service install` (passing the same `--config FILE` if non-default) to update the service file.
+
+`packmule service install` writes a minimal `PATH` built from the directories of the tools packmule uses (`packmule`, `limactl`, `gh` or your token command, `ssh`, `git`, and QEMU on Linux) plus system directories, instead of copying your shell's full `PATH`. Re-running `service install` preserves an existing unit's `PATH`; pass `--path auto` to regenerate the minimal `PATH`, or `--path DIR:...` to set one explicitly. `packmule doctor` warns if an installed unit's `PATH` has missing, duplicate, or unneeded entries.
+
+On Linux, run `systemctl --user restart packmule-agent`. On macOS, `service install` waits for the old launch agent to unload before bootstrapping the new one. Running VMs stay up during the restart.

@@ -44,7 +44,7 @@ type fakeVM struct {
 	scripts     bool
 	jobs        int
 	// mute makes the guest not answer, as during a boot.
-	mute    bool
+	mute         bool
 	disk         lima.DiskState
 	balloon      bool
 	guestBalloon bool
@@ -1729,4 +1729,122 @@ pools:
 	m.mu.Lock()
 	delete(m.reclaiming, "packmule-build-1")
 	m.mu.Unlock()
+}
+
+// Reproduces Bug 1 (mbp-max v0.7.0 rollout): an agent restart, SIGKILL, or host
+// reboot during a base build leaves packmule-ci-base running or half-provisioned
+// without its .ok marker. Status must never call it ready, max_vm_memory must
+// not count it while no build runs, and the next Pass must clean it up and
+// rebuild so the pool starts its VM.
+func TestLeftoverBaseVMRecoveredOnAgentRestart(t *testing.T) {
+	m, fl, _, logs := newManager(t, `
+host:
+  name: mbp-max
+  max_vm_memory: 22GiB
+pools:
+  - name: build
+    kind: buildbox
+    vms: {min: 1, max: 1}
+    memory: 12GiB
+    buildbox: {port: 2222}
+  - name: ci
+    kind: runner
+    vms: {min: 1, max: 1}
+    memory: 10GiB
+    runner: {repo: acme/app}
+`)
+	// First bring up build-1 (12GiB) and ci-1 (10GiB), then simulate ci base
+	// left Running without its .ok marker and no ci-1 (agent restarted mid-build).
+	pass(t, m)
+	ciPool, _ := m.Cfg.Pool("ci")
+	_, ciSpec, err := vmspec.Base(m.Cfg, ciPool)
+	if err != nil {
+		t.Fatal(err)
+	}
+	delete(fl.vms, "packmule-ci-1")
+	fl.vms["packmule-ci-base"].inst.Status = lima.StatusRunning
+	fl.vms["packmule-ci-base"].inst.Memory = int64(10 * config.GiB)
+	fl.vms["packmule-ci-base"].inst.VMType = "vz"
+	_ = os.Remove(m.baseMarker("ci", ciSpec))
+
+	// Status must NOT mark the unfinished base as ready and must list it as leftover.
+	rep, err := m.Status(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.Pools[1].Base != "incomplete (running leftover)" {
+		t.Fatalf("unfinished running base status = %q, want %q", rep.Pools[1].Base, "incomplete (running leftover)")
+	}
+	if len(rep.LeftoverBases) != 1 || rep.LeftoverBases[0].VM != "packmule-ci-base" {
+		t.Fatalf("expected leftover base in report, got %+v", rep.LeftoverBases)
+	}
+	// Memory budget must count only build-1 (12GiB), NOT leftover packmule-ci-base.
+	if rep.Memory.VMs != int64(12*config.GiB) {
+		t.Fatalf("leftover base must not count against VM memory: got %s, want 12GiB", config.Size(rep.Memory.VMs))
+	}
+
+	// Next Pass cleans up the leftover base, rebuilds it, and starts packmule-ci-1.
+	fl.calls = nil
+	pass(t, m)
+	if fl.vms["packmule-ci-1"] == nil || fl.vms["packmule-ci-1"].inst.Status != lima.StatusRunning {
+		t.Fatalf("ci-1 must start after leftover base cleanup; calls=%v\n%s", fl.calls, logs)
+	}
+	if fl.vms["packmule-ci-base"].inst.Status != lima.StatusStopped {
+		t.Fatalf("rebuilt base must be stopped, got %s", fl.vms["packmule-ci-base"].inst.Status)
+	}
+
+	// Host reboot mid-build: Stopped base without .ok marker must not be marked
+	// ready and must be deleted on the next Pass.
+	fl.vms["packmule-ci-base"].inst.Status = lima.StatusStopped
+	_ = os.Remove(m.baseMarker("ci", ciSpec))
+	rep, err = m.Status(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.Pools[1].Base != "incomplete (leftover)" || len(rep.LeftoverBases) != 1 {
+		t.Fatalf("stopped base without marker must be incomplete leftover: base=%q leftovers=%+v", rep.Pools[1].Base, rep.LeftoverBases)
+	}
+	fl.calls = nil
+	pass(t, m)
+	if !strings.Contains(strings.Join(fl.calls, "|"), "delete packmule-ci-base") {
+		t.Fatalf("Pass must delete stopped incomplete base VM, calls=%v", fl.calls)
+	}
+
+	// Valid ready base somehow left Running (marker intact): Status flags it and
+	// Pass stops it without deleting it.
+	pass(t, m) // ensures marker + base exist
+	// Recreate stopped base + marker cleanly:
+	delete(fl.vms, "packmule-ci-1")
+	pass(t, m)
+	fl.vms["packmule-ci-base"].inst.Status = lima.StatusRunning
+	rep, err = m.Status(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.Pools[1].Base != "leftover (running)" || len(rep.LeftoverBases) != 1 {
+		t.Fatalf("running ready base status = %q, leftovers=%+v", rep.Pools[1].Base, rep.LeftoverBases)
+	}
+	fl.calls = nil
+	pass(t, m)
+	if !strings.Contains(strings.Join(fl.calls, "|"), "stop packmule-ci-base") || strings.Contains(strings.Join(fl.calls, "|"), "delete packmule-ci-base") {
+		t.Fatalf("running valid base should be stopped (not deleted), calls=%v", fl.calls)
+	}
+
+	// Clean SIGTERM / context cancellation during ensureBase deletes the aborted
+	// base VM using a fresh context and does NOT set the 10-minute backoff.
+	delete(fl.vms, "packmule-ci-base")
+	_ = os.Remove(m.baseMarker("ci", ciSpec))
+	ctx, cancel := context.WithCancel(context.Background())
+	fl.failStart["packmule-ci-base"] = true
+	cancel()
+	if err := m.ensureBase(ctx, ciPool); err == nil {
+		t.Fatal("cancelled ensureBase should return error")
+	}
+	delete(fl.failStart, "packmule-ci-base")
+	if fl.vms["packmule-ci-base"] != nil {
+		t.Fatalf("cancelled ensureBase must delete aborted base VM, still present: %+v", fl.vms["packmule-ci-base"])
+	}
+	if m.baseInBackoff("ci") {
+		t.Fatal("cancelled ensureBase must not trigger 10-minute failure backoff")
+	}
 }
