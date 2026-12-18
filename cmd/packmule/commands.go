@@ -286,6 +286,13 @@ func (a *app) cmdStatus(ctx context.Context, args []string) (int, error) {
 		}
 		w.Flush()
 	}
+	if len(rep.LeftoverBases) > 0 {
+		parts := make([]string, 0, len(rep.LeftoverBases))
+		for _, lb := range rep.LeftoverBases {
+			parts = append(parts, fmt.Sprintf("%s (%s)", lb.VM, lb.Reason))
+		}
+		fmt.Fprintf(a.stdout, "\nLeftover base VMs (cleaned up automatically when the agent runs): %s.\n", strings.Join(parts, ", "))
+	}
 	if len(rep.Strays) > 0 {
 		fmt.Fprintf(a.stdout, "\nThese packmule VMs belong to no pool in the config: %s. Inspect them with LIMA_HOME=%q limactl list.\n", strings.Join(rep.Strays, ", "), cfg.Lima.Home)
 	}

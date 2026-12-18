@@ -519,3 +519,61 @@ func TestClosedPortBuildbox(t *testing.T) {
 		t.Fatalf("scaled to 0 with a job: wait, got %+v", plan)
 	}
 }
+
+// A VM still provisioning (Guest.Ready == false within ProvisionGrace) must not
+// be stopped by stop_vms_when_busy, automatic idle scale-down, or closed-port
+// restart. Once it stays unready past ProvisionGrace, it must be stopped (or
+// deleted) so a wedged VM cannot hold memory or stall the pool forever.
+func TestUnreadyVMNotStoppedByBusyOrIdle(t *testing.T) {
+	vm := buildVM(1, 0, 2)
+	vm.Guest.Ready = false
+	vm.IdleFor = time.Hour
+	vm.UnreadyFor = 5 * time.Minute
+
+	busy := hostload.Verdict{Reason: "low memory", Cause: "low memory"}
+	plan := Decide(Input{Pool: buildPool(0, 2, 2), Verdict: busy, StopWhenBusy: true, VMs: []VMView{vm}})
+	if len(plan.Stop)+len(plan.Delete) != 0 {
+		t.Fatalf("stop_vms_when_busy must not stop an unready provisioning VM: %+v", plan)
+	}
+
+	plan = Decide(Input{Pool: buildPool(0, 2, 2), Verdict: allow, VMs: []VMView{vm}})
+	if len(plan.Stop)+len(plan.Delete) != 0 {
+		t.Fatalf("idle scale-down must not stop an unready provisioning VM: %+v", plan)
+	}
+
+	// Closed forwarded port while still provisioning must not trigger a restart.
+	closedProv := vm
+	closedProv.PortClosed = true
+	closedProv.PortClosedFor = 10 * time.Minute
+	plan = Decide(Input{Pool: buildPool(1, 2, 2), Verdict: allow, VMs: []VMView{closedProv}})
+	if len(plan.Restart)+len(plan.Stop)+len(plan.Delete) != 0 {
+		t.Fatalf("closed port during provisioning must not restart or stop VM: %+v", plan)
+	}
+
+	// Explicit `packmule down` (Pinned) may still stop a non-InFlight unready VM.
+	plan = Decide(Input{Pool: buildPool(0, 0, 2), Pinned: true, Verdict: allow, VMs: []VMView{vm}})
+	if !reflect.DeepEqual(plan.Stop, []string{"packmule-build-1"}) {
+		t.Fatalf("pinned scale-down should stop unready VM, got %+v", plan)
+	}
+
+	// Past ProvisionGrace, a stuck unready VM is stopped even when vms.min == 1
+	// (without creating a duplicate VM in the same pass).
+	stuck := vm
+	stuck.UnreadyFor = 31 * time.Minute
+	plan = Decide(Input{Pool: buildPool(1, 2, 2), Verdict: allow, VMs: []VMView{stuck}})
+	if !reflect.DeepEqual(plan.Stop, []string{"packmule-build-1"}) || len(plan.Create) != 0 {
+		t.Fatalf("stuck unready VM past grace should stop without creating duplicate: %+v", plan)
+	}
+	plan = Decide(Input{Pool: buildPool(1, 2, 2), Verdict: busy, StopWhenBusy: true, VMs: []VMView{stuck}})
+	if !reflect.DeepEqual(plan.Stop, []string{"packmule-build-1"}) {
+		t.Fatalf("stuck unready VM past grace under busy host should stop: %+v", plan)
+	}
+
+	// Under scale_down: delete (or recycle: vm), a stuck unready VM is deleted.
+	delPool := buildPool(1, 2, 2)
+	delPool.ScaleDown = config.ScaleDownDelete
+	plan = Decide(Input{Pool: delPool, Verdict: allow, VMs: []VMView{stuck}})
+	if !reflect.DeepEqual(plan.Delete, []string{"packmule-build-1"}) {
+		t.Fatalf("stuck unready VM with scale_down: delete should be deleted: %+v", plan)
+	}
+}

@@ -43,6 +43,9 @@ type VMView struct {
 	// so in a row.
 	PortClosed    bool
 	PortClosedFor time.Duration
+	// UnreadyFor is how long a running VM has reported ready=false in a row
+	// while not InFlight.
+	UnreadyFor time.Duration
 	// CacheDisk is the Lima disk attached to this VM, or "" without one.
 	CacheDisk string
 }
@@ -57,6 +60,11 @@ const brokenAfter = time.Minute
 // a few seconds after a start, and now and then never: only a new start of
 // its host agent opens it.
 const portClosedAfter = 3 * time.Minute
+
+// defaultProvisionGrace bounds how long a running VM with ready=false and no
+// active start/create is treated as still provisioning (for example after an
+// agent restart) before the planner stops or deletes it as stuck.
+const defaultProvisionGrace = 30 * time.Minute
 
 func (v VMView) activeWork() bool {
 	return (v.Guest != nil && v.Guest.Busy() > 0) || v.Reserved > 0
@@ -79,6 +87,8 @@ type Input struct {
 	MemLimited bool
 	MemRoom    int
 	MemNote    string
+	// ProvisionGrace overrides defaultProvisionGrace (typically lima.start_timeout).
+	ProvisionGrace time.Duration
 }
 
 // SlotRef names one runner slot.
@@ -122,6 +132,16 @@ func Decide(in Input) Plan {
 	acted := map[string]bool{}
 	exists := map[int]bool{}
 	recycleVM := pool.Kind == config.KindRunner && pool.Runner != nil && pool.Runner.Recycle == config.RecycleVM
+	grace := in.ProvisionGrace
+	if grace <= 0 {
+		grace = defaultProvisionGrace
+	}
+	provisioning := func(vm VMView) bool {
+		return vm.Guest != nil && !vm.Guest.Ready && vm.UnreadyFor < grace
+	}
+	stuckUnready := func(vm VMView) bool {
+		return vm.Guest != nil && !vm.Guest.Ready && vm.UnreadyFor >= grace && !vm.activeWork()
+	}
 
 	var running, stopped, closed []VMView
 	// recovering counts Broken VMs that may come back. They hold a place for
@@ -166,6 +186,19 @@ func Decide(in Input) Plan {
 				plan.Delete = append(plan.Delete, vm.Name)
 				acted[vm.Name] = true
 				plan.note("%s was built from an older config; replacing it", vm.Name)
+				continue
+			}
+			if stuckUnready(vm) {
+				acted[vm.Name] = true
+				if pool.ScaleDown == config.ScaleDownDelete || recycleVM {
+					plan.Delete = append(plan.Delete, vm.Name)
+					plan.note("%s did not finish provisioning after %s; deleting it", vm.Name, grace)
+				} else {
+					capacity++
+					recovering++
+					plan.Stop = append(plan.Stop, vm.Name)
+					plan.note("%s did not finish provisioning after %s; stopping it", vm.Name, grace)
+				}
 				continue
 			}
 			if vm.PortClosed {
@@ -248,7 +281,7 @@ func Decide(in Input) Plan {
 	// may never restart, unlike a busy one once its job ends, so it never
 	// fills what the pool needs.
 	canStop := func(vm VMView) bool {
-		return vm.Guest != nil && !vm.activeWork() && (in.Pinned || vm.IdleFor >= pool.IdleTimeout.D())
+		return vm.Guest != nil && !vm.activeWork() && (in.Pinned || (!provisioning(vm) && vm.IdleFor >= pool.IdleTimeout.D()))
 	}
 	for _, vm := range closed {
 		if vm.Guest != nil && !canStop(vm) {
@@ -272,9 +305,11 @@ func Decide(in Input) Plan {
 			spare++
 		}
 		switch {
-		case !in.Verdict.Allow && in.StopWhenBusy && idle:
+		case !in.Verdict.Allow && in.StopWhenBusy && idle && !provisioning(vm):
 			// stop_vms_when_busy stops it like the other idle VMs.
 			plan.Stop = append(plan.Stop, vm.Name)
+		case provisioning(vm):
+			plan.note("%s is still provisioning; waiting before acting on its closed port", vm.Name)
 		case vm.PortClosedFor < portClosedAfter:
 			plan.note("%s runs, but its port refuses connections; checking it again on each pass", vm.Name)
 		case vm.Guest == nil:
@@ -293,7 +328,7 @@ func Decide(in Input) Plan {
 			if pool.Kind == config.KindBuildbox && vm.Guest != nil && !vm.Guest.Paused {
 				plan.Pause[vm.Name] = true
 			}
-			if in.StopWhenBusy && vm.Guest != nil && !vm.activeWork() {
+			if in.StopWhenBusy && vm.Guest != nil && !provisioning(vm) && !vm.activeWork() {
 				if recycleVM {
 					plan.Delete = append(plan.Delete, vm.Name)
 				} else {
@@ -350,7 +385,7 @@ func Decide(in Input) Plan {
 	case excess > 0:
 		for i := len(running) - 1; i >= 0 && excess > 0; i-- {
 			vm := running[i]
-			if vm.Guest == nil || vm.activeWork() {
+			if vm.Guest == nil || vm.activeWork() || (!in.Pinned && provisioning(vm)) {
 				continue
 			}
 			if !in.Pinned && vm.IdleFor < pool.IdleTimeout.D() {

@@ -7,6 +7,7 @@ import (
 	"github.com/agustinustheo/packmule/internal/config"
 	"github.com/agustinustheo/packmule/internal/hostload"
 	"github.com/agustinustheo/packmule/internal/lima"
+	"github.com/agustinustheo/packmule/internal/state"
 	"github.com/agustinustheo/packmule/internal/vmspec"
 )
 
@@ -64,7 +65,7 @@ func (m *Manager) vmMemory(insts []lima.Instance) (running, starting, unused int
 			if in.VMType == "qemu" && in.DriverPID > 0 {
 				used = rss(in.DriverPID)
 			}
-			if pool, ok := strings.CutSuffix(strings.TrimPrefix(in.Name, vmspec.Prefix), "-base"); ok {
+			if pool, ok := baseNamePool(in.Name); ok {
 				if used <= 0 && a == "create" {
 					// A base built in the background while old VMs serve
 					// (vz): its memory is unknown, so it counts as starting,
@@ -105,12 +106,33 @@ func (m *Manager) vmMemory(insts []lima.Instance) (running, starting, unused int
 		}
 		starting += m.poolMemory(name)
 	}
-	// A base VM with no create left, after a restart of the agent, still
-	// holds its memory.
+	// A base VM with no create left, if cleanup could not stop it or while
+	// inspected before cleanup runs, still holds its memory in RAM.
 	for _, mem := range baseUnknown {
 		running += mem
 	}
 	return running, starting, unused
+}
+
+func baseNamePool(name string) (string, bool) {
+	rest, ok := strings.CutPrefix(name, vmspec.Prefix)
+	if !ok {
+		return "", false
+	}
+	pool, ok := strings.CutSuffix(rest, "-base")
+	return pool, ok && pool != ""
+}
+
+func hasInflightPoolCreate(inflight map[string]string, pool string) bool {
+	for name, act := range inflight {
+		if act != "create" && act != "recycle" {
+			continue
+		}
+		if p, _, ok := vmspec.ParseVMName(name); ok && p == pool {
+			return true
+		}
+	}
+	return false
 }
 
 // poolMemory is the configured memory of a VM's pool, its base VM included.
@@ -147,11 +169,11 @@ func (m *Manager) newMemBudget(load hostload.Load, loadOK bool, insts []lima.Ins
 	}
 	if b.limited {
 		for _, in := range insts {
-			name, packmule := strings.CutPrefix(in.Name, vmspec.Prefix)
-			pool, ok := strings.CutSuffix(name, "-base")
+			pool, ok := baseNamePool(in.Name)
+			if !ok {
+				continue
+			}
 			switch {
-			case !packmule:
-			case !ok:
 			case m.baseBuilding(&in):
 				b.bases = append(b.bases, fmt.Sprintf("the base image of pool %s is being built", pool))
 			case in.Status == lima.StatusRunning || in.DriverPID > 0:
@@ -162,11 +184,23 @@ func (m *Manager) newMemBudget(load hostload.Load, loadOK bool, insts []lima.Ins
 	return b
 }
 
-// baseBuilding says whether a base image VM is being built: its start, which
-// first downloads the OS image and then provisions the VM, holds the start
-// lock, and the agent stops the VM once it ends.
+// baseBuilding says whether a base image VM is being built: ensureBase holds
+// BaseBuildLock for the full build, and limactl start also holds StartLock.
 func (m *Manager) baseBuilding(base *lima.Instance) bool {
-	locked, _ := m.Store.Locked(lima.StartLock(base.Name))
+	return BaseBuilding(m.Store, base)
+}
+
+// BaseBuilding reports whether a base image VM currently holds a build or start lock.
+func BaseBuilding(st *state.Store, base *lima.Instance) bool {
+	if st == nil || st.Dir == "" || base == nil {
+		return false
+	}
+	if pool, ok := baseNamePool(base.Name); ok {
+		if locked, _ := st.Locked(BaseBuildLock(pool)); locked {
+			return true
+		}
+	}
+	locked, _ := st.Locked(lima.StartLock(base.Name))
 	return locked
 }
 
