@@ -8,6 +8,8 @@ User-visible changes in each packmule release, newest first.
 
 ## Unreleased (main)
 
+## v0.9.0
+
 - **Warm runner caches (`runner.warm`).** On a coordinated pool, a bash script with repository files from the default branch fills the kept caches (pnpm store, tool cache, Docker images) of each idle slot. One slot warms at a time per host. A cold slot first copies the store and tool cache of a warm slot in the same VM. A change of the files or the script warms the idle slots again. A failed warm-up leaves the slot to jobs and tries again after 30 minutes, twice as long after each failure in a row, up to 6 hours. `packmule status` counts warm and cold slots.
 - **The coordinator prefers warm caches.** Agents report the idle slots whose caches are warm for the current warm files (`warm_cache_slots`), and reservations go to those hosts first. On the host, a reservation takes a warm slot first. `/v1/status` shows them as `cache_warm_slots`. Heartbeat responses list the optional fields that the coordinator reads (`features`), and an agent sends `warm_cache_slots` only to a coordinator that lists it. Older agents count all idle slots as warm. Upgrade the coordinator first.
 - **Persistent cache disks for build boxes (`buildbox.cache_disk`).** The builder's mirrors, worktrees and pnpm store live on one persistent volume per VM number, so a new VM or base image keeps them. Build boxes without it keep their spec.
