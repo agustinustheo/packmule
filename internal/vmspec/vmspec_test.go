@@ -4,6 +4,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -142,11 +143,12 @@ func TestProvisionScript(t *testing.T) {
 	rc.CacheDisk = 40 * config.GiB
 	cached.Runner = &rc
 	cachedScript, _ := ProvisionScript(&cached)
-	for _, want := range []string{"PARAM_PackmuleCacheDisk", "ConditionPathIsMountPoint=", "RequiresMountsFor=", "buildx_buildkit_"} {
+	for _, want := range []string{"PARAM_PackmuleCacheDisk", "ConditionPathIsMountPoint=", "RequiresMountsFor=", "buildx_buildkit_", `"containerd-snapshotter": false`} {
 		if !strings.Contains(cachedScript, want) {
 			t.Errorf("cache_disk runner script lacks %q", want)
 		}
 	}
+	checkDaemonJSONFilter(t, cachedScript)
 	for name, script := range map[string]string{"build": build, "runner": runner, "runner-nodocker": noDocker, "runner-cached": cachedScript} {
 		f := filepath.Join(t.TempDir(), name+".sh")
 		os.WriteFile(f, []byte(script), 0o600)
@@ -244,6 +246,35 @@ func TestTemplateValidatesWithLima(t *testing.T) {
 		}
 		if out, err := exec.Command(limactl, "validate", f).CombinedOutput(); err != nil {
 			t.Errorf("limactl validate rejected the %s template: %s", cfg.Pools[i].Name, out)
+		}
+	}
+}
+
+// checkDaemonJSONFilter runs the script's daemon.json jq filter, so Docker
+// keeps images and BuildKit layers under data-root on the cache disk and
+// existing daemon.json keys stay.
+func checkDaemonJSONFilter(t *testing.T, script string) {
+	t.Helper()
+	m := regexp.MustCompile(`jq --arg root "\$cache_mnt/docker" '([^']+)' /etc/docker/daemon.json`).FindStringSubmatch(script)
+	if m == nil {
+		t.Fatal("cache_disk runner script has no daemon.json jq filter")
+	}
+	if _, err := exec.LookPath("jq"); err != nil {
+		t.Log("jq not installed: daemon.json filter not run")
+		return
+	}
+	for in, want := range map[string]string{
+		`{}`: `{"data-root":"/mnt/c/docker","features":{"containerd-snapshotter":false}}`,
+		`{"log-driver":"local","features":{"buildkit":true,"containerd-snapshotter":true}}`: `{"data-root":"/mnt/c/docker","features":{"buildkit":true,"containerd-snapshotter":false},"log-driver":"local"}`,
+	} {
+		cmd := exec.Command("jq", "-cS", "--arg", "root", "/mnt/c/docker", m[1])
+		cmd.Stdin = strings.NewReader(in)
+		out, err := cmd.Output()
+		if err != nil {
+			t.Fatalf("jq filter on %s: %v", in, err)
+		}
+		if got := strings.TrimSpace(string(out)); got != want {
+			t.Errorf("daemon.json from %s = %s, want %s", in, got, want)
 		}
 	}
 }

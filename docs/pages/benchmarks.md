@@ -76,4 +76,4 @@ The table below compares those two single runs against historical `bitsentry/mon
 | T480 Lima runners, `bitsentry/monorepo` CI (historical cold slot) | 5.9–6.8 min |
 | Standalone long-lived Incus runner (not managed by packmule) | ~0.2 min (~12 s) |
 
-In `v0.8.0`, `runner.cache_disk` keeps the pnpm store, tool cache, and `_work` across VM replacements, but does not preserve Docker images. Docker 29's containerd image store writes images under `/var/lib/containerd` on the VM root disk instead of the cache volume.
+Before `v0.8.1`, `runner.cache_disk` kept the pnpm store, tool cache, and `_work` across VM replacements, but not Docker images. Docker 29's containerd image store wrote images under `/var/lib/containerd` on the VM root disk instead of the cache volume. From `v0.8.1`, packmule turns that store off on cache-disk pools, so Docker images and BuildKit cache also survive VM replacements.
