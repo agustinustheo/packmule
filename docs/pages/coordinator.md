@@ -70,17 +70,41 @@ jobs:
       - run: make test
 ```
 
-Comparing `github.run_attempt` with `needs.route.outputs.run_attempt` prevents stuck re-runs. When you click **Re-run failed jobs**, GitHub Actions skips `route` and reuses its earlier outputs, whose single-use `packmule-res-*` label is already closed. With `packmule-preferred`, that guard sends the re-run straight to the fallback runner instead of waiting in the queue for 24 hours. **Re-run all jobs** re-runs `route` and gets a fresh packmule reservation. Pin `route@` to a commit from `v0.7.2` or later before adding this guard; older commits leave `run_attempt` empty and route every job to the fallback. Match the value after `||` to `fallback_runner`, wrapping JSON arrays in `fromJSON(...)`. With `policy: packmule-only`, keep `runs-on: ${{ fromJSON(needs.route.outputs.runner) }}` without an external fallback and use **Re-run all jobs** instead.
+### Re-runs
 
-Pin `COMMIT_SHA`, keep PR code out of `route`, and scope `PACKMULE_ROUTER_TOKEN` to trusted repos (never an unrestricted org secret; `--allow-repo` is not caller auth). Request one reservation per job; for a matrix, wrap `route` + build in a reusable workflow with a unique `job_key` per leg.
+The `runs-on` expression compares `github.run_attempt` with `needs.route.outputs.run_attempt`. That guard prevents stuck re-runs:
+
+- **Re-run failed jobs** skips `route` and reuses its earlier outputs. Their single-use `packmule-res-*` label is already closed. With `packmule-preferred`, the guard sends the re-run straight to the fallback runner. Without the guard, the job waits in the queue for 24 hours.
+- **Re-run all jobs** runs `route` again and gets a fresh packmule reservation.
+
+To add the guard:
+
+1. Pin `route@` to a commit from `v0.7.2` or later. Older commits leave `run_attempt` empty and route every job to the fallback.
+2. Match the value after `||` to `fallback_runner`. Wrap JSON arrays in `fromJSON(...)`.
+
+With `policy: packmule-only`, there is no external fallback. Keep `runs-on: ${{ fromJSON(needs.route.outputs.runner) }}` and use **Re-run all jobs** instead.
+
+### Keep the router safe
+
+- Pin `COMMIT_SHA`.
+- Keep PR code out of `route`.
+- Scope `PACKMULE_ROUTER_TOKEN` to trusted repos. Never make it an unrestricted org secret: `--allow-repo` is not caller auth.
 
 ## How it works and policies
 
-Agents report free slots to the coordinator. `route` reserves one matching slot (preferring warm VMs; identical `(repo, run, attempt, job_key)` calls reuse one reservation). The agent registers a JIT runner with that unique label; once online on GitHub, the lease restarts and `route` outputs the label. Cancelled or expired idle reservations clean up without interrupting running jobs.
+Agents report free slots to the coordinator. A routed job goes through three steps:
 
-When a job ends, the agent wipes its slot and unpacks the next runner in the background right away (helpful with `runner.keep_cache` on a slow disk). Reservations prefer clean slots and wait on cleaning ones while heartbeats continue.
+1. `route` reserves one matching slot. It prefers warm VMs. Calls with the same `(repo, run, attempt, job_key)` reuse one reservation. Request one reservation per job; for a matrix, wrap `route` and the build in a reusable workflow with a unique `job_key` per leg.
+2. The agent registers a JIT runner with that unique label.
+3. Once the runner is online on GitHub, the lease restarts and `route` outputs the label.
 
-| Policy | Behavior (unknown policies fail non-zero) |
+When the job ends, the agent wipes its slot and unpacks the next runner in the background right away. That helps with `runner.keep_cache` on a slow disk.
+
+Reservations prefer clean slots. They wait on slots that are still cleaning, while heartbeats continue. Cancelled or expired idle reservations clean up without interrupting running jobs.
+
+An unknown policy fails non-zero. The known policies are:
+
+| Policy | Behavior |
 | --- | --- |
 | `packmule-preferred` *(default)* | Reserves a local slot and waits `provision_timeout_seconds`. Overflows to `fallback_runner` immediately if full/unreachable/unconfigured, or on timeout. |
 | `packmule-only` | Retries until `provision_timeout_seconds`, then fails non-zero. Never overflows. |
@@ -90,4 +114,10 @@ The policy governs the build job; `route` still runs on its own `runs-on`.
 
 ## Limits
 
-Run one coordinator: state is in-memory, so restarts clear reservations while running jobs finish (agents go stale after `45s`). Cold boots can exceed 90s; keep `vms.min: 1`, set `warm_only: "true"` with `packmule-preferred` to overflow when no warm slot is free, or raise `provision_timeout_seconds` and `reservation_ttl_seconds` together (default lease `300s`, clamped to `30s`–`900s`). Fallback happens before dispatch; if a runner vanishes mid-flight, rerun both `route` and the build. Use TLS or a private network, restrict `--allow-repo` and org runner groups, and isolate teams on separate coordinators.
+- **Run one coordinator.** Its state is in memory. A restart clears reservations, and running jobs finish. Agents go stale after `45s`.
+- **Cold boots can exceed 90s.** Pick one of these:
+  - Keep `vms.min: 1`.
+  - Set `warm_only: "true"` with `packmule-preferred`, to overflow when no warm slot is free.
+  - Raise `provision_timeout_seconds` and `reservation_ttl_seconds` together. The default lease is `300s`, clamped to `30s`–`900s`.
+- **Fallback happens before dispatch.** If a runner vanishes mid-flight, rerun both `route` and the build.
+- **Protect the coordinator.** Use TLS or a private network. Restrict `--allow-repo` and org runner groups. Isolate teams on separate coordinators.

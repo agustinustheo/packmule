@@ -20,16 +20,18 @@
   <link rel="alternate" type="text/markdown" href="{{md}}">
   <link rel="describedby" type="text/plain" href="/llms.txt">
   <style>
-    :root { --ink: #111; --paper: #fff; --soft: #eee; }
+    :root { --ink: #111; --paper: #fff; --soft: #eee; --rule: #999; --measure: 38rem; }
     * { box-sizing: border-box; }
+    html { -webkit-text-size-adjust: 100%; text-size-adjust: 100%; }
     body { margin: 0; color: var(--ink); background: var(--paper); font: 1rem/1.65 system-ui, sans-serif; }
     a { color: inherit; text-underline-offset: .18em; }
-    header { display: flex; align-items: center; gap: 1.5rem; padding: .8rem 1.5rem; border-bottom: 2px solid; position: sticky; top: 0; background: var(--paper); z-index: 2; }
-    header .brand { font: bold 1.3rem monospace; text-decoration: none; margin-right: auto; }
-    header a:not(.brand) { font-size: .9rem; }
+    header { display: flex; align-items: center; gap: 1.5rem; padding: .8rem 1.5rem; border-bottom: 2px solid; position: sticky; top: 0; background: var(--paper); z-index: 3; }
+    header .brand { font: bold 1.3rem monospace; text-decoration: none; margin-right: auto; white-space: nowrap; }
+    header .links { display: flex; gap: 1.5rem; font-size: .9rem; }
     header .version-select { appearance: none; -webkit-appearance: none; border-radius: 0; cursor: pointer; font: .85rem monospace; color: var(--ink); border: 2px solid var(--ink); padding: .3rem 2rem .3rem .7rem; background: var(--paper) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 8'%3E%3Cpath d='M1 1.5l5 5 5-5' fill='none' stroke='%23111' stroke-width='1.6'/%3E%3C/svg%3E") no-repeat right .65rem center / .7rem; }
-    .wrap { display: grid; grid-template-columns: 15rem minmax(0, 1fr); max-width: 72rem; margin: auto; }
+    .wrap { display: grid; grid-template-columns: 15rem minmax(0, 1fr); max-width: 84rem; margin: auto; }
     aside { padding: 1.5rem; border-right: 1px solid #ccc; position: sticky; top: 3.5rem; align-self: start; max-height: calc(100vh - 3.5rem); overflow: auto; }
+    aside summary { display: none; font: bold .85rem monospace; text-transform: uppercase; letter-spacing: .08em; cursor: pointer; }
     aside .group { font: bold .75rem monospace; text-transform: uppercase; letter-spacing: .08em; margin: 1.4rem 0 .4rem; }
     aside .group:first-child { margin-top: 0; }
     aside ol { margin: 0; padding-left: 1.4rem; }
@@ -37,19 +39,51 @@
     aside li { margin: .25rem 0; font-size: .95rem; }
     aside a { text-decoration: none; }
     aside a:hover, aside a[aria-current] { text-decoration: underline; font-weight: bold; }
-    main { padding: 2rem clamp(1.2rem, 4vw, 3.5rem) 5rem; overflow-wrap: anywhere; max-width: 52rem; }
-    h1, h2, h3 { line-height: 1.2; letter-spacing: -.02em; }
-    h1 { font-size: 2.2rem; margin-top: 0; }
-    h2 { margin-top: 2.4em; border-top: 2px solid; padding-top: .7em; }
+
+    /* Prose keeps a readable line length. Tables and code blocks may use the full column. */
+    main { min-width: 0; padding: 2rem clamp(1rem, 4vw, 3.5rem) 5rem; overflow-wrap: break-word; }
+    main > * { max-width: var(--measure); }
+    main > .table-wrap { max-width: 100%; }
+    main > pre { width: fit-content; min-width: min(100%, var(--measure)); max-width: 100%; }
+    h1, h2, h3 { line-height: 1.2; letter-spacing: -.02em; text-wrap: balance; }
+    h1 { font-size: clamp(1.8rem, 6vw, 2.2rem); margin-top: 0; }
+    h2 { font-size: 1.45rem; margin: 2.6em 0 .7em; border-top: 2px solid; padding-top: .7em; }
+    h3 { font-size: 1.12rem; margin: 2em 0 .5em; }
+    p { margin: 0 0 1.05em; }
+    main ul, main ol { margin: 0 0 1.05em; padding-left: 1.4rem; }
+    main li { margin: .4em 0; }
+    main li > p { margin: 0 0 .5em; }
+    main li > ul, main li > ol { margin: .3em 0 0; }
     img { max-width: 100%; height: auto; }
     code { background: var(--soft); padding: .1em .25em; font-size: .9em; }
-    pre { background: var(--ink); color: var(--paper); padding: 1rem; overflow: auto; }
-    pre code { background: none; padding: 0; }
-    table { border-collapse: collapse; display: block; overflow: auto; }
-    th, td { border: 1px solid #999; padding: .5rem .7rem; vertical-align: top; text-align: left; }
-    blockquote { border-left: 4px solid; margin: 1em 0; padding: .2rem 1rem; background: var(--soft); }
+    h1 code, h2 code, h3 code { background: none; padding: 0; font-size: .95em; }
+    pre { background: var(--ink); color: var(--paper); padding: 1rem; margin: 0 0 1.2em; overflow: auto; font-size: .875rem; line-height: 1.55; overflow-wrap: normal; }
+    pre code { background: none; padding: 0; font-size: 1em; }
+
+    /* Tables never shrink below their words. The wrapper scrolls sideways instead. */
+    .table-wrap { width: fit-content; min-width: min(100%, var(--measure)); max-width: 100%; margin: 0 0 1.4em; overflow-x: auto; -webkit-overflow-scrolling: touch; border: 1px solid var(--rule);
+      background: linear-gradient(to left, var(--paper), var(--paper)) right / 1.5rem 100% no-repeat local,
+                  linear-gradient(to left, rgba(0, 0, 0, .22), rgba(0, 0, 0, 0)) right / .9rem 100% no-repeat scroll; }
+    .table-wrap:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
+    .table-wrap:has(tr > :nth-child(5)) { width: 100%; }
+    table { min-width: 100%; border-collapse: separate; border-spacing: 0; font-size: .9rem; line-height: 1.45; font-variant-numeric: tabular-nums; overflow-wrap: normal; word-break: normal; hyphens: manual; }
+    th, td { min-width: 6.5rem; padding: .5rem .75rem; vertical-align: top; text-align: left; border-right: 1px solid var(--rule); border-bottom: 1px solid var(--rule); }
+    tr > :last-child { border-right: 0; }
+    tbody tr:last-child > * { border-bottom: 0; }
+    thead th { background: var(--soft); border-bottom: 2px solid var(--ink); vertical-align: bottom; white-space: nowrap; }
+    th code { white-space: nowrap; }
+    thead code { background: none; padding: 0; }
+    /* With up to 3 columns, the last column is prose: keep its lines readable when the table scrolls. */
+    tr > :last-child:nth-child(-n+3) { min-width: 16rem; }
+    /* With 5 or more columns, the row label stays in view while the data scrolls. */
+    tr > :first-child:nth-last-child(n+5) { position: sticky; left: 0; z-index: 1; min-width: 9.5rem; background: var(--paper); border-right: 2px solid var(--ink); }
+    tr > :first-child:nth-last-child(n+5) ~ * { min-width: 9rem; }
+    thead tr > :first-child:nth-last-child(n+5) { background: var(--soft); }
+
+    blockquote { border-left: 4px solid; margin: 0 0 1.2em; padding: .6rem 1rem; background: var(--soft); }
+    blockquote > :last-child { margin-bottom: 0; }
     .version-banner { border: 2px solid; background: var(--soft); padding: .6rem .9rem; font-size: .95rem; margin: 0 0 1.2rem; }
-    .agents { border: 2px dashed; padding: .5rem .9rem; font-size: .88rem; margin-bottom: 2rem; }
+    .agents { border: 2px dashed; padding: .5rem .9rem; font-size: .85rem; margin-bottom: 2rem; }
     .pager { display: flex; justify-content: space-between; gap: 1rem; margin-top: 4rem; border-top: 2px solid; padding-top: 1.2rem; }
     .pager a { display: block; text-decoration: none; border: 2px solid; padding: .6rem 1rem; max-width: 48%; }
     .pager a:hover { background: var(--ink); color: var(--paper); }
@@ -66,8 +100,18 @@
     #loading.done { opacity: 0; pointer-events: none; visibility: hidden; transition: opacity .35s, visibility 0s .35s; }
     @media (prefers-reduced-motion: reduce) { #loading, #loading.done { transition: none; } #loading img, #loading .dots::after { animation: none; } }
     @media (max-width: 760px) {
+      header { position: static; flex-wrap: wrap; gap: .5rem 1rem; padding: .7rem 1rem; }
+      header .brand { font-size: 1.15rem; }
+      header .links { flex-basis: 100%; gap: 1.2rem; }
       .wrap { display: block; }
-      aside { position: static; max-height: none; border-right: 0; border-bottom: 1px solid #ccc; }
+      aside { position: static; max-height: none; border-right: 0; border-bottom: 1px solid #ccc; padding: .8rem 1rem; }
+      aside summary { display: block; }
+      aside details[open] summary { margin-bottom: 1rem; }
+      main { padding-top: 1.4rem; }
+      th, td { padding: .45rem .6rem; }
+    }
+    @media (max-width: 540px) {
+      tr > :first-child:nth-last-child(n+5) { position: static; border-right: 1px solid var(--rule); min-width: 7.5rem; }
     }
   </style>
 </head>
@@ -95,12 +139,30 @@
   <header>
     <a class="brand" href="{{homeHref}}">packmule docs</a>
     {{versionSelect}}
-    <a href="https://packmule.run">Home</a>
-    <a href="https://github.com/agustinustheo/packmule">GitHub</a>
-    <a href="/llms.txt">llms.txt</a>
+    <nav class="links" aria-label="Site">
+      <a href="https://packmule.run">Home</a>
+      <a href="https://github.com/agustinustheo/packmule">GitHub</a>
+      <a href="/llms.txt">llms.txt</a>
+    </nav>
   </header>
   <div class="wrap">
-    <aside><nav aria-label="Docs">{{nav}}</nav></aside>
+    <aside>
+      <details open>
+        <summary>Pages</summary>
+        <nav aria-label="Docs">{{nav}}</nav>
+      </details>
+    </aside>
+    <script>
+      // On a phone the page list starts closed, so the page text comes first.
+      // Keep it in sync if the viewport widens past 760px, where the toggle hides.
+      (() => {
+        const mq = matchMedia("(max-width: 760px)");
+        const nav = document.querySelector("aside details");
+        const syncNav = () => { nav.open = !mq.matches; };
+        syncNav();
+        mq.addEventListener("change", syncNav);
+      })();
+    </script>
     <main>
       {{banner}}
       <p class="agents"><b>AI agents:</b> this page is also at <a href="{{md}}">{{md}}</a>. Start at <a href="/llms.txt">/llms.txt</a>, or read every page in one file at <a href="/llms-full.txt">/llms-full.txt</a>.</p>
@@ -108,5 +170,19 @@
       {{pager}}
     </main>
   </div>
+  <script>
+    // Allow keyboard scrolling only on tables that actually overflow horizontally.
+    (() => {
+      const wraps = document.querySelectorAll(".table-wrap");
+      const syncTables = () => {
+        for (const el of wraps) {
+          if (el.scrollWidth > el.clientWidth + 1) el.setAttribute("tabindex", "0");
+          else el.removeAttribute("tabindex");
+        }
+      };
+      syncTables();
+      addEventListener("resize", syncTables);
+    })();
+  </script>
 </body>
 </html>

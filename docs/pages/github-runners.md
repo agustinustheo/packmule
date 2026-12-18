@@ -45,8 +45,39 @@ Push a commit and watch `packmule status`.
 3. Each empty slot registers one single-use JIT runner.
 4. Extra VMs idle for `idle_timeout` stop or delete (`scale_down`) after removing idle GitHub registrations. Running jobs are never interrupted.
 
-After each job, packmule wipes the slot user or deletes the VM (`recycle: vm`). With `runner.keep_cache: true`, `_work`, tool cache, and the pnpm store stay, while pnpm's side-effects cache stays off so native modules (like Electron) do not leak across jobs.
+After each job, packmule wipes the slot user, or deletes the VM with `recycle: vm`.
 
-Set `runner.cache_disk` (for example `40GiB`) to keep caches across base-image updates and VM replacements. It requires `runner.keep_cache: true` or `docker: true`, `recycle: slot`, and private repositories. Each VM number gets one persistent cache volume (an Incus custom block volume on Linux, or a sparse raw Lima disk; up to `vms.max × cache_disk` of host disk). It holds Docker's data root and each slot's home folder, so `pnpm-store` and `_work` stay on one filesystem for hardlinks. Docker 29 keeps images in containerd's store on the VM disk by default. packmule turns that store off, so images and BuildKit cache stay in the data root. packmule mounts the cache volume with `noatime,commit=30` and its slot bind mounts with `noatime`. On coordinated pools, it also runs a bounded `fstrim` at most once an hour after cleaning a slot while no other slot runs a job. On Linux/QEMU hosts, that frees deleted blocks on the host SSD. On boot and when the disk passes 80–85% full, packmule prunes old Docker build cache and images while keeping active buildx builders. Growing `cache_disk` resizes the volume and ext4 filesystem on the next VM start (use `packmule down <pool>` then `packmule scale <pool>=auto` to apply it now). `packmule destroy` deletes pool cache volumes; `packmule status` flags orphaned volumes and prints the removal command (`incus storage volume delete` or `limactl disk delete`).
+With `runner.keep_cache: true`, three things stay: `_work`, the tool cache, and the pnpm store. pnpm's side-effects cache stays off, so native modules such as Electron do not leak across jobs.
 
-Runners register as `<host>-<pool>-<vm>-<slot>-<unix-time>`; offline runners matching this host older than 10m are pruned, so give each host a unique `host.name`. A runner exiting within 90s without a job puts its slot on a 5m hold (`packmule logs VM SLOT`). `version: latest` checks daily for runner updates. Broken VMs recover automatically ([Troubleshooting](troubleshooting.md)).
+## Keep caches across VM replacement
+
+Set `runner.cache_disk`, for example to `40GiB`, to keep caches across base-image updates and VM replacements. It requires all of these:
+
+- `runner.keep_cache: true` or `docker: true`
+- `recycle: slot`
+- private repositories
+
+### What the volume holds
+
+Each VM number gets one persistent cache volume. With Incus it is a custom block volume. With Lima it is a sparse raw disk. Plan for up to `vms.max × cache_disk` of host disk.
+
+The volume holds Docker's data root and each slot's home folder. That keeps `pnpm-store` and `_work` on one filesystem, so hardlinks work.
+
+Docker 29 keeps images in containerd's store on the VM disk by default. packmule turns that store off, so images and BuildKit cache stay in the data root.
+
+### How packmule maintains it
+
+- **Mount options:** the cache volume mounts with `noatime,commit=30`, and its slot bind mounts with `noatime`.
+- **Trim:** on coordinated pools, packmule runs a bounded `fstrim` at most once an hour. It runs after cleaning a slot, while no other slot runs a job. On Linux/QEMU hosts, that frees deleted blocks on the host SSD.
+- **Prune:** on boot, and when the disk passes 80–85% full, packmule prunes old Docker build cache and images. It keeps active buildx builders.
+
+Growing `cache_disk` resizes the volume and its ext4 filesystem on the next VM start. To apply it now, run `packmule down <pool>`, then `packmule scale <pool>=auto`.
+
+`packmule destroy` deletes the cache volumes of a pool. `packmule status` flags orphaned volumes and prints the removal command: `incus storage volume delete` or `limactl disk delete`.
+
+## Runner names, holds and updates
+
+- **Names:** runners register as `<host>-<pool>-<vm>-<slot>-<unix-time>`. packmule prunes offline runners that match this host and are older than 10m, so give each host a unique `host.name`.
+- **Holds:** a runner that exits within 90s without a job puts its slot on a 5m hold. See `packmule logs VM SLOT`.
+- **Updates:** `version: latest` checks for runner updates daily.
+- **Broken VMs:** they recover automatically. See [Troubleshooting](troubleshooting.md).
