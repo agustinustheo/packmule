@@ -29,6 +29,9 @@ type VMView struct {
 	IdleFor time.Duration
 	// Warming says that slot-warm runs in one of its slots.
 	Warming bool
+	// StopPaused says that scale-down paused this idle build box to stop
+	// it, and PausedToStop that it has been paused for a full pass interval.
+	StopPaused, PausedToStop bool
 	// Reserved includes active reservations until guest cleanup, even when
 	// the guest snapshot has not yet caught up with GitHub.
 	Reserved int
@@ -408,17 +411,21 @@ func Decide(in Input) Plan {
 			if !in.Pinned && vm.IdleFor < pool.IdleTimeout.D() {
 				continue
 			}
-			if pool.Kind == config.KindBuildbox && !in.Pinned && !vm.Guest.Paused {
+			if pool.Kind == config.KindBuildbox && !in.Pinned && !vm.PausedToStop {
 				// A client may push to the box and not have a slot yet. The
-				// box takes no new job for one pass first: such a client
-				// gets "takes no new jobs" and uses another box.
-				plan.Pause[vm.Name] = true
+				// box takes no new job for one pass interval first: such a
+				// client gets "takes no new jobs" and uses another box.
+				if vm.StopPaused && vm.Guest.Paused {
+					delete(plan.Pause, vm.Name)
+				} else {
+					plan.Pause[vm.Name] = true
+				}
 				acted[vm.Name] = true
 				excess--
 				continue
 			}
 			if pool.Kind == config.KindBuildbox {
-				// Paused since the last pass and still idle: it stops paused.
+				// Paused for a pass interval and still idle: it stops paused.
 				delete(plan.Pause, vm.Name)
 			}
 			if pool.ScaleDown == config.ScaleDownDelete || recycleVM {

@@ -109,9 +109,9 @@ type Manager struct {
 	// warmCancel stops the warm-up that runs now; warmPoolName is its pool.
 	warmCancel   context.CancelFunc
 	warmPoolName string
-	// stopPaused holds the idle build boxes that scale-down paused for one
+	// stopPaused holds when scale-down paused each idle build box that it
 	// pass before it stops them.
-	stopPaused  map[string]bool
+	stopPaused  map[string]time.Time
 	wg          sync.WaitGroup
 	lastVerdict *hostload.Verdict
 	lastLoad    hostload.Load
@@ -187,7 +187,7 @@ func (m *Manager) init() {
 	m.cleanRetry = map[string]time.Time{}
 	m.warm = map[string]*warmInput{}
 	m.warmFetching = map[string]bool{}
-	m.stopPaused = map[string]bool{}
+	m.stopPaused = map[string]time.Time{}
 	m.warmFail = map[string]warmFailure{}
 	m.vmBusy = map[string]bool{}
 	m.pinnedKeys = map[string]bool{}
@@ -903,6 +903,13 @@ func (m *Manager) observe(ctx context.Context, pool *config.Pool, insts []vm.Ins
 				if err != nil {
 					// Lima's known_hosts may be new or reset: check it again.
 					m.clearPinnedKey(name)
+					if mutate {
+						// The planner cannot stop a box it cannot read: it
+						// takes jobs again rather than stay paused.
+						m.mu.Lock()
+						delete(m.stopPaused, name)
+						m.mu.Unlock()
+					}
 				}
 				want := wantHash
 				if m.isStopPaused(pool, name) {
@@ -955,6 +962,11 @@ func (m *Manager) observe(ctx context.Context, pool *config.Pool, insts []vm.Ins
 			delete(m.unreadyAt, v.Name)
 		}
 		v.Warming = strings.HasPrefix(m.warmBusy, v.Name+"/")
+		if at, ok := m.stopPaused[v.Name]; ok && pool.Kind == config.KindBuildbox {
+			// A full pass interval, also when a pass runs early.
+			v.StopPaused = true
+			v.PausedToStop = now.Sub(at) >= m.Cfg.Host.Interval.D()
+		}
 		if v.InFlight || v.Warming || (v.Guest != nil && (v.Guest.Busy() > 0 || (!v.Guest.Ready && v.UnreadyFor < grace))) {
 			m.lastBusy[v.Name] = now
 		}
@@ -1038,7 +1050,8 @@ func (m *Manager) isStopPaused(pool *config.Pool, name string) bool {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.stopPaused[name]
+	_, ok := m.stopPaused[name]
+	return ok
 }
 
 func (m *Manager) authorizedKeys(pool *config.Pool) (string, error) {
@@ -1314,6 +1327,11 @@ func (m *Manager) apply(ctx context.Context, pool *config.Pool, plan Plan, views
 	for _, v := range views {
 		byName[v.Name] = v
 	}
+	m.mu.Lock()
+	for _, name := range slices.Concat(plan.Stop, plan.Delete) {
+		delete(m.stopPaused, name)
+	}
+	m.mu.Unlock()
 	for _, name := range plan.Delete {
 		v := byName[name]
 		m.long(ctx, name, "delete", func(ctx context.Context) error {
@@ -1454,7 +1472,9 @@ func (m *Manager) apply(ctx context.Context, pool *config.Pool, plan Plan, views
 		m.mu.Lock()
 		if paused && verdict.Allow {
 			// Scale-down: the box stops at the next pass if it stays idle.
-			m.stopPaused[vm] = true
+			if _, ok := m.stopPaused[vm]; !ok {
+				m.stopPaused[vm] = m.Now()
+			}
 			m.Log.Printf("%s: idle for %s; it takes no new job now and stops at the next pass", vm, pool.IdleTimeout.D())
 		} else if !paused {
 			delete(m.stopPaused, vm)
@@ -2043,6 +2063,11 @@ func (m *Manager) forgetGone(insts []vm.Instance) {
 	for name := range m.vmBusy {
 		if !have[name] {
 			delete(m.vmBusy, name)
+		}
+	}
+	for name := range m.stopPaused {
+		if !have[name] {
+			delete(m.stopPaused, name)
 		}
 	}
 	for name := range m.brokenAt {

@@ -2287,16 +2287,23 @@ pools:
 	pass(t, m) // starts box 1
 	// A config reload lowers the minimum: the idle box is too many.
 	m.Cfg.Pools[0].VMs.Min = 0
-	stopped := false
-	for i := 0; i < 4 && !stopped; i++ {
+	stopped := func() bool { return strings.Contains(strings.Join(fl.calls, "|"), "stop packmule-build-1") }
+	for i := 0; i < 4 && !strings.Contains(logs.String(), "stops at the next pass"); i++ {
 		now = now.Add(2 * time.Minute)
 		pass(t, m)
-		stopped = strings.Contains(strings.Join(fl.calls, "|"), "stop packmule-build-1")
 	}
-	if !stopped {
+	if !strings.Contains(logs.String(), "takes no new job now and stops at the next pass") || !fl.vms["packmule-build-1"].paused || stopped() {
+		t.Fatalf("the box must be paused first, calls=%v\nlogs:\n%s", fl.calls, logs)
+	}
+	// A pass that runs early, as after a change of the verdict, keeps it
+	// paused: the box gets a full pass interval.
+	pass(t, m)
+	if stopped() || !fl.vms["packmule-build-1"].paused {
+		t.Fatalf("the box must stay paused until a pass interval has passed, calls=%v\nlogs:\n%s", fl.calls, logs)
+	}
+	now = now.Add(m.Cfg.Host.Interval.D())
+	pass(t, m)
+	if !stopped() {
 		t.Fatalf("the idle build box must stop, calls=%v\nlogs:\n%s", fl.calls, logs)
-	}
-	if !strings.Contains(logs.String(), "takes no new job now and stops at the next pass") {
-		t.Fatalf("the box must be paused for one pass first\nlogs:\n%s", logs)
 	}
 }

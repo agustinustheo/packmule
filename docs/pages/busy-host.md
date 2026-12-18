@@ -56,7 +56,7 @@ pools:
   - {name: build, kind: buildbox, vms: {min: 1, max: 1}, min_vms_when_idle: 0, slots: 2, slots_when_active: 1, idle_timeout: 15m}
 ```
 
-While you use the host, the runner pool takes no jobs and `stop_vms_when_busy` stops its idle VM, so the build box starts. When you leave, the build box keeps the jobs that it has. After `idle_timeout` without a job, it takes no new job for one pass and then stops, and the runner VM starts in its memory. A scale pin (`packmule scale build=1`) keeps the build box at all times.
+While you use the host, the runner pool takes no jobs and `stop_vms_when_busy` stops its idle VM, so the build box starts. When you leave, the build box keeps the jobs that it has. After `idle_timeout` without a job, it takes no new job for one pass interval and then stops, and the runner VM starts in its memory. A scale pin (`packmule scale build=1`) keeps the build box at all times.
 
 ## Memory budget and reclaim
 

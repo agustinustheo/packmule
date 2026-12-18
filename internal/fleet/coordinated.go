@@ -1128,7 +1128,7 @@ func (m *Manager) cleanSlots(ctx context.Context, cs *coordPoolState, acted map[
 		m.mu.Lock()
 		if m.cleaning[v.Name] == 0 {
 			for _, n := range dirty {
-				if m.warmBusy != slotKey(v.Name, n) && !m.Now().Before(m.cleanRetry[slotKey(v.Name, n)]) {
+				if m.warmBusy != slotKey(v.Name, n) && m.warmSeed != slotKey(v.Name, n) && !m.Now().Before(m.cleanRetry[slotKey(v.Name, n)]) {
 					slot = n
 					m.cleaning[v.Name] = n
 					break

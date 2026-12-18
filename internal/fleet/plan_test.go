@@ -619,6 +619,11 @@ func TestMinVMsWhenIdle(t *testing.T) {
 	g := *idle.Guest
 	g.Paused = true
 	paused.Guest = &g
+	paused.StopPaused = true
+	if plan := Decide(Input{Pool: pool, Verdict: allow, VMs: []VMView{paused}}); len(plan.Stop) != 0 || len(plan.Pause) != 0 {
+		t.Fatalf("owner away: the box stays paused for a full pass interval, got %+v", plan)
+	}
+	paused.PausedToStop = true
 	if plan := Decide(Input{Pool: pool, Verdict: allow, VMs: []VMView{paused}}); !reflect.DeepEqual(plan.Stop, []string{idle.Name}) || len(plan.Pause) != 0 {
 		t.Fatalf("owner away: the paused unused build box stops, got %+v", plan)
 	}
