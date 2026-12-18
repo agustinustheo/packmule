@@ -303,6 +303,12 @@ export COREPACK_ENABLE_DOWNLOAD_PROMPT=0
 # the store's side-effects cache. pnpm 11 and later read only the pnpm_config_
 # name, pnpm 10 and earlier the npm_config_ one.
 export npm_config_side_effects_cache=false pnpm_config_side_effects_cache=false
+# With a cache disk, the state folder is its mount: the pnpm store must be on
+# the same file system as the worktrees, so pnpm links packages and does not
+# copy them.
+if mountpoint -q "$state" 2>/dev/null; then
+  export npm_config_store_dir=$state/pnpm-store pnpm_config_store_dir=$state/pnpm-store
+fi
 node_setup='' node_use=''
 if [[ -s $HOME/.nvm/nvm.sh && -f $worktree/.nvmrc ]]; then
   node_setup='. "$HOME/.nvm/nvm.sh" && nvm install > /dev/null && { corepack enable > /dev/null 2>&1 || true; } && '

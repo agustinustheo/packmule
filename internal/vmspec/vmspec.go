@@ -55,7 +55,7 @@ func CacheDiskName(pool string, n int) string {
 // CacheDiskFor returns the cache disk name for VM n of pool, or "" when the
 // pool does not use a persistent cache disk.
 func CacheDiskFor(p *config.Pool, n int) string {
-	if p == nil || p.Kind != config.KindRunner || p.Runner == nil || p.Runner.CacheDisk <= 0 {
+	if p.CacheDiskSize() <= 0 {
 		return ""
 	}
 	return CacheDiskName(p.Name, n)
@@ -103,7 +103,7 @@ func ProvisionScript(p *config.Pool) (string, error) {
 		Packages:   p.Packages,
 		Docker:     p.Docker,
 		Runner:     p.Kind == config.KindRunner,
-		CacheDisk:  p.Kind == config.KindRunner && p.Runner != nil && p.Runner.CacheDisk > 0,
+		CacheDisk:  p.CacheDiskSize() > 0,
 		Buildbox:   p.Kind == config.KindBuildbox,
 		LockEgress: p.Egress == config.EgressInternet,
 	}

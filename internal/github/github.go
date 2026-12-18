@@ -4,13 +4,16 @@ package github
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
 	"os"
 	"os/exec"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -294,4 +297,94 @@ func MatchesLabels(jobLabels, runnerLabels []string) bool {
 		}
 	}
 	return true
+}
+
+// FileSHAs returns the blob SHA of each of paths on the default branch of
+// repo. A path that is not a file there is missing from the map. It reads one
+// folder listing per folder, not the files.
+func (c *Client) FileSHAs(ctx context.Context, repo string, paths []string) (map[string]string, error) {
+	dirs := map[string][]string{}
+	for _, p := range paths {
+		dir, name := "", p
+		if i := strings.LastIndex(p, "/"); i >= 0 {
+			dir, name = p[:i], p[i+1:]
+		}
+		dirs[dir] = append(dirs[dir], name)
+	}
+	out := map[string]string{}
+	repoChecked := false
+	for dir, names := range dirs {
+		path := "repos/" + repo + "/contents"
+		if dir != "" {
+			segs := strings.Split(dir, "/")
+			for i, s := range segs {
+				segs[i] = url.PathEscape(s)
+			}
+			path += "/" + strings.Join(segs, "/")
+		}
+		var entries []struct {
+			Name string `json:"name"`
+			Type string `json:"type"`
+			SHA  string `json:"sha"`
+		}
+		if err := c.do(ctx, http.MethodGet, path, nil, &entries); err != nil {
+			var apiErr *APIError
+			if !errors.As(err, &apiErr) || apiErr.Status != http.StatusNotFound {
+				return nil, err
+			}
+			// A folder the branch does not have, or a repository that
+			// does not exist or that the token cannot read.
+			if dir == "" || !repoChecked {
+				if err := c.do(ctx, http.MethodGet, "repos/"+repo, nil, &struct{}{}); err != nil {
+					return nil, fmt.Errorf("cannot read the repository %s: %w", repo, err)
+				}
+				repoChecked = true
+			}
+			continue
+		}
+		found := 0
+		for _, e := range entries {
+			if e.Type == "file" && slices.Contains(names, e.Name) {
+				found++
+				p := e.Name
+				if dir != "" {
+					p = dir + "/" + e.Name
+				}
+				out[p] = e.SHA
+			}
+		}
+		if len(entries) >= 1000 && found < len(names) {
+			// The contents API lists at most 1,000 entries of a folder: a
+			// file past them is not missing.
+			where := dir
+			if where == "" {
+				where = "the root folder"
+			}
+			return nil, fmt.Errorf("%s of %s has 1,000 entries or more, so its warm files cannot be read", where, repo)
+		}
+	}
+	return out, nil
+}
+
+// Blob returns the content of a Git blob of repo, at most 24 MiB.
+func (c *Client) Blob(ctx context.Context, repo, sha string) ([]byte, error) {
+	var out struct {
+		Content  string `json:"content"`
+		Encoding string `json:"encoding"`
+		Size     int64  `json:"size"`
+	}
+	if err := c.do(ctx, http.MethodGet, "repos/"+repo+"/git/blobs/"+url.PathEscape(sha), nil, &out); err != nil {
+		return nil, err
+	}
+	if out.Encoding != "base64" {
+		return nil, fmt.Errorf("GitHub blob %s of %s: encoding %q is not base64", sha, repo, out.Encoding)
+	}
+	if out.Size > 24<<20 {
+		return nil, fmt.Errorf("GitHub blob %s of %s: %d bytes is more than 24 MiB", sha, repo, out.Size)
+	}
+	data, err := base64.StdEncoding.DecodeString(strings.ReplaceAll(out.Content, "\n", ""))
+	if err != nil {
+		return nil, fmt.Errorf("GitHub blob %s of %s: %w", sha, repo, err)
+	}
+	return data, nil
 }

@@ -5,6 +5,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 
@@ -276,5 +277,37 @@ func checkDaemonJSONFilter(t *testing.T, script string) {
 		if got := strings.TrimSpace(string(out)); got != want {
 			t.Errorf("daemon.json from %s = %s, want %s", in, got, want)
 		}
+	}
+}
+
+// A build box with cache_disk gets the disk and mounts the builder's state on
+// it; one without keeps its provision script, so its spec does not change.
+func TestBuildboxCacheDisk(t *testing.T) {
+	cfg := load(t)
+	plain, _ := ProvisionScript(&cfg.Pools[0])
+	if strings.Contains(plain, "PARAM_PackmuleCacheDisk") {
+		t.Error("a build box without cache_disk must not include cache-disk boot steps")
+	}
+	p := cfg.Pools[0]
+	b := *p.Buildbox
+	b.CacheDisk = 30 * config.GiB
+	p.Buildbox = &b
+	script, _ := ProvisionScript(&p)
+	for _, want := range []string{"PARAM_PackmuleCacheDisk", `d="$cache_mnt/builder"`, `mount --bind "$d" /home/builder/packmule`} {
+		if !strings.Contains(script, want) {
+			t.Errorf("cache_disk build box script lacks %q", want)
+		}
+	}
+	f := filepath.Join(t.TempDir(), "build.sh")
+	os.WriteFile(f, []byte(script), 0o600)
+	if out, err := exec.Command("bash", "-n", f).CombinedOutput(); err != nil {
+		t.Errorf("script has a syntax error: %s", out)
+	}
+	sets, err := CloneSets(&p, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(sets, `.additionalDisks = [{"name":"build-1","format":true,"fsType":"ext4"}]`) || !slices.Contains(sets, `.param.PackmuleCacheDisk = "build-1"`) {
+		t.Fatalf("build box clone sets = %v", sets)
 	}
 }

@@ -587,3 +587,131 @@ cmd_slot_clean 1`)
 		t.Fatalf("cache slot directory itself must stay intact: %v", err)
 	}
 }
+
+// slot-warm runs the script as the slot user in a folder with the warm files,
+// stamps the slot only when the script succeeds, and seeds a cold slot from a
+// warm one.
+func TestSlotWarm(t *testing.T) {
+	dir := t.TempDir()
+	for _, d := range []string{"etc", "lib", "dist", "home/runner1/pnpm-store", "home/runner2/pnpm-store/v10", "home/runner2/toolcache"} {
+		os.MkdirAll(filepath.Join(dir, d), 0o755)
+	}
+	os.WriteFile(filepath.Join(dir, "etc", "kind"), []byte("runner\n"), 0o600)
+	os.WriteFile(filepath.Join(dir, "etc", "slots"), []byte("2\n"), 0o600)
+	os.WriteFile(filepath.Join(dir, "etc", "keep_cache"), nil, 0o600)
+	os.WriteFile(filepath.Join(dir, "dist", "runner.tar.gz"), nil, 0o600)
+	os.WriteFile(filepath.Join(dir, "home", "runner2", "pnpm-store", "v10", "pkg"), []byte("warm\n"), 0o644)
+	s := GuestScript()
+	for old, dst := range map[string]string{"etc=/etc/packmule": "etc", "lib=/var/lib/packmule": "lib", "dist=/opt/actions-runner-dist": "dist", "homes=/home": "home"} {
+		s = strings.ReplaceAll(s, old, strings.SplitN(old, "=", 2)[0]+"="+filepath.Join(dir, dst))
+	}
+	script := filepath.Join(dir, "packmule-guest")
+	os.WriteFile(script, []byte(s), 0o700)
+	tarOf := func(warm string, files map[string]string) []byte {
+		t.Helper()
+		src := t.TempDir()
+		os.WriteFile(filepath.Join(src, "warm.sh"), []byte(warm), 0o755)
+		args := []string{"-cf", "-", "-C", src, "warm.sh"}
+		for name, body := range files {
+			os.MkdirAll(filepath.Dir(filepath.Join(src, name)), 0o755)
+			os.WriteFile(filepath.Join(src, name), []byte(body), 0o644)
+			args = append(args, name)
+		}
+		out, err := exec.Command("tar", args...).Output()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	run := func(stdin []byte, cmd string) (string, error) {
+		t.Helper()
+		c := exec.Command("bash", "-c", `eval "$(sed '/^case \${1:-} in/,$d' "$1")"
+lock_slot() { :; }
+has_proc() { return 1; }
+pkill() { :; }
+chown() { :; }
+flock() { :; }
+runuser() { shift 2; [[ $1 == -- ]] && shift; "$@"; }
+wipe_user() { mkdir -p "$homes/$1"; }
+install() {
+  local args=()
+  while [[ $# -gt 0 ]]; do
+    case $1 in
+      -d) shift ;;
+      -m|-o|-g) shift 2 ;;
+      *) args+=("$1"); shift ;;
+    esac
+  done
+  mkdir -p "${args[@]}"
+}
+prepare_slot() { mkdir -p "$homes/$1/actions-runner"; }
+`+cmd, "_", script)
+		c.Stdin = bytes.NewReader(stdin)
+		out, err := c.CombinedOutput()
+		return string(out), err
+	}
+	stamp := func(slot string) string {
+		b, _ := os.ReadFile(filepath.Join(dir, "lib", "warm", "slot-"+slot))
+		return strings.TrimSpace(string(b))
+	}
+	key := "0123456789abcdef0123456789abcdef"
+	os.MkdirAll(filepath.Join(dir, "lib", "warm"), 0o700)
+	os.WriteFile(filepath.Join(dir, "lib", "warm", "slot-2"), []byte(key+"\n"), 0o600)
+
+	warm := `test -f pnpm-lock.yaml
+test -f sub/dir/.nvmrc
+test "$PACKMULE_WARM" = 1
+test "$npm_config_store_dir" = "$HOME/pnpm-store"
+test "$RUNNER_TOOL_CACHE" = "$HOME/toolcache"
+test -f "$HOME/pnpm-store/v10/pkg"
+echo warmed-by-script
+`
+	// The last job of slot 1 was not cleaned yet: the warm-up keeps its log.
+	os.WriteFile(filepath.Join(dir, "home", "runner1", "runner.log"), []byte("Running job: test\n"), 0o644)
+	// slot-seed copies the caches of warm slot 2 into cold slot 1.
+	out, err := run(nil, "cmd_slot_seed 1 2 "+key)
+	if err != nil || !strings.Contains(out, "seeded") || !strings.Contains(out, "copying pnpm-store from slot 2") {
+		t.Fatalf("slot-seed: %v\n%s", err, out)
+	}
+	if b, _ := os.ReadFile(filepath.Join(dir, "home", "runner1", "pnpm-store", "v10", "pkg")); string(b) != "warm\n" {
+		t.Fatalf("slot-seed did not copy the store: %q", b)
+	}
+	if out, err := run(nil, "cmd_slot_seed 1 1 "+key); err != nil || strings.Contains(out, "copying") {
+		t.Fatalf("a slot is not its own seed: %v\n%s", err, out)
+	}
+	if b, _ := os.ReadFile(filepath.Join(dir, "lib", "slot-1.last.log")); string(b) != "Running job: test\n" {
+		t.Fatalf("slot-seed lost the log of the last job: %q", b)
+	}
+	os.WriteFile(filepath.Join(dir, "home", "runner1", "runner.log"), []byte("Running job: test\n"), 0o644)
+	out, err = run(tarOf(warm, map[string]string{"pnpm-lock.yaml": "lock\n", "sub/dir/.nvmrc": "22\n"}), "cmd_slot_warm 1 "+key+" 0")
+	if err != nil || !strings.Contains(out, "warmed") {
+		t.Fatalf("slot-warm: %v\n%s", err, out)
+	}
+	if last, _ := os.ReadFile(filepath.Join(dir, "lib", "slot-1.last.log")); string(last) != "Running job: test\n" {
+		t.Fatalf("the log of the last job is lost: %q", last)
+	}
+	if got := stamp("1"); got != key {
+		t.Fatalf("stamp of slot 1 = %q", got)
+	}
+	log, _ := os.ReadFile(filepath.Join(dir, "lib", "slot-1.warm.log"))
+	if !strings.Contains(string(log), "warmed-by-script") {
+		t.Fatalf("log: %s\nout: %s", log, out)
+	}
+
+	// A failing script keeps the old stamp and says why.
+	other := "fedcba9876543210fedcba9876543210"
+	out, err = run(tarOf("echo broken >&2\nexit 3\n", nil), "cmd_slot_warm 1 "+other+" 0")
+	if err == nil || !strings.Contains(out, "exit code 3") || !strings.Contains(out, "broken") {
+		t.Fatalf("failing slot-warm: %v\n%s", err, out)
+	}
+	if got := stamp("1"); got != key {
+		t.Fatalf("a failed warm-up changed the stamp to %q", got)
+	}
+	// No warm.sh, or a bad key, is refused.
+	if out, err = run(tarOf("true\n", nil)[:0], "cmd_slot_warm 1 "+other+" 0"); err == nil {
+		t.Fatalf("slot-warm without input: %s", out)
+	}
+	if out, err = run(nil, "cmd_slot_warm 1 NOTHEX 0"); err == nil || !strings.Contains(out, "not valid") {
+		t.Fatalf("slot-warm with a bad key: %v %s", err, out)
+	}
+}

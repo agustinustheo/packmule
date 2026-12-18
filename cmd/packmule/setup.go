@@ -239,8 +239,8 @@ func (a *app) cmdDoctor(ctx context.Context, args []string) (int, error) {
 					var maxFootprint int64
 					for _, p := range cfg.Pools {
 						maxFootprint += int64(p.Disk) * int64(p.VMs.Max)
-						if p.Kind == config.KindRunner && p.Runner != nil && p.Runner.CacheDisk > 0 {
-							maxFootprint += int64(p.Runner.CacheDisk) * int64(p.VMs.Max)
+						if p.CacheDiskSize() > 0 {
+							maxFootprint += int64(p.CacheDiskSize()) * int64(p.VMs.Max)
 						}
 					}
 					if maxFootprint > 0 && info.StorageTotal < maxFootprint {

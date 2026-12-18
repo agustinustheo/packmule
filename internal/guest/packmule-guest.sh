@@ -76,7 +76,7 @@ cmd_status() {
     printf 'jobs=%s\n' "$(builder_jobs)"
     return 0
   fi
-  local slot user listener worker used ran clean locked runner_id started puser pargs stamp
+  local slot user listener worker used ran clean locked runner_id started puser pargs stamp warm
   local -A listeners=() workers=()
   while read -r puser pargs; do
     case $puser in
@@ -103,8 +103,9 @@ cmd_status() {
     grep -q 'Running job:' "$homes/$user/runner.log" 2>/dev/null && ran=1
     runner_id=$(tr -dc '0-9' < "$lib/slot-$slot.runner-id" 2>/dev/null || true)
     started=$(tr -dc '0-9' < "$lib/slot-$slot.started" 2>/dev/null || true)
-    printf 'slot=%s listener=%s worker=%s used=%s ran=%s clean=%s locked=%s runner_id=%s started=%s\n' \
-      "$slot" "$listener" "$worker" "$used" "$ran" "$clean" "$locked" "${runner_id:-0}" "${started:-0}"
+    warm=$(head -c 64 "$(warm_stamp "$slot")" 2>/dev/null | tr -dc '0-9a-f' || true)
+    printf 'slot=%s listener=%s worker=%s used=%s ran=%s clean=%s locked=%s runner_id=%s started=%s warm=%s\n' \
+      "$slot" "$listener" "$worker" "$used" "$ran" "$clean" "$locked" "${runner_id:-0}" "${started:-0}" "${warm:-none}"
   done
 }
 
@@ -369,14 +370,28 @@ cmd_slot_clean() {
     printf 'cleaned\n'
     return 0
   fi
-  rm -f "$lib/slot-$slot.clean" "$lib/slot-$slot.used" "$lib/slot-$slot.started" "$lib/slot-$slot.runner-id"
-  # Keep the log of the last job for slot-log, readable by root only. No
-  # process of the user may swap it meanwhile.
+  clean_locked_slot "$slot"
+  printf 'cleaned\n'
+}
+
+# clean_locked_slot wipes slot $1, whose lock the caller holds, and unpacks
+# the next runner.
+# keep_last_log keeps the log of the last job of slot $1 for slot-log,
+# readable by root only. No process of the user may swap it meanwhile.
+keep_last_log() {
+  local slot=$1 user=runner$1
   pkill -KILL -u "$user" 2>/dev/null || true
   if [[ -f $homes/$user/runner.log && ! -L $homes/$user/runner.log ]]; then
     # At most the last MiB: a job controls how large the log is.
     (umask 077 && tail -c 1048576 "$homes/$user/runner.log" > "$lib/slot-$slot.last.log") || true
   fi
+}
+
+clean_locked_slot() {
+  local slot=$1 user=runner$1 stamp
+  stamp=$(clean_stamp)
+  rm -f "$lib/slot-$slot.clean" "$lib/slot-$slot.used" "$lib/slot-$slot.started" "$lib/slot-$slot.runner-id"
+  keep_last_log "$slot"
   prepare_slot "$user"
   # A runner update or new settings during the wipe make it stale.
   if [[ $(clean_stamp) == "$stamp" ]]; then
@@ -386,7 +401,144 @@ cmd_slot_clean() {
       && printf '%s token=%s\n' "$stamp" "$token" > "$lib/slot-$slot.clean")
   fi
   trim_cache_disk || true
-  printf 'cleaned\n'
+}
+
+# warm_stamp prints the file that holds the warm key of slot $1. With a cache
+# disk it lives there, next to the slot homes, so it stays with the caches
+# when the VM is replaced. A job cannot write it.
+warm_stamp() {
+  local cache_mnt=''
+  if [[ -f $etc/cache_disk ]]; then
+    IFS= read -r cache_mnt < "$etc/cache_disk" || true
+  fi
+  if [[ -n $cache_mnt ]] && mountpoint -q "$cache_mnt" 2>/dev/null; then
+    printf '%s/warm/runner%s\n' "$cache_mnt" "$1"
+  else
+    printf '%s/warm/slot-%s\n' "$lib" "$1"
+  fi
+}
+
+# seed_slot copies the pnpm store and the tool cache of slot $2, which is warm
+# for key $3, into the empty caches of slot $1, so that a cold slot does not
+# download them again. It skips a seed slot that runs a runner or is locked.
+seed_slot() {
+  local slot=$1 seed=$2 key=$3 user=runner$1 suser=runner$2 d
+  [[ $seed != 0 && $seed != "$slot" ]] || return 0
+  [[ $(head -c 64 "$(warm_stamp "$seed")" 2>/dev/null) == "$key" ]] || return 0
+  install -d -m 700 "$lib/locks"
+  exec 8> "$lib/locks/slot-$seed"
+  if ! flock -n 8; then
+    exec 8>&-
+    return 0
+  fi
+  if ! has_proc "$suser" 'Runner.Listener' && ! has_proc "$suser" 'Runner.Worker'; then
+    for d in pnpm-store toolcache; do
+      if [[ -d $homes/$suser/$d && ! -L $homes/$suser/$d && -d $homes/$user/$d && ! -L $homes/$user/$d ]] \
+        && [[ -z $(find "$homes/$user/$d" -mindepth 1 -maxdepth 1 -print -quit 2>/dev/null) ]]; then
+        printf 'packmule: copying %s from slot %s\n' "$d" "$seed"
+        cp -a --reflink=auto "$homes/$suser/$d/." "$homes/$user/$d/" || true
+        chown -R -h "$user:$user" "$homes/$user/$d" || true
+      fi
+    done
+  fi
+  exec 8>&-
+}
+
+# slot-seed copies the pnpm store and the tool cache of slot $2 into the empty
+# caches of cold slot $1, when slot $2 is idle and warm for key $3. The host
+# runs it before slot-warm, so that slot $2 is out of use only for the copy.
+cmd_slot_seed() {
+  local slot=${1:-} seed=${2:-} key=${3:-} user home
+  valid_slot "$slot"
+  valid_slot "$seed"
+  [[ $key =~ ^[0-9a-f]{16,64}$ ]] || die "warm key '$key' is not valid"
+  [[ -f $etc/keep_cache ]] || die "slot-seed needs keep_cache"
+  lock_slot "$slot" 30
+  user=runner$slot
+  home=$homes/$user
+  if has_proc "$user" 'Runner.Listener' || has_proc "$user" 'Runner.Worker'; then
+    die "the runner of slot $slot still runs"
+  fi
+  if [[ -s $(warm_stamp "$slot") ]]; then
+    printf 'not cold\n'
+    return 0
+  fi
+  keep_last_log "$slot"
+  wipe_user "$user"
+  install -d -m 750 -o "$user" -g "$user" "$home/_work" "$home/toolcache" "$home/pnpm-store"
+  seed_slot "$slot" "$seed" "$key"
+  clean_locked_slot "$slot"
+  printf 'seeded\n'
+}
+
+# slot-warm runs the warm script in slot $1 as the slot user and then stamps
+# the slot with key $2. A cold slot first gets the caches of slot $3 when that
+# one is warm for the same key. Standard input is a tar file with warm.sh and
+# the warm files. The host runs it while no runner runs in the slot; the slot
+# is cleaned again afterwards, as after a job.
+cmd_slot_warm() {
+  local slot=${1:-} key=${2:-} seed=${3:-0} user home dir stamp_file log rc=0
+  valid_slot "$slot"
+  [[ $key =~ ^[0-9a-f]{16,64}$ ]] || die "warm key '$key' is not valid"
+  [[ $seed =~ ^[0-9]{1,2}$ ]] || die "seed slot '$seed' is not a number"
+  [[ -f $etc/keep_cache ]] || die "slot-warm needs keep_cache"
+  [[ -f $dist/runner.tar.gz ]] || die "the GitHub runner is not installed in this VM"
+  # Read the whole input first: no later command may take part of it.
+  # warm_input is global: the EXIT trap runs after this function returns.
+  warm_input=$(mktemp /tmp/packmule-warm-input.XXXXXX)
+  trap 'rm -f "$warm_input"' EXIT
+  head -c 67108864 > "$warm_input"
+  lock_slot "$slot" 30
+  user=runner$slot
+  home=$homes/$user
+  if has_proc "$user" 'Runner.Listener' || has_proc "$user" 'Runner.Worker'; then
+    die "the runner of slot $slot still runs"
+  fi
+  # A slot that was not cleaned after its last job keeps that job's log.
+  keep_last_log "$slot"
+  # A wipe makes the user, the mount and the kept folders, and keeps the caches.
+  wipe_user "$user"
+  install -d -m 750 -o "$user" -g "$user" "$home/_work" "$home/toolcache" "$home/pnpm-store"
+  stamp_file=$(warm_stamp "$slot")
+  install -d -m 700 "${stamp_file%/*}"
+  [[ -s $stamp_file ]] || seed_slot "$slot" "$seed" "$key"
+  dir=$(mktemp -d /tmp/packmule-warm.XXXXXX)
+  chown "$user:$user" "$dir"
+  log=$lib/slot-$slot.warm.log
+  (umask 077 && : > "$log")
+  set +e
+  runuser -u "$user" -- tar -xf - -C "$dir" --no-same-owner --no-same-permissions < "$warm_input" 8>&- 9>&-
+  rc=$?
+  set -e
+  if ((rc != 0)); then
+    rm -rf "$dir"
+    die "the warm files on standard input are not a valid tar file"
+  fi
+  [[ -f $dir/warm.sh && ! -L $dir/warm.sh ]] || { rm -rf "$dir"; die "the warm files have no warm.sh"; }
+  # The script gets the environment of a job in the slot: its HOME, the tool
+  # cache and the pnpm store of runner_env, and the docker group.
+  local -a cmd=(env -i "HOME=$home" "USER=$user" "LOGNAME=$user" SHELL=/bin/bash LANG=C.UTF-8
+    PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin PACKMULE_WARM=1)
+  mapfile -t -O "${#cmd[@]}" cmd < <(runner_env "$home")
+  cmd+=(timeout -k 30 1800 bash -c 'cd "$1" && exec bash -euo pipefail ./warm.sh' warm "$dir")
+  set +e
+  runuser -u "$user" -- "${cmd[@]}" < /dev/null >> "$log" 2>&1 8>&- 9>&-
+  rc=$?
+  set -e
+  # At most the last MiB: the script controls how much it prints.
+  if [[ $(stat -c %s "$log" 2>/dev/null || printf 0) -gt 1048576 ]]; then
+    (umask 077 && tail -c 1048576 "$log" > "$log.new" && mv "$log.new" "$log") || true
+  fi
+  pkill -KILL -u "$user" 2>/dev/null || true
+  rm -rf "$dir"
+  # The script ran as the slot user: clean the slot as after a job.
+  clean_locked_slot "$slot"
+  if ((rc != 0)); then
+    tail -n 30 "$log" >&2 2>/dev/null || true
+    die "the warm script of slot $slot failed with exit code $rc"
+  fi
+  (umask 077 && printf '%s\n' "$key" > "$stamp_file.new" && mv "$stamp_file.new" "$stamp_file")
+  printf 'warmed\n'
 }
 
 cmd_slot_start() {
@@ -619,10 +771,12 @@ case ${1:-} in
   slot-start) shift; cmd_slot_start "$@" ;;
   slot-stop) shift; cmd_slot_stop "$@" ;;
   slot-clean) shift; cmd_slot_clean "$@" ;;
+  slot-seed) shift; cmd_slot_seed "$@" ;;
+  slot-warm) shift; cmd_slot_warm "$@" ;;
   slot-log) shift; cmd_slot_log "$@" ;;
   runner-update) shift; cmd_runner_update "$@" ;;
   drop-caches) shift; cmd_drop_caches "$@" ;;
   configure) shift; cmd_configure "$@" ;;
   version) printf '%s\n' '@VERSION@' ;;
-  *) die "usage: packmule-guest status|slot-start|slot-stop|slot-clean|slot-log|runner-update|drop-caches|configure|version" ;;
+  *) die "usage: packmule-guest status|slot-start|slot-stop|slot-clean|slot-seed|slot-warm|slot-log|runner-update|drop-caches|configure|version" ;;
 esac

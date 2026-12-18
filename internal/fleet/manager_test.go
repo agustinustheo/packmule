@@ -3,6 +3,7 @@ package fleet
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
 	"fmt"
 	"io"
@@ -30,6 +31,8 @@ import (
 type fakeSlot struct {
 	listener, worker, used, ran, clean, locked bool
 	runnerID                                   int64
+	// warm is the warm key of the slot's caches, "" when cold.
+	warm string
 }
 
 type fakeVM struct {
@@ -60,8 +63,11 @@ type fakeLima struct {
 	failStart  map[string]bool
 	failDelete map[string]bool
 	failSlot   bool
-	diskErr    error
-	diskCalls  int
+	// failWarm makes slot-warm fail; warmIn is the input of the last one.
+	failWarm  bool
+	warmIn    []byte
+	diskErr   error
+	diskCalls int
 	// closedPorts holds the forwarded ports that refuse connections.
 	closedPorts map[string]bool
 	// bootFail makes the start of a VM fail as a guest that stops in the
@@ -408,7 +414,11 @@ func (f *fakeLima) Shell(ctx context.Context, name string, stdin io.Reader, args
 				if s == nil {
 					s = &fakeSlot{}
 				}
-				fmt.Fprintf(&b, "slot=%d listener=%s worker=%s used=%s ran=%s clean=%s locked=%s runner_id=%d started=0\n", i, b01(s.listener), b01(s.worker), b01(s.used), b01(s.ran), b01(s.clean), b01(s.locked), s.runnerID)
+				warm := s.warm
+				if warm == "" {
+					warm = "none"
+				}
+				fmt.Fprintf(&b, "slot=%d listener=%s worker=%s used=%s ran=%s clean=%s locked=%s runner_id=%d started=0 warm=%s\n", i, b01(s.listener), b01(s.worker), b01(s.used), b01(s.ran), b01(s.clean), b01(s.locked), s.runnerID, warm)
 			}
 		}
 		return []byte(b.String()), nil
@@ -422,7 +432,11 @@ func (f *fakeLima) Shell(ctx context.Context, name string, stdin io.Reader, args
 		}
 		n, _ := strconv.Atoi(args[3])
 		id, _ := strconv.ParseInt(args[4], 10, 64)
-		vm.slots[n] = &fakeSlot{listener: true, used: true, runnerID: id}
+		warm := ""
+		if s := vm.slots[n]; s != nil {
+			warm = s.warm
+		}
+		vm.slots[n] = &fakeSlot{listener: true, used: true, runnerID: id, warm: warm}
 		f.record(fmt.Sprintf("slot-start %s %d", name, n))
 		return []byte("started\n"), nil
 	case strings.HasPrefix(cmd, "sudo "+guest.GuestPath+" slot-clean "):
@@ -430,9 +444,34 @@ func (f *fakeLima) Shell(ctx context.Context, name string, stdin io.Reader, args
 		if s := vm.slots[n]; s != nil && (s.listener || s.worker) {
 			return nil, fmt.Errorf("the runner of slot %d still runs", n)
 		}
-		vm.slots[n] = &fakeSlot{clean: true}
+		warm := ""
+		if s := vm.slots[n]; s != nil {
+			warm = s.warm
+		}
+		vm.slots[n] = &fakeSlot{clean: true, warm: warm}
 		f.record(fmt.Sprintf("slot-clean %s %d", name, n))
 		return []byte("cleaned\n"), nil
+	case strings.HasPrefix(cmd, "sudo "+guest.GuestPath+" slot-seed "):
+		n, _ := strconv.Atoi(args[3])
+		f.record(fmt.Sprintf("slot-seed %s %d from=%s", name, n, args[4]))
+		return []byte("seeded\n"), nil
+	case strings.HasPrefix(cmd, "sudo "+guest.GuestPath+" slot-warm "):
+		n, _ := strconv.Atoi(args[3])
+		f.warmIn, _ = io.ReadAll(stdin)
+		f.record(fmt.Sprintf("slot-warm %s %d seed=%s", name, n, args[5]))
+		if s := vm.slots[n]; s != nil && (s.listener || s.worker) {
+			return nil, fmt.Errorf("the runner of slot %d still runs", n)
+		}
+		warm := ""
+		if s := vm.slots[n]; s != nil {
+			warm = s.warm
+		}
+		if f.failWarm {
+			vm.slots[n] = &fakeSlot{clean: true, warm: warm}
+			return nil, fmt.Errorf("the warm script of slot %d failed with exit code 1", n)
+		}
+		vm.slots[n] = &fakeSlot{clean: true, warm: args[4]}
+		return []byte("warmed\n"), nil
 	case strings.HasPrefix(cmd, "sudo "+guest.GuestPath+" slot-stop "):
 		n, _ := strconv.Atoi(args[3])
 		delete(vm.slots, n)
@@ -465,6 +504,35 @@ type fakeGitHub struct {
 	queuedCalls int
 	public      bool
 	runners     []github.Runner
+	// files are the files of the default branch, for runner.warm.
+	files     map[string]string
+	shaCalls  int
+	blobCalls int
+}
+
+func (g *fakeGitHub) FileSHAs(ctx context.Context, repo string, paths []string) (map[string]string, error) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.shaCalls++
+	out := map[string]string{}
+	for _, p := range paths {
+		if body, ok := g.files[p]; ok {
+			out[p] = fmt.Sprintf("%x", sha256.Sum256([]byte(body)))[:40]
+		}
+	}
+	return out, nil
+}
+
+func (g *fakeGitHub) Blob(ctx context.Context, repo, sha string) ([]byte, error) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.blobCalls++
+	for _, body := range g.files {
+		if fmt.Sprintf("%x", sha256.Sum256([]byte(body)))[:40] == sha {
+			return []byte(body), nil
+		}
+	}
+	return nil, fmt.Errorf("no blob %s", sha)
 }
 
 func (g *fakeGitHub) GenerateJITConfig(ctx context.Context, scope, name string, labels []string, group int, wf string) (*github.JITConfig, error) {
@@ -2200,5 +2268,42 @@ func TestBuildboxAddrIncusLoopbackWithoutAddress(t *testing.T) {
 	}
 	if got := buildboxAddr(false, pool, "packmule-build-1", ""); got != "127.0.0.1:2222" {
 		t.Fatalf("Lima loopback with empty direct IP = %q, want 127.0.0.1:2222", got)
+	}
+}
+
+// An idle build box above vms.min takes no new job for one pass and then
+// stops. The settings check must not take its pause back in between.
+func TestManagerStopsAnIdleBuildboxAfterAPausedPass(t *testing.T) {
+	m, fl, _, logs := newManager(t, `
+host: {name: host1}
+pools:
+  - name: build
+    kind: buildbox
+    vms: {min: 1, max: 2}
+    idle_timeout: 1m
+`)
+	now := time.Now()
+	m.Now = func() time.Time { return now }
+	pass(t, m) // starts box 1
+	// A config reload lowers the minimum: the idle box is too many.
+	m.Cfg.Pools[0].VMs.Min = 0
+	stopped := func() bool { return strings.Contains(strings.Join(fl.calls, "|"), "stop packmule-build-1") }
+	for i := 0; i < 4 && !strings.Contains(logs.String(), "stops at the next pass"); i++ {
+		now = now.Add(2 * time.Minute)
+		pass(t, m)
+	}
+	if !strings.Contains(logs.String(), "takes no new job now and stops at the next pass") || !fl.vms["packmule-build-1"].paused || stopped() {
+		t.Fatalf("the box must be paused first, calls=%v\nlogs:\n%s", fl.calls, logs)
+	}
+	// A pass that runs early, as after a change of the verdict, keeps it
+	// paused: the box gets a full pass interval.
+	pass(t, m)
+	if stopped() || !fl.vms["packmule-build-1"].paused {
+		t.Fatalf("the box must stay paused until a pass interval has passed, calls=%v\nlogs:\n%s", fl.calls, logs)
+	}
+	now = now.Add(m.Cfg.Host.Interval.D())
+	pass(t, m)
+	if !stopped() {
+		t.Fatalf("the idle build box must stop, calls=%v\nlogs:\n%s", fl.calls, logs)
 	}
 }

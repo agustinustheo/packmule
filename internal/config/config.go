@@ -261,10 +261,15 @@ type Pool struct {
 	// SlotsWhenActive lets a pool keep taking jobs while the owner uses the
 	// host (see host.idle_seconds), with at most this many jobs per VM. 0, the
 	// default, takes no new jobs then.
-	SlotsWhenActive int  `yaml:"slots_when_active"`
-	CPUs            int  `yaml:"cpus"`
-	Memory          Size `yaml:"memory"`
-	Disk            Size `yaml:"disk"`
+	SlotsWhenActive int `yaml:"slots_when_active"`
+	// MinVMsWhenIdle replaces vms.min while nobody uses the host (see
+	// host.idle_seconds). With 0, an unused VM of the pool stops after
+	// idle_timeout while the owner is away, so another pool gets its memory.
+	// nil keeps vms.min at all times.
+	MinVMsWhenIdle *int `yaml:"min_vms_when_idle"`
+	CPUs           int  `yaml:"cpus"`
+	Memory         Size `yaml:"memory"`
+	Disk           Size `yaml:"disk"`
 	// Template overrides lima.template for this pool.
 	Template string `yaml:"template"`
 	// Egress is "internet" (the default: the VM reaches the internet but not
@@ -325,6 +330,37 @@ type RunnerSpec struct {
 	// Coordinated replaces independent GitHub queue polling with coordinator
 	// reservations and heartbeat capacity reporting.
 	Coordinated bool `yaml:"coordinated"`
+	// Warm fills the kept caches of each idle slot, and fills them again
+	// after the warm files change. Jobs go to warm slots first. Needs
+	// keep_cache and coordinated.
+	Warm *WarmSpec `yaml:"warm"`
+}
+
+// WarmSpec configures the warm-up of runner slot caches.
+type WarmSpec struct {
+	// Repo is the repository whose default branch holds Files. The default
+	// is runner.repo; org pools must set it.
+	Repo string `yaml:"repo"`
+	// Files are paths in the repository, such as lockfiles. The agent reads
+	// them from the default branch through the GitHub API and copies them
+	// into the folder where Script runs. A change of one of them warms the
+	// slots again.
+	Files []string `yaml:"files"`
+	// Script is a bash script that runs as the slot user, with the slot's
+	// HOME and runner environment (RUNNER_TOOL_CACHE, the pnpm store), in a
+	// folder that holds Files.
+	Script string `yaml:"script"`
+}
+
+// WarmRepo is the repository whose files the warm-up reads.
+func (r *RunnerSpec) WarmRepo() string {
+	if r == nil || r.Warm == nil {
+		return ""
+	}
+	if r.Warm.Repo != "" {
+		return r.Warm.Repo
+	}
+	return r.Repo
 }
 
 // BuildboxSpec configures SSH build boxes for `packmule run`.
@@ -340,6 +376,32 @@ type BuildboxSpec struct {
 	// JobMemory is an optional per-job cgroup memory limit (e.g. 4GiB) enforced
 	// on each build-box job so one OOM kills only that job. 0: no per-job limit.
 	JobMemory Size `yaml:"job_memory"`
+	// CacheDisk is the size of a persistent disk attached to each build box
+	// (one per VM number). It holds the builder's mirrors, worktrees and pnpm
+	// store, so a new VM or base image keeps them. 0 disables it.
+	CacheDisk Size `yaml:"cache_disk"`
+}
+
+// CacheDiskSize is the size of the persistent cache disk of each VM of the
+// pool, or 0 without one.
+func (p *Pool) CacheDiskSize() Size {
+	switch {
+	case p == nil:
+		return 0
+	case p.Kind == KindRunner && p.Runner != nil:
+		return p.Runner.CacheDisk
+	case p.Kind == KindBuildbox && p.Buildbox != nil:
+		return p.Buildbox.CacheDisk
+	}
+	return 0
+}
+
+// MinVMs is vms.min, or min_vms_when_idle while nobody uses the host.
+func (p *Pool) MinVMs(userActive bool) int {
+	if p.MinVMsWhenIdle != nil && !userActive {
+		return *p.MinVMsWhenIdle
+	}
+	return p.VMs.Min
 }
 
 // Remote lists build boxes on other machines for `packmule run`.
@@ -794,6 +856,14 @@ func (c *Config) Validate() error {
 		if p.SlotsWhenActive < 0 || p.SlotsWhenActive > p.Slots {
 			add("%s: slots_when_active must be between 0 and slots", where)
 		}
+		if n := p.MinVMsWhenIdle; n != nil {
+			if *n < 0 || *n > p.VMs.Max {
+				add("%s: min_vms_when_idle must be between 0 and vms.max", where)
+			}
+			if c.Host.IdleSeconds <= 0 {
+				add("%s: min_vms_when_idle needs host.idle_seconds, which tells packmule whether the owner uses the host", where)
+			}
+		}
 		if p.CPUs < 1 {
 			add("%s: cpus must be at least 1", where)
 		}
@@ -823,6 +893,13 @@ func (c *Config) Validate() error {
 			if !packageRe.MatchString(pkg) {
 				add("%s: package %q is not a valid package name", where, pkg)
 			}
+		}
+		if p.Name != "" && p.CacheDiskSize() > 0 {
+			pfx := CacheDiskPrefix(p.Name)
+			if other, dup := cachePrefixes[pfx]; dup && other != p.Name {
+				add("%s: cache disk prefix %q collides with pool %q", where, pfx, other)
+			}
+			cachePrefixes[pfx] = p.Name
 		}
 		switch p.Kind {
 		case KindRunner:
@@ -894,12 +971,33 @@ func (c *Config) Validate() error {
 				if r.AllowPublicRepos {
 					add("%s: runner.cache_disk keeps caches across jobs and cannot be used with runner.allow_public_repos", where)
 				}
-				if p.Name != "" {
-					pfx := CacheDiskPrefix(p.Name)
-					if other, dup := cachePrefixes[pfx]; dup && other != p.Name {
-						add("%s: cache disk prefix %q collides with pool %q", where, pfx, other)
+			}
+			if w := r.Warm; w != nil {
+				if !r.KeepCache {
+					add("%s: runner.warm fills the kept caches and needs runner.keep_cache", where)
+				}
+				if r.Recycle == RecycleVM {
+					add("%s: runner.warm cannot be used with runner.recycle vm: each job gets a new VM with cold caches", where)
+				}
+				if !r.Coordinated {
+					add("%s: runner.warm needs runner.coordinated: true, so that the coordinator sends jobs to warm slots first", where)
+				}
+				if strings.TrimSpace(w.Script) == "" {
+					add("%s: runner.warm.script must not be empty", where)
+				}
+				if w.Repo != "" && !repoName.MatchString(w.Repo) {
+					add("%s: runner.warm.repo %q must be owner/name", where, w.Repo)
+				}
+				if r.WarmRepo() == "" {
+					add("%s: runner.warm.repo is required for org pools", where)
+				}
+				if len(w.Files) > 20 {
+					add("%s: runner.warm.files lists more than 20 files", where)
+				}
+				for _, f := range w.Files {
+					if !validWarmFile(f) {
+						add("%s: runner.warm.files entry %q must be a relative path in the repository", where, f)
 					}
-					cachePrefixes[pfx] = p.Name
 				}
 			}
 		case KindBuildbox:
@@ -931,6 +1029,9 @@ func (c *Config) Validate() error {
 				if b.JobMemory > p.Memory {
 					add("%s: buildbox.job_memory %s is more than pool memory %s", where, b.JobMemory, p.Memory)
 				}
+			}
+			if b.CacheDisk > 0 && b.CacheDisk < 1*GiB {
+				add("%s: buildbox.cache_disk must be at least 1GiB", where)
 			}
 		default:
 			add("%s: kind must be runner or buildbox, not %q", where, p.Kind)
@@ -1115,6 +1216,19 @@ func ValidRepoName(s string) bool { return repoName.MatchString(s) }
 
 // ValidLabelName reports whether s is a valid GitHub runner label.
 func ValidLabelName(s string) bool { return labelName.MatchString(s) }
+
+// validWarmFile reports whether f is a clean relative path in a repository.
+func validWarmFile(f string) bool {
+	if f == "" || strings.HasPrefix(f, "/") || strings.ContainsAny(f, "\\\x00\n") {
+		return false
+	}
+	for _, part := range strings.Split(f, "/") {
+		if part == "" || part == "." || part == ".." {
+			return false
+		}
+	}
+	return true
+}
 
 // CacheDiskPrefix returns the Lima disk name prefix for a pool's cache disks.
 // Keeping prefixes at most 9 characters ensures "<prefix><n>" (n <= 50) stays

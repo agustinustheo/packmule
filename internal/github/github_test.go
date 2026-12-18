@@ -148,3 +148,49 @@ func TestTokenSourcePrefersEnv(t *testing.T) {
 		t.Fatal("a failing token command must be an error")
 	}
 }
+
+func TestFileSHAsReadsOneListingPerFolder(t *testing.T) {
+	calls := 0
+	c := fakeAPI(t, map[string]func(w http.ResponseWriter, r *http.Request){
+		"GET /repos/acme/app/contents": func(w http.ResponseWriter, r *http.Request) {
+			calls++
+			fmt.Fprint(w, `[{"name":"pnpm-lock.yaml","type":"file","sha":"aaa"},{"name":".nvmrc","type":"file","sha":"bbb"},{"name":"apps","type":"dir","sha":"ccc"}]`)
+		},
+		"GET /repos/acme/app/contents/.github/workflows": func(w http.ResponseWriter, r *http.Request) {
+			calls++
+			fmt.Fprint(w, `[{"name":"ci.yml","type":"file","sha":"ddd"}]`)
+		},
+		"GET /repos/acme/app": func(w http.ResponseWriter, r *http.Request) {
+			fmt.Fprint(w, `{"full_name":"acme/app"}`)
+		},
+	})
+	got, err := c.FileSHAs(context.Background(), "acme/app", []string{"pnpm-lock.yaml", ".nvmrc", "apps", "missing", ".github/workflows/ci.yml", "gone/x"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]string{"pnpm-lock.yaml": "aaa", ".nvmrc": "bbb", ".github/workflows/ci.yml": "ddd"}
+	if fmt.Sprint(got) != fmt.Sprint(want) || calls != 2 {
+		t.Fatalf("got %v with %d calls, want %v", got, calls, want)
+	}
+}
+
+// A repository that does not exist, or that the token cannot read, is an
+// error and not a repository without the warm files.
+func TestFileSHAsFailsForAMissingRepository(t *testing.T) {
+	c := fakeAPI(t, map[string]func(w http.ResponseWriter, r *http.Request){})
+	if _, err := c.FileSHAs(context.Background(), "acme/gone", []string{"pnpm-lock.yaml"}); err == nil || !strings.Contains(err.Error(), "cannot read the repository acme/gone") {
+		t.Fatalf("want an error for a missing repository, got %v", err)
+	}
+}
+
+func TestBlobDecodesBase64(t *testing.T) {
+	c := fakeAPI(t, map[string]func(w http.ResponseWriter, r *http.Request){
+		"GET /repos/acme/app/git/blobs/aaa": func(w http.ResponseWriter, r *http.Request) {
+			fmt.Fprint(w, `{"content":"bG9j\nawo=\n","encoding":"base64","size":5}`)
+		},
+	})
+	b, err := c.Blob(context.Background(), "acme/app", "aaa")
+	if err != nil || string(b) != "lock\n" {
+		t.Fatalf("blob = %q, %v", b, err)
+	}
+}

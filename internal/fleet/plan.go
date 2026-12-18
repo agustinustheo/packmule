@@ -25,8 +25,13 @@ type VMView struct {
 	Leaving bool
 	// Guest is nil when the VM is not running or did not answer.
 	Guest *guest.Status
-	// IdleFor is the time since the VM last ran a job.
+	// IdleFor is the time since the VM last ran a job or a warm-up.
 	IdleFor time.Duration
+	// Warming says that slot-warm runs in one of its slots.
+	Warming bool
+	// StopPaused says that scale-down paused this idle build box to stop
+	// it, and PausedToStop that it has been paused for a full pass interval.
+	StopPaused, PausedToStop bool
 	// Reserved includes active reservations until guest cleanup, even when
 	// the guest snapshot has not yet caught up with GitHub.
 	Reserved int
@@ -69,7 +74,7 @@ const portClosedAfter = 3 * time.Minute
 const defaultProvisionGrace = 30 * time.Minute
 
 func (v VMView) activeWork() bool {
-	return (v.Guest != nil && v.Guest.Busy() > 0) || v.Reserved > 0
+	return (v.Guest != nil && v.Guest.Busy() > 0) || v.Reserved > 0 || v.Warming
 }
 
 // Input is everything the planner looks at for one pool.
@@ -260,17 +265,30 @@ func Decide(in Input) Plan {
 		work = ceilDiv(busy+in.Queued, limit)
 		desired = work
 	case config.KindBuildbox:
-		full := len(running) > 0
+		// A box with a job stays; an idle one above the minimum stops once
+		// it has been idle for idle_timeout (the scale-down below checks).
+		// While every box with a job is full, one idle box stays as a spare,
+		// or one more starts: else the spare would stop and start again.
+		idle, working, full := 0, 0, true
 		for _, vm := range running {
-			if vm.Guest == nil || vm.Guest.Busy() < pool.Slots {
+			switch {
+			case vm.Guest != nil && !vm.activeWork():
+				idle++
+			case vm.Guest == nil || vm.Guest.Busy() < pool.Slots:
+				working++
 				full = false
+			default:
+				working++
 			}
 		}
-		if full {
-			desired = capacity + 1
+		desired = capacity - idle
+		if working > 0 && full {
+			desired++
 		}
 	}
-	desired = max(pool.VMs.Min, min(desired, pool.VMs.Max))
+	// min_vms_when_idle replaces vms.min while nobody uses the host.
+	minVMs := min(pool.MinVMs(in.Verdict.UserActive), pool.VMs.Max)
+	desired = max(minVMs, min(desired, pool.VMs.Max))
 
 	// A closed build box the pool does not need, as after packmule down,
 	// stops like any other VM the pool has too many of.
@@ -361,7 +379,7 @@ func Decide(in Input) Plan {
 	excess := max(0, healthy-desired)
 	grow := desired - capacity
 	if pool.Kind == config.KindRunner {
-		grow = max(min(work, pool.VMs.Max), pool.VMs.Min-recovering) - healthy
+		grow = max(min(work, pool.VMs.Max), minVMs-recovering) - healthy
 	}
 	switch {
 	case grow > 0:
@@ -392,6 +410,23 @@ func Decide(in Input) Plan {
 			}
 			if !in.Pinned && vm.IdleFor < pool.IdleTimeout.D() {
 				continue
+			}
+			if pool.Kind == config.KindBuildbox && !in.Pinned && !vm.PausedToStop {
+				// A client may push to the box and not have a slot yet. The
+				// box takes no new job for one pass interval first: such a
+				// client gets "takes no new jobs" and uses another box.
+				if vm.StopPaused && vm.Guest.Paused {
+					delete(plan.Pause, vm.Name)
+				} else {
+					plan.Pause[vm.Name] = true
+				}
+				acted[vm.Name] = true
+				excess--
+				continue
+			}
+			if pool.Kind == config.KindBuildbox {
+				// Paused for a pass interval and still idle: it stops paused.
+				delete(plan.Pause, vm.Name)
 			}
 			if pool.ScaleDown == config.ScaleDownDelete || recycleVM {
 				plan.Delete = append(plan.Delete, vm.Name)

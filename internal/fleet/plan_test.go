@@ -9,6 +9,7 @@ import (
 	"github.com/agustinustheo/packmule/internal/config"
 	"github.com/agustinustheo/packmule/internal/guest"
 	"github.com/agustinustheo/packmule/internal/hostload"
+	"github.com/agustinustheo/packmule/internal/state"
 	"github.com/agustinustheo/packmule/internal/vm"
 )
 
@@ -575,5 +576,77 @@ func TestUnreadyVMNotStoppedByBusyOrIdle(t *testing.T) {
 	plan = Decide(Input{Pool: delPool, Verdict: allow, VMs: []VMView{stuck}})
 	if !reflect.DeepEqual(plan.Delete, []string{"packmule-build-1"}) {
 		t.Fatalf("stuck unready VM with scale_down: delete should be deleted: %+v", plan)
+	}
+}
+
+// min_vms_when_idle lets an unused build box stop while the owner is away, so
+// a runner pool gets its memory, and keeps it while the owner is active.
+func active(pool *config.Pool) hostload.Verdict {
+	return poolVerdict(pool, hostload.Verdict{Allow: true, Reason: "someone used this machine", UserActive: true})
+}
+
+// A full build box keeps one idle spare: the spare does not stop and start
+// again each idle_timeout while the full box stays full.
+func TestBuildboxKeepsASpareBesideFullBoxes(t *testing.T) {
+	pool := buildPool(1, 2, 1)
+	full := buildVM(1, 1, 1)
+	spare := buildVM(2, 0, 1)
+	spare.IdleFor = time.Hour
+	if plan := Decide(Input{Pool: pool, Verdict: allow, VMs: []VMView{full, spare}}); !plan.Empty() {
+		t.Fatalf("the spare beside a full box stays, got %+v", plan)
+	}
+	half := buildVM(1, 1, 2)
+	pool.Slots = 2
+	spare2 := buildVM(2, 0, 2)
+	spare2.IdleFor = time.Hour
+	if plan := Decide(Input{Pool: pool, Verdict: allow, VMs: []VMView{half, spare2}}); !plan.Pause[spare2.Name] {
+		t.Fatalf("a box with a free slot needs no spare: the idle one is paused to stop, got %+v", plan)
+	}
+}
+
+func TestMinVMsWhenIdle(t *testing.T) {
+	pool := buildPool(1, 1, 2)
+	zero := 0
+	pool.MinVMsWhenIdle = &zero
+	pool.SlotsWhenActive = 1
+	idle := buildVM(1, 0, 2)
+	idle.IdleFor = 20 * time.Minute
+	// The box takes no new job for one pass, then stops.
+	if plan := Decide(Input{Pool: pool, Verdict: allow, VMs: []VMView{idle}}); len(plan.Stop) != 0 || !plan.Pause[idle.Name] {
+		t.Fatalf("owner away: an unused build box is paused first, got %+v", plan)
+	}
+	paused := idle
+	g := *idle.Guest
+	g.Paused = true
+	paused.Guest = &g
+	paused.StopPaused = true
+	if plan := Decide(Input{Pool: pool, Verdict: allow, VMs: []VMView{paused}}); len(plan.Stop) != 0 || len(plan.Pause) != 0 {
+		t.Fatalf("owner away: the box stays paused for a full pass interval, got %+v", plan)
+	}
+	paused.PausedToStop = true
+	if plan := Decide(Input{Pool: pool, Verdict: allow, VMs: []VMView{paused}}); !reflect.DeepEqual(plan.Stop, []string{idle.Name}) || len(plan.Pause) != 0 {
+		t.Fatalf("owner away: the paused unused build box stops, got %+v", plan)
+	}
+	if plan := Decide(Input{Pool: pool, Verdict: active(&pool), VMs: []VMView{paused}}); len(plan.Stop) != 0 || plan.Pause[idle.Name] {
+		t.Fatalf("owner back: the paused build box takes jobs again, got %+v", plan)
+	}
+	busy := buildVM(1, 1, 2)
+	if plan := Decide(Input{Pool: pool, Verdict: allow, VMs: []VMView{busy}}); len(plan.Stop) != 0 {
+		t.Fatalf("owner away: a build box with a job stays, got %+v", plan)
+	}
+	if plan := Decide(Input{Pool: pool, Verdict: active(&pool), VMs: []VMView{idle}}); len(plan.Stop) != 0 {
+		t.Fatalf("owner active: the build box stays, got %+v", plan)
+	}
+	if plan := Decide(Input{Pool: pool, Verdict: active(&pool), VMs: []VMView{stoppedVM("packmule-build-", 1)}}); !reflect.DeepEqual(plan.Start, []string{"packmule-build-1"}) {
+		t.Fatalf("owner active: the stopped build box starts, got %+v", plan)
+	}
+	if plan := Decide(Input{Pool: pool, Verdict: allow, VMs: []VMView{stoppedVM("packmule-build-", 1)}}); len(plan.Start) != 0 {
+		t.Fatalf("owner away: the stopped build box stays stopped, got %+v", plan)
+	}
+	// A scale pin holds at all times.
+	one := 1
+	pinned, _ := EffectivePool(pool, state.Override{Min: &one})
+	if plan := Decide(Input{Pool: pinned, Verdict: allow, VMs: []VMView{idle}}); len(plan.Stop) != 0 {
+		t.Fatalf("a pinned build box stays while the owner is away, got %+v", plan)
 	}
 }

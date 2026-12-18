@@ -45,6 +45,14 @@ type PoolReport struct {
 	Running         int        `json:"running"`
 	Busy            int        `json:"busy"`
 	Capacity        int        `json:"capacity"`
+	// MinWhenIdle is min_vms_when_idle, when set.
+	MinWhenIdle *int `json:"min_vms_when_idle,omitempty"`
+	// With runner.warm, Warmed counts the slots of running VMs that were
+	// warmed and Cold those that never were. The agent warms idle cold
+	// slots one at a time.
+	Warm   bool `json:"warm,omitempty"`
+	Warmed int  `json:"warmed,omitempty"`
+	Cold   int  `json:"cold,omitempty"`
 }
 
 // Report is the whole `packmule status` output.
@@ -220,7 +228,7 @@ func (m *Manager) Status(ctx context.Context) (*Report, error) {
 		if err != nil {
 			return nil, err
 		}
-		pr := PoolReport{Name: pool.Name, Kind: pool.Kind, Coordinated: pool.IsCoordinatedRunner(), Min: pool.VMs.Min, Max: pool.VMs.Max, Slots: pool.Slots, SlotsWhenActive: pool.SlotsWhenActive, Pinned: pinned, Base: "none"}
+		pr := PoolReport{Name: pool.Name, Kind: pool.Kind, Coordinated: pool.IsCoordinatedRunner(), Min: pool.VMs.Min, Max: pool.VMs.Max, Slots: pool.Slots, SlotsWhenActive: pool.SlotsWhenActive, Pinned: pinned, Base: "none", MinWhenIdle: pool.MinVMsWhenIdle, Warm: pool.Kind == config.KindRunner && pool.Runner != nil && pool.Runner.Warm != nil}
 		vms, base := poolInstances(pool.Name, insts)
 		baseLabel, leftover := BaseStatus(m.Store.Dir, pool.Name, spec, base, m.baseBuilding(base))
 		pr.Base = baseLabel
@@ -266,6 +274,17 @@ func (m *Manager) Status(ctx context.Context) (*Report, error) {
 			}
 			if v.Guest != nil {
 				pr.Busy += v.Guest.Busy()
+				if pr.Warm && v.Status == vm.StatusRunning {
+					for _, s := range v.Guest.SlotStates {
+						switch {
+						case !s.WarmKnown:
+						case s.Warm != "":
+							pr.Warmed++
+						default:
+							pr.Cold++
+						}
+					}
+				}
 			}
 			pr.VMs = append(pr.VMs, r)
 		}
