@@ -34,17 +34,21 @@ type HeartbeatRequest struct {
 // PoolReport describes one coordinated runner pool's capacity and reservation
 // progress on an agent host.
 type PoolReport struct {
-	Pool             string              `json:"pool"`
-	Scope            string              `json:"scope"`
-	Repos            []string            `json:"repos"`
-	Labels           []string            `json:"labels"`
-	AcceptingWork    bool                `json:"accepting_work"`
-	Reason           string              `json:"reason,omitempty"`
-	MaxVMs           int                 `json:"max_vms"`
-	SlotsPerVM       int                 `json:"slots_per_vm"`
-	RunningVMs       int                 `json:"running_vms"`
-	InFlightVMs      int                 `json:"in_flight_vms"`
-	WarmIdleSlots    int                 `json:"warm_idle_slots"`
+	Pool          string   `json:"pool"`
+	Scope         string   `json:"scope"`
+	Repos         []string `json:"repos"`
+	Labels        []string `json:"labels"`
+	AcceptingWork bool     `json:"accepting_work"`
+	Reason        string   `json:"reason,omitempty"`
+	MaxVMs        int      `json:"max_vms"`
+	SlotsPerVM    int      `json:"slots_per_vm"`
+	RunningVMs    int      `json:"running_vms"`
+	InFlightVMs   int      `json:"in_flight_vms"`
+	WarmIdleSlots int      `json:"warm_idle_slots"`
+	// WarmCacheSlots counts the warm idle slots whose caches are warm for
+	// the pool's current warm files (runner.warm). nil, from an older agent,
+	// counts all warm idle slots.
+	WarmCacheSlots   *int                `json:"warm_cache_slots,omitempty"`
 	BusySlots        int                 `json:"busy_slots"`
 	UnavailableSlots int                 `json:"unavailable_slots"`
 	BoundIDs         []string            `json:"bound_ids,omitempty"`
@@ -68,7 +72,15 @@ type HeartbeatResponse struct {
 	ServerTime   time.Time          `json:"server_time"`
 	HostTTLSec   int                `json:"host_ttl_seconds"`
 	Reservations []AgentReservation `json:"reservations"`
+	// Features lists the optional heartbeat fields this coordinator reads.
+	// An agent sends such a field only when the coordinator lists it: the
+	// coordinator rejects a heartbeat with a field it does not know.
+	Features []string `json:"features,omitempty"`
 }
+
+// FeatureWarmCacheSlots says that the coordinator reads
+// PoolReport.WarmCacheSlots.
+const FeatureWarmCacheSlots = "warm_cache_slots"
 
 // AgentReservation is the coordinator's view of one reservation sent to its
 // assigned agent host.
@@ -153,4 +165,7 @@ type PoolStatus struct {
 	InFlightReservations int      `json:"in_flight_reservations"`
 	AvailableSlots       int      `json:"available_slots"`
 	WarmAvailableSlots   int      `json:"warm_available_slots"`
+	// CacheWarmSlots are the warm available slots whose caches are warm for
+	// the pool's current warm files (runner.warm).
+	CacheWarmSlots int `json:"cache_warm_slots"`
 }

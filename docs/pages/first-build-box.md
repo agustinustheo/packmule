@@ -28,7 +28,7 @@ From any subdirectory in a Git checkout, `packmule run -- CMD`:
 
 Set `buildbox.job_memory` on the pool (for example `4GiB`) or pass `--memory SIZE` to `packmule run` so an OOM kills only that job and leaves sibling slots running. When a box sets `buildbox.job_memory`, client `--memory` requests cannot exceed it. Dependency setup runs outside the job's scope, so peak memory reflects only the job itself.
 
-Worktrees persist so ignored caches (`node_modules`, `target/`) stay warm; extra non-ignored files are cleaned before each run. Each VM keeps its most recent worktrees (at least 6, and `slots + 1`).
+Worktrees persist so ignored caches (`node_modules`, `target/`) stay warm; extra non-ignored files are cleaned before each run. Each VM keeps its most recent worktrees (at least 6, and `slots + 1`). Set `buildbox.cache_disk`, for example to `40GiB`, to keep the mirrors, the worktrees and the pnpm store on a persistent volume, so a new VM or base image does not start cold.
 
 `packmule run` tries local boxes, then `remote.targets` in order. When none are free, it prints a `build boxes:` line naming the reason per box, then retries every 10s until `remote.timeout` (or runs locally with `remote.fallback: local`).
 

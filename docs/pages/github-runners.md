@@ -75,6 +75,40 @@ Growing `cache_disk` resizes the volume and its ext4 filesystem on the next VM s
 
 `packmule destroy` deletes the cache volumes of a pool. `packmule status` flags orphaned volumes and prints the removal command: `incus storage volume delete` or `limactl disk delete`.
 
+## Warm the caches before the first job
+
+A new VM or a new cache volume starts with empty caches, and its first jobs download and build everything again. Set `runner.warm` on a coordinated pool to fill the caches of each idle slot, so that jobs find them warm:
+
+```yaml
+runner:
+  coordinated: true
+  keep_cache: true
+  cache_disk: 40GiB
+  warm:
+    files: [pnpm-lock.yaml, pnpm-workspace.yaml, package.json, .nvmrc]
+    script: |
+      v=$(cat .nvmrc)
+      d=$RUNNER_TOOL_CACHE/node/$v/x64
+      if [ ! -f "$d.complete" ]; then
+        mkdir -p "$d"
+        curl -fsSL "https://nodejs.org/dist/v$v/node-v$v-linux-x64.tar.xz" | tar -xJ -C "$d" --strip-components=1
+        touch "$d.complete"
+      fi
+      PATH=$d/bin:$PATH npx -y pnpm@10 fetch
+      docker pull postgres:17-alpine
+```
+
+The agent reads `files` from the default branch through the GitHub API and copies them, with the script, into a new folder in the VM. The script runs there as the slot user, with the environment of a job in that slot: `HOME`, `RUNNER_TOOL_CACHE`, the pnpm store and the `docker` group. No GitHub token goes into the VM. A file that the branch does not have is not in the folder.
+
+- **Warm slots first.** Agents tell the coordinator how many idle slots are warm for the current files, and the coordinator sends a job to a host with a warm slot first. On the host, the job takes a warm slot first. A cold slot takes a job only when no warm slot is free, because a job that starts cold ends sooner than a job that waits for a warm-up.
+- **One at a time.** Each host warms one idle slot at a time, so a warm-up does not slow down the jobs of the other slots. Only the slot that is warmed takes no job meanwhile. A cold slot first gets the pnpm store and the tool cache of a warm slot of the same VM, so only the first slot downloads them. The warm slot takes no job only while its caches are copied. A VM that runs a warm-up counts as busy, so scale-down does not stop it. When the host stops taking new work, as when you use it, the warm-up stops and runs again later.
+- **Changes.** The agent checks `files` every 10 minutes, in the background, and at once after a config change of `runner.warm`. When a file or the script changes, it warms each idle slot again. Until then, the slot still takes jobs.
+- **Failures.** A slot whose warm-up fails takes jobs with the caches it has. The agent warms it again after 30 minutes, and waits twice as long after each failure in a row, up to 6 hours. The script stops after 30 minutes. `packmule logs` shows the agent's messages, and `/var/lib/packmule/slot-N.warm.log` in the VM holds the script output. A repository that the token cannot read is an error, not a repository without the files.
+- **Status.** `packmule status` counts the warm and the cold slots of the pool.
+- **Limits.** `runner.warm` needs `keep_cache` and `coordinated: true`, and cannot be used with `recycle: vm`, which gives each job a new VM. `packmule up` does not warm slots; the agent does. Upgrade the coordinator before the agents: an agent sends the count of warm slots only to a coordinator that says it reads it.
+
+The warm-up record of each slot lives on the cache volume, next to the slot homes, so a new VM keeps it with the caches. Without `cache_disk` it lives on the VM disk. Use the same versions as your workflows, because a job that installs another Node or pnpm version does not use the warm ones. `actions/checkout` cleans the checkout, so a warm `node_modules` does not survive into a job: the pnpm store, the tool cache and Docker images do.
+
 ## Runner names, holds and updates
 
 - **Names:** runners register as `<host>-<pool>-<vm>-<slot>-<unix-time>`. packmule prunes offline runners that match this host and are older than 10m, so give each host a unique `host.name`.

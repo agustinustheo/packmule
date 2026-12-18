@@ -373,6 +373,7 @@ func (s *Server) handleHeartbeat(w http.ResponseWriter, r *http.Request) {
 		ServerTime:   now,
 		HostTTLSec:   int(s.hostTTL.Seconds()),
 		Reservations: out,
+		Features:     []string{FeatureWarmCacheSlots},
 	})
 }
 
@@ -528,7 +529,10 @@ func (s *Server) handleReserve(w http.ResponseWriter, r *http.Request) {
 		pool          string
 		available     int
 		warmAvailable int
-		inFlight      int
+		// cachedAvailable are the warm slots whose caches are warm for the
+		// pool's current warm files.
+		cachedAvailable int
+		inFlight        int
 	}
 	var cands []candidate
 	// reasons say why pools that serve the repo and labels and take work
@@ -548,7 +552,7 @@ func (s *Server) handleReserve(w http.ResponseWriter, r *http.Request) {
 			if !github.MatchesLabels(req.Labels, pe.report.Labels) {
 				continue
 			}
-			avail, warmAvail, inFlight := counts[pe].capacity(pe.report)
+			avail, warmAvail, cached, inFlight := counts[pe].capacity(pe.report)
 			if !pe.report.AcceptingWork || avail <= 0 || (req.WarmOnly && warmAvail == 0) {
 				// A pool with cold room that a warm-only request skips has
 				// no reason to give.
@@ -558,11 +562,12 @@ func (s *Server) handleReserve(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 			cands = append(cands, candidate{
-				host:          h.host,
-				pool:          pe.report.Pool,
-				available:     avail,
-				warmAvailable: warmAvail,
-				inFlight:      inFlight,
+				host:            h.host,
+				pool:            pe.report.Pool,
+				available:       avail,
+				warmAvailable:   warmAvail,
+				cachedAvailable: cached,
+				inFlight:        inFlight,
 			})
 		}
 	}
@@ -583,6 +588,12 @@ func (s *Server) handleReserve(w http.ResponseWriter, r *http.Request) {
 	}
 	sort.Slice(cands, func(i, j int) bool {
 		a, b := cands[i], cands[j]
+		// A slot whose caches are warm for the current warm files first,
+		// then one that runs but was warmed for older ones.
+		aCached, bCached := a.cachedAvailable > 0, b.cachedAvailable > 0
+		if aCached != bCached {
+			return aCached
+		}
 		aWarm, bWarm := a.warmAvailable > 0, b.warmAvailable > 0
 		if aWarm != bWarm {
 			return aWarm
@@ -723,9 +734,9 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 			Pools:         make([]PoolStatus, 0, len(h.pools)),
 		}
 		for _, pe := range h.pools {
-			avail, warmAvail, inFlight := counts[pe].capacity(pe.report)
+			avail, warmAvail, cached, inFlight := counts[pe].capacity(pe.report)
 			if stale || !pe.report.AcceptingWork {
-				avail, warmAvail = 0, 0
+				avail, warmAvail, cached = 0, 0, 0
 			}
 			hs.Pools = append(hs.Pools, PoolStatus{
 				Pool:                 pe.report.Pool,
@@ -742,6 +753,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 				InFlightReservations: inFlight,
 				AvailableSlots:       avail,
 				WarmAvailableSlots:   warmAvail,
+				CacheWarmSlots:       cached,
 			})
 		}
 		sort.Slice(hs.Pools, func(i, j int) bool { return hs.Pools[i].Pool < hs.Pools[j].Pool })
@@ -795,10 +807,17 @@ func (s *Server) slotCountsLocked() map[*poolEntry]slotCounts {
 	return counts
 }
 
-func (c slotCounts) capacity(p PoolReport) (available, warm, inFlight int) {
+// capacity returns the free slots of a pool, the warm ones among them (an idle
+// VM runs), those of these whose caches are warm for the pool's current warm
+// files, and the reservations that hold a slot.
+func (c slotCounts) capacity(p PoolReport) (available, warm, cached, inFlight int) {
 	available = max(0, p.MaxVMs*p.SlotsPerVM-p.BusySlots-p.UnavailableSlots-c.held)
 	warm = min(available, max(0, p.WarmIdleSlots-c.pending))
-	return available, warm, c.held
+	cached = warm
+	if p.WarmCacheSlots != nil {
+		cached = min(warm, max(0, *p.WarmCacheSlots-c.pending))
+	}
+	return available, warm, cached, c.held
 }
 
 func (s *Server) sweepLocked(now time.Time) {

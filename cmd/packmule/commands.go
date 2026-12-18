@@ -264,6 +264,9 @@ func (a *app) cmdStatus(ctx context.Context, args []string) (int, error) {
 	fmt.Fprintln(w, "POOL\tKIND\tVMS\tSLOTS/VM\tBUSY\tSCALE\tBASE IMAGE")
 	for _, p := range rep.Pools {
 		scale := fmt.Sprintf("auto %d-%d", p.Min, p.Max)
+		if p.MinWhenIdle != nil && !p.Pinned {
+			scale += fmt.Sprintf(" (%d-%d when idle)", *p.MinWhenIdle, p.Max)
+		}
 		if p.Pinned {
 			scale = fmt.Sprintf("fixed %d", p.Min)
 		}
@@ -273,6 +276,11 @@ func (a *app) cmdStatus(ctx context.Context, args []string) (int, error) {
 		fmt.Fprintf(w, "%s\t%s\t%d running\t%d\t%d of %d\t%s\t%s\n", p.Name, p.Kind, p.Running, p.Slots, p.Busy, p.Capacity, scale, p.Base)
 	}
 	w.Flush()
+	for _, p := range rep.Pools {
+		if p.Warm && p.Warmed+p.Cold > 0 {
+			fmt.Fprintf(a.stdout, "Pool %s: %d slots have warm caches, %d are cold. The agent warms idle cold slots one at a time, and jobs take warm slots first.\n", p.Name, p.Warmed, p.Cold)
+		}
+	}
 	any := false
 	for _, p := range rep.Pools {
 		if len(p.VMs) > 0 {

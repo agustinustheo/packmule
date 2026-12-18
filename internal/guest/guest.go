@@ -129,6 +129,11 @@ type Slot struct {
 	Locked   bool
 	RunnerID int64
 	Started  int64
+	// Warm is the warm key the slot's caches were last warmed for, or ""
+	// when they never were. WarmKnown is false for a guest older than
+	// slot-warm, which does not report it.
+	Warm      string
+	WarmKnown bool
 }
 
 // Status is what `packmule-guest status` reports.
@@ -209,16 +214,22 @@ func ParseStatus(out []byte) (Status, error) {
 			}
 			id, _ := strconv.ParseInt(kv["runner_id"], 10, 64)
 			started, _ := strconv.ParseInt(kv["started"], 10, 64)
+			warm, warmKnown := kv["warm"]
+			if warm == "none" {
+				warm = ""
+			}
 			st.SlotStates = append(st.SlotStates, Slot{
-				Number:   n,
-				Listener: kv["listener"] == "1",
-				Worker:   kv["worker"] == "1",
-				Used:     kv["used"] == "1",
-				Ran:      kv["ran"] == "1",
-				Clean:    kv["clean"] == "1",
-				Locked:   kv["locked"] == "1",
-				RunnerID: id,
-				Started:  started,
+				Warm:      warm,
+				WarmKnown: warmKnown,
+				Number:    n,
+				Listener:  kv["listener"] == "1",
+				Worker:    kv["worker"] == "1",
+				Used:      kv["used"] == "1",
+				Ran:       kv["ran"] == "1",
+				Clean:     kv["clean"] == "1",
+				Locked:    kv["locked"] == "1",
+				RunnerID:  id,
+				Started:   started,
 			})
 		default:
 			return st, fmt.Errorf("guest status line %q is not known", line)

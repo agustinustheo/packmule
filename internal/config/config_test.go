@@ -557,3 +557,75 @@ pools:
 		t.Fatalf("independent Incus configs shared identity: A=%+v B=%+v", cA.Lima, cB.Lima)
 	}
 }
+
+func TestWarmBuildboxCacheDiskAndMinVMsWhenIdle(t *testing.T) {
+	origOS := hostOS
+	t.Cleanup(func() { hostOS = origOS })
+	hostOS = "darwin"
+	cfg, err := Parse([]byte(`
+host: {idle_seconds: 600}
+coordinator: {url: "http://coord:8787", token_command: ["true"]}
+pools:
+  - name: ci
+    kind: runner
+    runner:
+      repo: acme/app
+      keep_cache: true
+      coordinated: true
+      cache_disk: 20GiB
+      warm: {files: [pnpm-lock.yaml, apps/web/.nvmrc], script: pnpm fetch}
+  - name: build
+    kind: buildbox
+    vms: {min: 1, max: 1}
+    min_vms_when_idle: 0
+    buildbox: {cache_disk: 30GiB}
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ci, build := cfg.Pools[0], cfg.Pools[1]
+	if ci.Runner.WarmRepo() != "acme/app" || len(ci.Runner.Warm.Files) != 2 || ci.CacheDiskSize() != 20*GiB {
+		t.Fatalf("ci: %+v", ci.Runner)
+	}
+	if build.CacheDiskSize() != 30*GiB || build.MinVMs(true) != 1 || build.MinVMs(false) != 0 || ci.MinVMs(false) != ci.VMs.Min {
+		t.Fatalf("build: cache %v, min active %d, idle %d", build.CacheDiskSize(), build.MinVMs(true), build.MinVMs(false))
+	}
+	_, err = Parse([]byte(`
+pools:
+  - name: ci
+    kind: runner
+    runner:
+      repo: acme/app
+      warm: {files: [/etc/passwd, ../x, a//b], script: " "}
+  - name: org
+    kind: runner
+    runner:
+      org: acme
+      repos: [app]
+      keep_cache: true
+      recycle: vm
+      warm: {script: "true"}
+  - name: build
+    kind: buildbox
+    vms: {min: 1, max: 1}
+    min_vms_when_idle: 2
+    buildbox: {cache_disk: 512MiB}
+`))
+	for _, want := range []string{
+		"runner.warm fills the kept caches and needs runner.keep_cache",
+		"runner.warm.script must not be empty",
+		`runner.warm.files entry "/etc/passwd"`,
+		`runner.warm.files entry "../x"`,
+		`runner.warm.files entry "a//b"`,
+		"runner.warm.repo is required for org pools",
+		"runner.warm cannot be used with runner.recycle vm",
+		"runner.warm needs runner.coordinated: true",
+		"min_vms_when_idle must be between 0 and vms.max",
+		"min_vms_when_idle needs host.idle_seconds",
+		"buildbox.cache_disk must be at least 1GiB",
+	} {
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("error lacks %q: %v", want, err)
+		}
+	}
+}

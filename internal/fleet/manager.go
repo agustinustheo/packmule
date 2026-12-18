@@ -91,8 +91,27 @@ type Manager struct {
 	updating       map[string]bool
 	// cleaning holds the slot that slot-clean wipes now in each VM, cleanRetry
 	// when a slot whose clean failed may be cleaned again.
-	cleaning    map[string]int
-	cleanRetry  map[string]time.Time
+	cleaning   map[string]int
+	cleanRetry map[string]time.Time
+	// warm holds the warm-up of each pool with runner.warm and warmFetching
+	// the pools whose warm files are read now. warmBusy is the slot that
+	// slot-warm warms now (one per host), warmSeed the slot whose caches it
+	// copies, and warmFail the failed warm-ups of each slot.
+	warm         map[string]*warmInput
+	warmFetching map[string]bool
+	warmBusy     string
+	warmSeed     string
+	warmFail     map[string]warmFailure
+	// coordWarmCache says whether the coordinator coordWarmOf reads
+	// warm_cache_slots in heartbeats.
+	coordWarmCache bool
+	coordWarmOf    *coordinator.Client
+	// warmCancel stops the warm-up that runs now; warmPoolName is its pool.
+	warmCancel   context.CancelFunc
+	warmPoolName string
+	// stopPaused holds the idle build boxes that scale-down paused for one
+	// pass before it stops them.
+	stopPaused  map[string]bool
 	wg          sync.WaitGroup
 	lastVerdict *hostload.Verdict
 	lastLoad    hostload.Load
@@ -166,6 +185,10 @@ func (m *Manager) init() {
 	m.updating = map[string]bool{}
 	m.cleaning = map[string]int{}
 	m.cleanRetry = map[string]time.Time{}
+	m.warm = map[string]*warmInput{}
+	m.warmFetching = map[string]bool{}
+	m.stopPaused = map[string]bool{}
+	m.warmFail = map[string]warmFailure{}
 	m.vmBusy = map[string]bool{}
 	m.pinnedKeys = map[string]bool{}
 	m.brokenAt = map[string]time.Time{}
@@ -205,7 +228,9 @@ func (m *Manager) Busy() bool {
 // EffectivePool applies a `packmule scale` override to a pool.
 func EffectivePool(p config.Pool, o state.Override) (config.Pool, bool) {
 	if o.Min != nil {
+		// A scale pin holds at all times, also while nobody uses the host.
 		p.VMs.Min = *o.Min
+		p.MinVMsWhenIdle = nil
 	}
 	if o.Max != nil {
 		p.VMs.Max = *o.Max
@@ -443,6 +468,8 @@ func (m *Manager) observeAndMaintain(ctx context.Context, pool *config.Pool, ins
 		return "", nil, "", err
 	}
 	views = m.observe(ctx, pool, insts, spec, verdict, true)
+	// The warm files are read in the background; the pass does not wait.
+	m.refreshWarm(ctx, pool)
 	m.serveUntilNewBase(ctx, pool, insts, spec, views, verdict)
 	m.applyDiskIO(ctx, pool, views, insts)
 	if pool.Kind == config.KindRunner {
@@ -516,7 +543,7 @@ func (m *Manager) planAndApply(ctx context.Context, pool *config.Pool, pinned bo
 		Verdict:        verdict,
 		StopWhenBusy:   m.stopWhenBusy(verdict),
 		RunnerBlock:    runnerBlock,
-		InBackoff:      m.inBackoff,
+		InBackoff:      m.slotUnavailable,
 		ProvisionGrace: m.provisionGrace(),
 	})
 	m.logNotes(pool.Name, plan.Notes)
@@ -843,9 +870,14 @@ func (m *Manager) observe(ctx context.Context, pool *config.Pool, insts []vm.Ins
 		}
 		m.mu.Unlock()
 		views[i] = v
+		if mutate && in.Status != vm.StatusRunning {
+			m.mu.Lock()
+			delete(m.stopPaused, in.Name)
+			m.mu.Unlock()
+		}
 		if !v.InFlight && in.Status == vm.StatusRunning {
 			if !haveHash {
-				wantHash = m.settingsHash(pool, verdict)
+				wantHash = m.settingsHash(pool, verdict, "")
 				haveHash = true
 			}
 			toProbe = append(toProbe, i)
@@ -872,10 +904,14 @@ func (m *Manager) observe(ctx context.Context, pool *config.Pool, insts []vm.Ins
 					// Lima's known_hosts may be new or reset: check it again.
 					m.clearPinnedKey(name)
 				}
-				if err == nil && st.Settings == wantHash {
+				want := wantHash
+				if m.isStopPaused(pool, name) {
+					want = m.settingsHash(pool, verdict, name)
+				}
+				if err == nil && st.Settings == want {
 					m.trustHostKey(pool, name, true)
 				}
-				if mutate && (err != nil || st.Version != guest.Version || st.Settings != wantHash) {
+				if mutate && (err != nil || st.Version != guest.Version || st.Settings != want) {
 					obsVer := ""
 					if err == nil {
 						obsVer = st.Version
@@ -918,7 +954,8 @@ func (m *Manager) observe(ctx context.Context, pool *config.Pool, insts []vm.Ins
 		} else if mutate {
 			delete(m.unreadyAt, v.Name)
 		}
-		if v.InFlight || (v.Guest != nil && (v.Guest.Busy() > 0 || (!v.Guest.Ready && v.UnreadyFor < grace))) {
+		v.Warming = strings.HasPrefix(m.warmBusy, v.Name+"/")
+		if v.InFlight || v.Warming || (v.Guest != nil && (v.Guest.Busy() > 0 || (!v.Guest.Ready && v.UnreadyFor < grace))) {
 			m.lastBusy[v.Name] = now
 		}
 		if _, ok := m.lastBusy[v.Name]; !ok || v.Status != vm.StatusRunning {
@@ -974,13 +1011,34 @@ func (m *Manager) settings(pool *config.Pool, verdict hostload.Verdict) (guest.S
 	return s, nil
 }
 
-func (m *Manager) settingsHash(pool *config.Pool, verdict hostload.Verdict) string {
-	s, err := m.settings(pool, verdict)
+// settingsHash is the hash of the settings of VM name, or of every VM of the
+// pool when name is "".
+func (m *Manager) settingsHash(pool *config.Pool, verdict hostload.Verdict, name string) string {
+	s, err := m.vmSettings(pool, verdict, name)
 	if err != nil {
 		return "error"
 	}
 	_, h := guest.ConfigureInput(s)
 	return h
+}
+
+// vmSettings is settings for VM name: a build box that scale-down paused
+// stays paused.
+func (m *Manager) vmSettings(pool *config.Pool, verdict hostload.Verdict, name string) (guest.Settings, error) {
+	s, err := m.settings(pool, verdict)
+	if err == nil && name != "" && m.isStopPaused(pool, name) && !s.Paused {
+		s.Paused = true
+	}
+	return s, err
+}
+
+func (m *Manager) isStopPaused(pool *config.Pool, name string) bool {
+	if pool.Kind != config.KindBuildbox {
+		return false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.stopPaused[name]
 }
 
 func (m *Manager) authorizedKeys(pool *config.Pool) (string, error) {
@@ -1061,7 +1119,7 @@ func (m *Manager) syncGuest(ctx context.Context, pool *config.Pool, name string,
 			}
 		}
 	}
-	s, err := m.settings(pool, verdict)
+	s, err := m.vmSettings(pool, verdict, name)
 	if err != nil {
 		return err
 	}
@@ -1391,7 +1449,17 @@ func (m *Manager) apply(ctx context.Context, pool *config.Pool, plan Plan, views
 			m.mu.Lock()
 			m.buildboxPauseDirty = true
 			m.mu.Unlock()
+			continue
 		}
+		m.mu.Lock()
+		if paused && verdict.Allow {
+			// Scale-down: the box stops at the next pass if it stays idle.
+			m.stopPaused[vm] = true
+			m.Log.Printf("%s: idle for %s; it takes no new job now and stops at the next pass", vm, pool.IdleTimeout.D())
+		} else if !paused {
+			delete(m.stopPaused, vm)
+		}
+		m.mu.Unlock()
 	}
 	for _, ref := range plan.Fill {
 		if err := m.startRunner(ctx, pool, ref); err != nil {
@@ -1520,7 +1588,7 @@ func (m *Manager) deleteVM(ctx context.Context, name, status string, graceful bo
 }
 
 // ensureCacheDisk makes sure the persistent cache disk/volume for VM n of pool
-// exists, has no stale lock, and is at least pool.Runner.CacheDisk.
+// exists, has no stale lock, and is at least pool.CacheDiskSize().
 func (m *Manager) ensureCacheDisk(ctx context.Context, pool *config.Pool, n int) error {
 	diskName := vmspec.CacheDiskFor(pool, n)
 	if diskName == "" {
@@ -1539,8 +1607,8 @@ func (m *Manager) ensureCacheDisk(ctx context.Context, pool *config.Pool, n int)
 		}
 	}
 	if found == nil {
-		m.Log.Printf("%s: creating %s cache disk %s", vmName, pool.Runner.CacheDisk, diskName)
-		return m.VM.CreateDisk(ctx, diskName, pool.Runner.CacheDisk)
+		m.Log.Printf("%s: creating %s cache disk %s", vmName, pool.CacheDiskSize(), diskName)
+		return m.VM.CreateDisk(ctx, diskName, pool.CacheDiskSize())
 	}
 	if found.Instance != "" {
 		insts, err := m.VM.List(ctx)
@@ -1560,10 +1628,10 @@ func (m *Manager) ensureCacheDisk(ctx context.Context, pool *config.Pool, n int)
 		}
 	}
 	// CreateDisk and ResizeDisk pass whole MiB, so compare on the same boundary.
-	wantBytes := pool.Runner.CacheDisk.MiB() * int64(config.MiB)
+	wantBytes := pool.CacheDiskSize().MiB() * int64(config.MiB)
 	if found.Size < wantBytes {
-		m.Log.Printf("%s: growing cache disk %s from %s to %s", vmName, diskName, config.Size(found.Size), pool.Runner.CacheDisk)
-		if err := m.VM.ResizeDisk(ctx, diskName, pool.Runner.CacheDisk); err != nil {
+		m.Log.Printf("%s: growing cache disk %s from %s to %s", vmName, diskName, config.Size(found.Size), pool.CacheDiskSize())
+		if err := m.VM.ResizeDisk(ctx, diskName, pool.CacheDiskSize()); err != nil {
 			return err
 		}
 	}

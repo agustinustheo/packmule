@@ -179,6 +179,17 @@ EOF
     fi
   fi
 {{- end}}
+{{- if .Buildbox}}
+  # The builder's mirrors, worktrees and pnpm store live on the cache disk, so
+  # a new VM or base image keeps them. A new base image can give builder
+  # another UID.
+  d="$cache_mnt/builder"
+  if [ -d "$d" ] && [ "$(stat -c %u "$d")" != "$(id -u builder)" ]; then
+    chown -R -h builder:builder "$d"
+  fi
+  install -d -m 750 -o builder -g builder "$d" /home/builder/packmule
+  mountpoint -q /home/builder/packmule || mount --bind "$d" /home/builder/packmule
+{{- end}}
   for d in "$cache_mnt"/slots/runner[0-9]*; do
     [ -d "$d" ] || continue
     u=${d##*/}

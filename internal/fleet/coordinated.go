@@ -2,6 +2,8 @@ package fleet
 
 import (
 	"context"
+	"errors"
+	"net/http"
 	"slices"
 	"sort"
 	"strconv"
@@ -140,10 +142,15 @@ func (m *Manager) HeartbeatOnly(ctx context.Context) bool {
 	sort.Slice(pools, func(i, j int) bool { return pools[i].Pool < pools[j].Pool })
 	m.mu.Unlock()
 
-	resp, err := m.Coordinator.Heartbeat(ctx, coordinator.HeartbeatRequest{
+	c := m.Coordinator
+	resp, err := c.Heartbeat(ctx, coordinator.HeartbeatRequest{
 		Host:  m.Cfg.Host.Name,
-		Pools: pools,
+		Pools: m.heartbeatPools(pools),
 	})
+	if m.noteHeartbeat(c, resp, err) {
+		resp, err = c.Heartbeat(ctx, coordinator.HeartbeatRequest{Host: m.Cfg.Host.Name, Pools: m.heartbeatPools(pools)})
+		m.noteHeartbeat(c, resp, err)
+	}
 	if err != nil {
 		return false
 	}
@@ -234,6 +241,7 @@ func (m *Manager) passCoordinatedPools(ctx context.Context, inputs []coordPoolIn
 		}
 		startedAny := m.provisionPendingReservations(ctx, cs, acted, plan, cs.verdict)
 		m.cleanSlots(ctx, cs, acted)
+		m.warmSlots(ctx, &cs.pool, cs.views, cs.verdict, m.boundSlots(cs.pool.Name), acted)
 		m.reclaimPoolMemory(ctx, cs.views, insts, planActed(plan))
 		// The planner charged the memory of the VMs it starts: the next
 		// reports must count them as starting, not as cold VMs again.
@@ -479,6 +487,7 @@ func (m *Manager) buildPoolReport(cs *coordPoolState, includeUpdates bool) (coor
 	runningVMs := 0
 	inFlightVMs := 0
 	warmIdleSlots := 0
+	cacheWarmSlots := 0
 	busySlots := 0
 	unavailableSlots := 0
 	existingUsableVMs := 0
@@ -536,8 +545,14 @@ func (m *Manager) buildPoolReport(cs *coordPoolState, includeUpdates bool) (coor
 					unavailableSlots++
 				case recycleVM && s.Used:
 					// Needs VM recycle; available as cold capacity, not warm-idle.
+				case m.warmHeld(v.Name, slot):
+					// A warm-up uses the slot now.
+					unavailableSlots++
 				default:
 					warmIdleSlots++
+					if m.warmCurrent(&pool, s) {
+						cacheWarmSlots++
+					}
 				}
 			}
 		default:
@@ -570,7 +585,13 @@ func (m *Manager) buildPoolReport(cs *coordPoolState, includeUpdates bool) (coor
 
 	accepting := verdict.Allow && cs.runnerBlock == "" && pool.VMs.Max > 0
 	if !accepting {
-		warmIdleSlots = 0
+		warmIdleSlots, cacheWarmSlots = 0, 0
+	}
+	// An older coordinator rejects a heartbeat with a field it does not know:
+	// the count goes only to a coordinator that says it reads it.
+	var warmCacheSlots *int
+	if m.sendsWarmCache() && warmPool(&pool) {
+		warmCacheSlots = &cacheWarmSlots
 	}
 	reason := ""
 	switch {
@@ -597,11 +618,52 @@ func (m *Manager) buildPoolReport(cs *coordPoolState, includeUpdates bool) (coor
 		RunningVMs:       runningVMs,
 		InFlightVMs:      inFlightVMs,
 		WarmIdleSlots:    warmIdleSlots,
+		WarmCacheSlots:   warmCacheSlots,
 		BusySlots:        busySlots,
 		UnavailableSlots: unavailableSlots,
 		Reservations:     updates,
 		BoundIDs:         boundIDs,
 	}, sentIDs
+}
+
+// noteHeartbeat remembers whether the coordinator reads warm_cache_slots,
+// and returns whether it stopped sending them. A rejected heartbeat sends
+// none again until the coordinator says so, as after a downgrade of the
+// coordinator.
+func (m *Manager) noteHeartbeat(c *coordinator.Client, resp *coordinator.HeartbeatResponse, err error) (dropped bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	was := m.coordWarmCache && m.coordWarmOf == c
+	var apiErr *coordinator.APIError
+	switch {
+	case err == nil && resp != nil:
+		m.coordWarmCache = slices.Contains(resp.Features, coordinator.FeatureWarmCacheSlots)
+		m.coordWarmOf = c
+	case errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusBadRequest:
+		m.coordWarmCache = false
+	}
+	return was && !m.coordWarmCache
+}
+
+// sendsWarmCache says whether heartbeats to the current coordinator carry
+// warm_cache_slots. A new coordinator, as after a config reload, gets none
+// until it says that it reads them.
+func (m *Manager) sendsWarmCache() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.coordWarmCache && m.coordWarmOf == m.Coordinator
+}
+
+// heartbeatPools drops warm_cache_slots from cached pool reports when the
+// coordinator does not read them.
+func (m *Manager) heartbeatPools(pools []coordinator.PoolReport) []coordinator.PoolReport {
+	if m.sendsWarmCache() {
+		return pools
+	}
+	for i := range pools {
+		pools[i].WarmCacheSlots = nil
+	}
+	return pools
 }
 
 func (m *Manager) sendHeartbeat(ctx context.Context, states []*coordPoolState) (*coordinator.HeartbeatResponse, error) {
@@ -612,10 +674,17 @@ func (m *Manager) sendHeartbeat(ctx context.Context, states []*coordPoolState) (
 		reports = append(reports, rep)
 		allSent = append(allSent, sent...)
 	}
-	resp, err := m.Coordinator.Heartbeat(ctx, coordinator.HeartbeatRequest{
+	c := m.Coordinator
+	resp, err := c.Heartbeat(ctx, coordinator.HeartbeatRequest{
 		Host:  m.Cfg.Host.Name,
 		Pools: reports,
 	})
+	if m.noteHeartbeat(c, resp, err) {
+		// The coordinator does not read warm_cache_slots: send the same
+		// reports again at once without them.
+		resp, err = c.Heartbeat(ctx, coordinator.HeartbeatRequest{Host: m.Cfg.Host.Name, Pools: m.heartbeatPools(reports)})
+		m.noteHeartbeat(c, resp, err)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -925,7 +994,7 @@ func (m *Manager) provisionPendingReservations(ctx context.Context, cs *coordPoo
 
 	recycleVM := cs.pool.Runner.Recycle == config.RecycleVM
 	var free []SlotRef
-	clean := map[SlotRef]bool{}
+	rank := map[SlotRef]int{}
 	slotSoon := false
 	for _, v := range cs.views {
 		if v.InFlight || v.Status != vm.StatusRunning || v.Outdated || acted[v.Name] || v.Guest == nil || !v.Guest.Ready {
@@ -942,6 +1011,12 @@ func (m *Manager) provisionPendingReservations(ctx context.Context, cs *coordPoo
 			if m.inBackoff(v.Name, slot) || boundSlots[slotKey(v.Name, slot)] {
 				continue
 			}
+			if m.warmHeld(v.Name, slot) {
+				// A warm-up uses the slot: the reservation takes another slot
+				// or waits for the warm-up.
+				slotSoon = true
+				continue
+			}
 			m.mu.Lock()
 			cleaning := m.cleaning[v.Name] == slot || s.Locked
 			m.mu.Unlock()
@@ -952,12 +1027,24 @@ func (m *Manager) provisionPendingReservations(ctx context.Context, cs *coordPoo
 				slotSoon = true
 				continue
 			}
-			free = append(free, SlotRef{VM: v.Name, Slot: slot})
-			clean[SlotRef{VM: v.Name, Slot: slot}] = s.Clean
+			ref := SlotRef{VM: v.Name, Slot: slot}
+			free = append(free, ref)
+			// A slot with warm caches first, then a cleaned slot: it starts
+			// its runner at once, another one is wiped first.
+			// Warm for the current files, then for older files, then cold.
+			rank[ref] = 0
+			switch {
+			case m.warmCurrent(&cs.pool, s):
+				rank[ref] += 4
+			case s.Warm != "":
+				rank[ref] += 2
+			}
+			if s.Clean {
+				rank[ref]++
+			}
 		}
 	}
-	// A cleaned slot starts its runner at once; another one is wiped first.
-	sort.SliceStable(free, func(i, j int) bool { return clean[free[i]] && !clean[free[j]] })
+	sort.SliceStable(free, func(i, j int) bool { return rank[free[i]] > rank[free[j]] })
 
 	scalingInFlight := slotSoon || len(plan.Start)+len(plan.Create)+len(plan.Recycle) > 0
 	for _, v := range cs.views {
@@ -1041,7 +1128,7 @@ func (m *Manager) cleanSlots(ctx context.Context, cs *coordPoolState, acted map[
 		m.mu.Lock()
 		if m.cleaning[v.Name] == 0 {
 			for _, n := range dirty {
-				if !m.Now().Before(m.cleanRetry[slotKey(v.Name, n)]) {
+				if m.warmBusy != slotKey(v.Name, n) && !m.Now().Before(m.cleanRetry[slotKey(v.Name, n)]) {
 					slot = n
 					m.cleaning[v.Name] = n
 					break
@@ -1179,6 +1266,7 @@ func (m *Manager) DrainCoordinator() {
 		req.Pools = append(req.Pools, p)
 	}
 	m.mu.Unlock()
+	req.Pools = m.heartbeatPools(req.Pools)
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	if _, err := m.Coordinator.Heartbeat(ctx, req); err != nil {

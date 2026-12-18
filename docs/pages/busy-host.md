@@ -45,6 +45,19 @@ pools:
 
 New jobs use only slots `1..slots_when_active` per VM. Extra build box requests move to the next target. Runner pools prune idle runners above that limit and report only those slots to the coordinator, while still scaling VMs up to `vms.max`. Running jobs finish, and memory or CPU limits still pause the whole pool.
 
+## Build boxes while you work, CI while you are away
+
+A laptop often has memory for one VM at a time. Set `min_vms_when_idle: 0` on the build box pool to give its memory to CI while nobody uses the host:
+
+```yaml
+host: {idle_seconds: 600, stop_vms_when_busy: true}
+pools:
+  - {name: ci, kind: runner, vms: {min: 1, max: 1}, slots_when_active: 0}
+  - {name: build, kind: buildbox, vms: {min: 1, max: 1}, min_vms_when_idle: 0, slots: 2, slots_when_active: 1, idle_timeout: 15m}
+```
+
+While you use the host, the runner pool takes no jobs and `stop_vms_when_busy` stops its idle VM, so the build box starts. When you leave, the build box keeps the jobs that it has. After `idle_timeout` without a job, it takes no new job for one pass and then stops, and the runner VM starts in its memory. A scale pin (`packmule scale build=1`) keeps the build box at all times.
+
 ## Memory budget and reclaim
 
 VMs can grow up to their configured `memory`, so packmule decides two things separately: when to start a new VM, and when to admit a job. Four `host` settings control this:

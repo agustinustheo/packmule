@@ -60,6 +60,7 @@ Each pool sets `kind: runner` (with `runner:`) or `kind: buildbox` (with `buildb
 | `vms` | required | `{min: N, max: M}` VM bounds. |
 | `slots` | `1` | Parallel jobs per VM. |
 | `slots_when_active` | `0` | Jobs/VM allowed when only user activity pauses host. |
+| `min_vms_when_idle` | `vms.min` | `vms.min` while nobody uses the host (needs `host.idle_seconds`). With `0`, an unused VM stops after `idle_timeout` while the owner is away, so another pool gets its memory. |
 | `cpus` / `memory` / `disk` | `2` / `4GiB` / `40GiB` | Per-VM resources. |
 | `template` | `incus.image` or `lima.template` | Per-pool OS image override. |
 | `egress` | `internet` | `internet` (blocks LAN, Tailscale, host) or `open`. |
@@ -77,12 +78,16 @@ Each pool sets `kind: runner` (with `runner:`) or `kind: buildbox` (with `buildb
 | `runner.sudo` | `false` | Passwordless `sudo` inside the VM. |
 | `runner.keep_cache` | `false` | Keep `_work`, tool cache, pnpm store (trusted repos only). |
 | `runner.cache_disk` | `0` (off) | Persistent cache volume size per VM (Incus custom block volume or sparse raw Lima disk; min `1GiB`, `recycle: slot`, private repos). |
+| `runner.warm.script` | none | Bash script that fills the kept caches of each idle slot (needs `keep_cache` and `coordinated`). See [GitHub runners](github-runners.md). |
+| `runner.warm.files` | `[]` | Repository files the script gets from the default branch. A change of one warms the slots again. |
+| `runner.warm.repo` | `runner.repo` | Repository of `warm.files` (required for org pools). |
 | `runner.allow_public_repos` | `false` | Allow public repositories. |
 | `runner.coordinated` | `false` | Use coordinator reservations instead of polling. |
 | `buildbox.listen` | `127.0.0.1` | Host IP for SSH port (LAN/VPN IP to share; on Incus, `127.0.0.1` uses the VM bridge directly, `0.0.0.0` is not allowed, and shared listeners must be IPv4). |
 | `buildbox.port` | `2222` | Starting host port (VM `n` uses `port + n - 1`). |
 | `buildbox.authorized_keys` | `[]` | Extra client public keys or `.pub` paths. |
 | `buildbox.job_memory` | `0` (no limit) | Default per-job cgroup memory limit (min `64MiB`, max pool `memory`). |
+| `buildbox.cache_disk` | `0` (off) | Persistent volume per VM for the builder's mirrors, worktrees and pnpm store (min `1GiB`). |
 
 ## `remote`
 
