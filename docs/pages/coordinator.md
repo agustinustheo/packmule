@@ -89,16 +89,16 @@ With `policy: packmule-only`, there is no external fallback. Keep `runs-on: ${{ 
 - Pin `COMMIT_SHA`.
 - Keep PR code out of `route`.
 - Scope `PACKMULE_ROUTER_TOKEN` to trusted repos. Never make it an unrestricted org secret: `--allow-repo` is not caller auth.
-- Request one reservation per job. For a matrix, wrap `route` and the build in a reusable workflow, with a unique `job_key` per leg.
 
 ## How it works and policies
 
-Agents report free slots to the coordinator. A routed job goes through four steps:
+Agents report free slots to the coordinator. A routed job goes through three steps:
 
-1. `route` reserves one matching slot. It prefers warm VMs. Calls with the same `(repo, run, attempt, job_key)` reuse one reservation.
+1. `route` reserves one matching slot. It prefers warm VMs. Calls with the same `(repo, run, attempt, job_key)` reuse one reservation. Request one reservation per job; for a matrix, wrap `route` and the build in a reusable workflow with a unique `job_key` per leg.
 2. The agent registers a JIT runner with that unique label.
 3. Once the runner is online on GitHub, the lease restarts and `route` outputs the label.
-4. When the job ends, the agent wipes its slot and unpacks the next runner in the background right away. That helps with `runner.keep_cache` on a slow disk.
+
+When the job ends, the agent wipes its slot and unpacks the next runner in the background right away. That helps with `runner.keep_cache` on a slow disk.
 
 Reservations prefer clean slots. They wait on slots that are still cleaning, while heartbeats continue. Cancelled or expired idle reservations clean up without interrupting running jobs.
 

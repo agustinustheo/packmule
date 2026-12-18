@@ -10,10 +10,10 @@ Every VM had 2 vCPU and 4 GiB of memory and ran Ubuntu 24.04: amd64 on Linux, ar
 
 ## Findings
 
-1. **Incus starts and stops a pool faster.** On both Linux hosts, total `packmule up` and `packmule down` finish sooner with Incus. A copy-on-write clone takes under a second. A Lima copy takes 14 to 58 seconds. That gain outweighs a slower Incus base build on the Mac Mini and a first boot that is 5 s slower on the T480.
+1. **Incus starts and stops a pool faster.** On both Linux hosts, total `packmule up` and `packmule down` finish sooner with Incus. A copy-on-write clone takes under a second. A Lima copy on Linux takes 14 to 58 seconds. That gain outweighs a slower Incus base build on the Mac Mini and a first boot that is 5 s slower on the T480.
 2. **Warm work is a tie on the T480.** Once a VM runs, the two backends stay within run-to-run noise there. On the Mac Mini, Incus runs warm checks faster: about 9–12% faster on `lint:rules:test`.
 3. **A warm cache matters more than the backend.** This holds on every device. An install into an empty store takes 2m 35s to 2m 49s on Linux and 52.3 s on `mbp-max`. It peaks at 2.9–3.0 GiB. With a warm store, the install takes 11–35 s on the T480, 40 s to 1m 12s on the Mac Mini, and 4.5–4.7 s on `mbp-max`.
-4. **`mbp-max` is the fastest host.** With the same 2 vCPU / 4 GiB VM, it finishes warm checks about 2× faster than the T480 and 6–9× faster than the Mac Mini. `mbp-max` is arm64. Both Linux hosts are amd64.
+4. **`mbp-max` runs warm work fastest.** With the same 2 vCPU / 4 GiB VM, it finishes warm checks about 2× faster than the T480 and 6–9× faster than the Mac Mini. `mbp-max` is arm64. Both Linux hosts are amd64.
 
 ## Results (`v0.8.1`, 2 vCPU / 4 GiB)
 
@@ -45,7 +45,7 @@ The install ran in three states:
 
 - **Empty store:** the cold run, with nothing in the pnpm store. It ran once.
 - **Warm store:** `rm -rf node_modules`, then `pnpm install --prefer-offline`. The job time includes the `rm`.
-- **No-op:** `pnpm install --prefer-offline` again, with nothing to do.
+- **No-op:** `pnpm install --prefer-offline`, with nothing to do.
 
 | Install | T480 Lima | T480 Incus | Mac Mini Lima | Mac Mini Incus | mbp-max Lima |
 | --- | --- | --- | --- | --- | --- |
@@ -81,11 +81,11 @@ The warm-store install is the least stable number on this page.
 
 On the T480, the two runs were far apart on both backends. Lima took `11.1 s`, then `35.4 s`. Incus took `12.8 s`, then `34.7 s`. Neither backend wins on that metric.
 
-An earlier `v0.8.0` single run at 4 vCPU made Incus look 3× faster. That result did not reproduce here, and we did not isolate the cause of the spread.
+An earlier `v0.8.0` single run of the T480 warm-store install, at 4 vCPU, made Incus look 3× faster. That result did not reproduce here, and we did not isolate the cause of the spread.
 
 The Mac Mini varied as well. Lima took `1m 12.2s`, then `40.6 s`. Incus took `40.1 s`, then `56.8 s`.
 
-One cold number has a known cause. The T480 Incus cold install hit a `21.6 s` npm registry stall during download. It took `2m 46.4s`, and the Lima install took `2m 35.1s`.
+The T480 Incus cold install hit a `21.6 s` npm registry stall during download. It took `2m 46.4s`, and the Lima install took `2m 35.1s`.
 
 ## Test setup
 
@@ -101,7 +101,7 @@ A git mirror warmup ran before the tests and left the pnpm store empty. All comm
 
 Each backend ran under its own `--config` and `state_dir`. On each Linux host, one backend ran after the other.
 
-| | ThinkPad T480 | Mac Mini | MacBook Pro M4 Max |
+| Spec | ThinkPad T480 | Mac Mini | MacBook Pro M4 Max |
 | --- | --- | --- | --- |
 | Host name | `linux-t480` | `linux-macmini` | `mbp-max` |
 | OS | Linux Mint 22, on an Ubuntu 24.04 base | Ubuntu 24.04 | macOS |
@@ -135,7 +135,7 @@ The test had three steps:
 2. **VM replacement.** A base-image update deleted VM 1, rebuilt the base image, and cloned VM 2 in under 1 second. VM 2 booted in `31 s`. It attached the 20 GiB volume again, with the `1.8 GiB` store intact.
 3. **First job on VM 2.** We first removed all root and workspace `node_modules` directories, to match a fresh checkout. `pnpm install --frozen-lockfile` reported `reused 1460, downloaded 0`, a 100% cache hit. It finished in `46.6 s`, or `0.78 min`, with a wall time of `50.5 s`.
 
-The second job differs from the `v0.8.1` warm-store installs in four ways:
+The second job differs from the `v0.8.1` warm-store installs in these ways:
 
 - VM 2 had 4 vCPU, on commit `578ba031d`.
 - It started with a cold Linux page cache.
@@ -146,8 +146,8 @@ The table compares those two single runs with earlier `bitsentry/monorepo` CI ru
 
 | T480 CI scenario | Setup | `pnpm install` |
 | --- | --- | --- |
-| Incus `runner.cache_disk`, cold slot on VM 1 | `v0.8.0`, 4 vCPU / 4 GiB, `578ba031d` | 1.52 min, pnpm `1m 30.9s` |
-| Incus `runner.cache_disk`, first job on VM 2 after the replacement | `v0.8.0`, 4 vCPU / 4 GiB, `578ba031d` | 0.78 min, pnpm `46.6 s` |
+| Incus `runner.cache_disk`, cold slot on VM 1 | `v0.8.0`, 4 vCPU / 4 GiB, `578ba031d` | 1.52 min (`1m 30.9s`) |
+| Incus `runner.cache_disk`, first job on VM 2 after the replacement | `v0.8.0`, 4 vCPU / 4 GiB, `578ba031d` | 0.78 min (`46.6 s`) |
 | Lima runners, historical median | other commits and cache states | 2.2 min |
 | Lima runners, historical worst | other commits and cache states | 7.0 min |
 | Lima runners, historical cold slot | other commits and cache states | 5.9–6.8 min |

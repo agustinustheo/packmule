@@ -61,7 +61,7 @@
     pre code { background: none; padding: 0; font-size: 1em; }
 
     /* Tables never shrink below their words. The wrapper scrolls sideways instead. */
-    .table-wrap { width: fit-content; min-width: min(100%, var(--measure)); margin: 0 0 1.4em; overflow-x: auto; -webkit-overflow-scrolling: touch; border: 1px solid var(--rule);
+    .table-wrap { width: fit-content; min-width: min(100%, var(--measure)); max-width: 100%; margin: 0 0 1.4em; overflow-x: auto; -webkit-overflow-scrolling: touch; border: 1px solid var(--rule);
       background: linear-gradient(to left, var(--paper), var(--paper)) right / 1.5rem 100% no-repeat local,
                   linear-gradient(to left, rgba(0, 0, 0, .22), rgba(0, 0, 0, 0)) right / .9rem 100% no-repeat scroll; }
     .table-wrap:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
@@ -71,7 +71,7 @@
     tr > :last-child { border-right: 0; }
     tbody tr:last-child > * { border-bottom: 0; }
     thead th { background: var(--soft); border-bottom: 2px solid var(--ink); vertical-align: bottom; white-space: nowrap; }
-    th code, td code { white-space: nowrap; }
+    th code { white-space: nowrap; }
     thead code { background: none; padding: 0; }
     /* With up to 3 columns, the last column is prose: keep its lines readable when the table scrolls. */
     tr > :last-child:nth-child(-n+3) { min-width: 16rem; }
@@ -109,6 +109,9 @@
       aside details[open] summary { margin-bottom: 1rem; }
       main { padding-top: 1.4rem; }
       th, td { padding: .45rem .6rem; }
+    }
+    @media (max-width: 540px) {
+      tr > :first-child:nth-last-child(n+5) { position: static; border-right: 1px solid var(--rule); min-width: 7.5rem; }
     }
   </style>
 </head>
@@ -151,7 +154,14 @@
     </aside>
     <script>
       // On a phone the page list starts closed, so the page text comes first.
-      if (matchMedia("(max-width: 760px)").matches) document.querySelector("aside details").open = false;
+      // Keep it in sync if the viewport widens past 760px, where the toggle hides.
+      (() => {
+        const mq = matchMedia("(max-width: 760px)");
+        const nav = document.querySelector("aside details");
+        const syncNav = () => { nav.open = !mq.matches; };
+        syncNav();
+        mq.addEventListener("change", syncNav);
+      })();
     </script>
     <main>
       {{banner}}
@@ -160,5 +170,19 @@
       {{pager}}
     </main>
   </div>
+  <script>
+    // Allow keyboard scrolling only on tables that actually overflow horizontally.
+    (() => {
+      const wraps = document.querySelectorAll(".table-wrap");
+      const syncTables = () => {
+        for (const el of wraps) {
+          if (el.scrollWidth > el.clientWidth + 1) el.setAttribute("tabindex", "0");
+          else el.removeAttribute("tabindex");
+        }
+      };
+      syncTables();
+      addEventListener("resize", syncTables);
+    })();
+  </script>
 </body>
 </html>

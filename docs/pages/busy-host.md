@@ -18,7 +18,7 @@ packmule checks three host limits before accepting new work:
 - Running jobs finish.
 - Standalone runner pools also drain idle listeners on low memory or memory pressure.
 
-On coordinated hosts, the agent checks memory and pressure every 2 seconds. So coordinator capacity and build boxes both pause right away.
+On coordinated hosts, the agent checks memory and pressure every 2 seconds, so coordinator capacity and build boxes both pause right away.
 
 A gate that closed for memory or pressure reopens only after both of these hold for 15 seconds:
 
@@ -47,14 +47,14 @@ New jobs use only slots `1..slots_when_active` per VM. Extra build box requests 
 
 ## Memory budget and reclaim
 
-VMs can grow up to their configured `memory`. So packmule decides two things separately: when to start a new VM, and when to admit a job. Four `host` settings control this:
+VMs can grow up to their configured `memory`, so packmule decides two things separately: when to start a new VM, and when to admit a job. Four `host` settings control this:
 
-- **`host.reserve_memory`**, default `2GiB`. A new VM starts only if this reserve stays free. packmule first subtracts the VM's configured `memory` and any unallocated memory of running QEMU VMs. On macOS `vz`, packmule cannot inspect live VM RSS, so set `max_vm_memory` as the hard cap.
-- **`host.min_available_memory`**, default `host.reserve_memory`. No new runner or build-box job starts while available host memory is below this floor. It must be at least `reserve_memory`. Set it higher on a tight host that can fit its VMs at boot but should stop taking jobs earlier.
+- **`host.reserve_memory`**, default `2GiB`. A new VM starts only if this reserve stays free after packmule subtracts the VM's configured `memory` and any unallocated memory of running QEMU VMs from available memory. On macOS `vz`, packmule cannot inspect live VM RSS, so set `max_vm_memory` as the hard cap.
+- **`host.min_available_memory`**, default `host.reserve_memory`. No new runner or build-box job starts while available host memory is below this floor. It must be at least `reserve_memory`. Set it higher than `reserve_memory` on a tight host that can fit its VMs at boot but should stop taking jobs earlier.
 - **`host.max_memory_psi`**, Linux only, default `10`. No new job starts while Linux memory PSI `some avg10` is above this percentage. A memory-tight host might use `5`.
 - **`host.max_vm_memory`**, default `0` for unlimited. It caps the total configured `memory` of all running packmule VMs.
 
-Before the agent checks `max_vm_memory`, it stops or deletes leftover base image VMs. So an interrupted base build does not hold memory across restarts.
+Before the agent checks `max_vm_memory`, it stops or deletes leftover base image VMs so an interrupted base build does not hold memory across restarts.
 
 A pool that does not fit waits and logs why. A coordinated pool marks those slots unavailable and reports the reason in `/v1/status` and in `full` replies. If two pools race for the same memory, the losing reservation fails immediately, so the router overflows or retries.
 

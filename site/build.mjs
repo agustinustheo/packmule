@@ -104,8 +104,7 @@ function renderBody(md, prefix) {
   return html
     .replace(/href="([a-z0-9-]+)\.md(#[^"]*)?"/g, (_, slug, hash = "") => `href="${href(prefix, slug)}${hash}"`)
     // A wide table scrolls sideways inside this wrapper instead of squeezing its columns.
-    .replace(/<table>/g, '<div class="table-wrap" role="region" aria-label="Table" tabindex="0"><table>')
-    .replace(/<\/table>/g, "</table></div>");
+    .replace(/<table\b[^>]*>[\s\S]*?<\/table>/g, '<div class="table-wrap">$&</div>');
 }
 
 function renderNav(v, current) {

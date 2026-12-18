@@ -59,10 +59,10 @@ To override one, use `provision` to add a file that sorts later, such as `/etc/s
 
 The agent rebuilds the base in the background when base settings change or packmule is upgraded. Existing VMs keep taking jobs during the build.
 
-When the new base is ready, the agent replaces idle VMs. Two cases differ:
+When the new base is ready, the agent replaces idle VMs. Two cases do not wait for the new base:
 
-- If memory is too tight to build next to the old VMs, the agent replaces idle VMs first.
-- A stopped VM does not wait for the new base. The agent replaces it at once.
+- If memory is too tight to build next to the old VMs, the agent deletes idle VMs first so the base build fits.
+- Stopped outdated VMs are deleted at once and cloned from the new base only when the pool needs them.
 
 With `recycle: vm`, an old VM runs one more job before it waits.
 

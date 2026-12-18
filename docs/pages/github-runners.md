@@ -59,9 +59,9 @@ Set `runner.cache_disk`, for example to `40GiB`, to keep caches across base-imag
 
 ### What the volume holds
 
-Each VM number gets one persistent cache volume. On Linux it is an Incus custom block volume. With Lima it is a sparse raw disk. Plan for up to `vms.max × cache_disk` of host disk.
+Each VM number gets one persistent cache volume. With Incus it is a custom block volume. With Lima it is a sparse raw disk. Plan for up to `vms.max × cache_disk` of host disk.
 
-The volume holds Docker's data root and each slot's home folder. So `pnpm-store` and `_work` stay on one filesystem, and hardlinks work.
+The volume holds Docker's data root and each slot's home folder. That keeps `pnpm-store` and `_work` on one filesystem, so hardlinks work.
 
 Docker 29 keeps images in containerd's store on the VM disk by default. packmule turns that store off, so images and BuildKit cache stay in the data root.
 
@@ -71,8 +71,6 @@ Docker 29 keeps images in containerd's store on the VM disk by default. packmule
 - **Trim:** on coordinated pools, packmule runs a bounded `fstrim` at most once an hour. It runs after cleaning a slot, while no other slot runs a job. On Linux/QEMU hosts, that frees deleted blocks on the host SSD.
 - **Prune:** on boot, and when the disk passes 80–85% full, packmule prunes old Docker build cache and images. It keeps active buildx builders.
 
-### Resize or remove it
-
 Growing `cache_disk` resizes the volume and its ext4 filesystem on the next VM start. To apply it now, run `packmule down <pool>`, then `packmule scale <pool>=auto`.
 
 `packmule destroy` deletes the cache volumes of a pool. `packmule status` flags orphaned volumes and prints the removal command: `incus storage volume delete` or `limactl disk delete`.
@@ -80,6 +78,6 @@ Growing `cache_disk` resizes the volume and its ext4 filesystem on the next VM s
 ## Runner names, holds and updates
 
 - **Names:** runners register as `<host>-<pool>-<vm>-<slot>-<unix-time>`. packmule prunes offline runners that match this host and are older than 10m, so give each host a unique `host.name`.
-- **Holds:** a runner that exits within 90s without a job puts its slot on a 5m hold. Read the reason with `packmule logs VM SLOT`.
+- **Holds:** a runner that exits within 90s without a job puts its slot on a 5m hold. See `packmule logs VM SLOT`.
 - **Updates:** `version: latest` checks for runner updates daily.
 - **Broken VMs:** they recover automatically. See [Troubleshooting](troubleshooting.md).
