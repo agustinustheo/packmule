@@ -1,11 +1,11 @@
 ---
 title: packmule documentation
-range: v0.7.0-v0.7.1
+range: v0.7.0-v0.7.2
 ---
 
 # packmule documentation
 
-> Covers packmule **v0.7.0** through **v0.7.1** (this page describes v0.7.1).
+> Covers packmule **v0.7.0** through **v0.7.2** (this page describes v0.7.2).
 
 packmule turns spare Macs and Linux hosts into [Lima](https://lima-vm.io) VM pools:
 
