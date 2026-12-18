@@ -99,6 +99,9 @@ func TestRouteActionYAMLStructureAndNoRunInterpolation(t *testing.T) {
 	if doc.Outputs["runner"].Value == "" {
 		t.Fatal("missing runner output")
 	}
+	if doc.Outputs["run_attempt"].Value != "${{ steps.route.outputs.run_attempt }}" {
+		t.Fatalf("run_attempt output value = %q, want ${{ steps.route.outputs.run_attempt }}", doc.Outputs["run_attempt"].Value)
+	}
 	for _, step := range doc.Runs.Steps {
 		if strings.Contains(step.Run, "${{") {
 			t.Fatalf("step %q run script must not interpolate ${{ }} expressions: %s", step.ID, step.Run)
@@ -143,8 +146,15 @@ func TestRouteActionPoliciesAndSecurity(t *testing.T) {
 	if err := json.Unmarshal([]byte(outs["runner"]), &fbRunner); err != nil || fbRunner != "blacksmith-4vcpu-ubuntu-2404" {
 		t.Fatalf("blacksmith-only runner JSON = %q, err=%v", outs["runner"], err)
 	}
-	if outs["target"] != "fallback" || outs["policy"] != "blacksmith-only" {
+	if outs["target"] != "fallback" || outs["policy"] != "blacksmith-only" || outs["run_attempt"] != "1" {
 		t.Fatalf("unexpected outputs: %v", outs)
+	}
+	outsAttempt, stderr, err := runRouteAction(t, map[string]string{
+		"INPUT_POLICY":       "blacksmith-only",
+		"GITHUB_RUN_ATTEMPT": "3",
+	})
+	if err != nil || outsAttempt["run_attempt"] != "3" {
+		t.Fatalf("GITHUB_RUN_ATTEMPT=3: outs=%v err=%v stderr=%s", outsAttempt, err, stderr)
 	}
 
 	// 3) packmule-preferred: immediate fallback when full (must not wait for timeout).
@@ -267,7 +277,7 @@ func TestRouteActionPoliciesAndSecurity(t *testing.T) {
 	if err != nil {
 		t.Fatalf("packmule-preferred happy path failed: %v\nstderr:\n%s", err, stderr)
 	}
-	if outs["target"] != "packmule" || !strings.HasPrefix(outs["reservation_id"], "res_") {
+	if outs["target"] != "packmule" || !strings.HasPrefix(outs["reservation_id"], "res_") || outs["run_attempt"] != "1" {
 		t.Fatalf("unexpected happy path outputs: %v", outs)
 	}
 	var runnerLabels []string

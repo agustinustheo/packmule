@@ -72,6 +72,9 @@ outputs:
   reason:
     description: Short fallback reason when target is "fallback", empty when target is "packmule".
     value: ${{ steps.route.outputs.reason }}
+  run_attempt:
+    description: GitHub Actions run attempt that created this route. Compare against github.run_attempt in runs-on so "Re-run failed jobs" falls back instead of reusing an expired single-use reservation label (with packmule-only, omit the external fallback and use "Re-run all jobs").
+    value: ${{ steps.route.outputs.run_attempt }}
 
 runs:
   using: composite

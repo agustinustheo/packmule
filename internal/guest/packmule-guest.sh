@@ -9,6 +9,7 @@ lib=/var/lib/packmule
 dist=/opt/actions-runner-dist
 homes=/home
 systemd_dir=/run/systemd/system
+mounts_file=/proc/mounts
 
 die() {
   printf 'packmule-guest: %s\n' "$*" >&2
@@ -120,17 +121,91 @@ create_slot_user() {
   useradd --create-home --shell /bin/bash "$user"
 }
 
+mount_opts() {
+  awk -v m="$1" '$2 == m {opts=$4} END {print opts}' "$mounts_file" 2>/dev/null || true
+}
+
+tune_slot_mount() {
+  local home=$1 mopts
+  mountpoint -q "$home" 2>/dev/null || return 0
+  mopts=$(mount_opts "$home")
+  [[ ,$mopts, == *,noatime,* ]] && return 0
+  mount -o remount,bind,noatime "$home" 2>/dev/null || true
+}
+
+tune_cache_mount() {
+  local cache_mnt opts home
+  [[ -f $etc/cache_disk ]] || return 0
+  IFS= read -r cache_mnt < "$etc/cache_disk" || true
+  [[ -n $cache_mnt ]] && mountpoint -q "$cache_mnt" 2>/dev/null || return 0
+  opts=$(mount_opts "$cache_mnt")
+  if [[ ,$opts, != *,noatime,* || ,$opts, != *,commit=30,* ]]; then
+    mount -o remount,noatime,commit=30 "$cache_mnt" 2>/dev/null || true
+  fi
+  # noatime is a per-mount flag on Linux, so existing slot bind mounts also
+  # need remounting after an in-place upgrade or VM restart.
+  for home in "$homes"/runner[0-9]*; do
+    [[ -d $home ]] || continue
+    tune_slot_mount "$home"
+  done
+}
+
+any_slot_busy() {
+  local puser pargs
+  while read -r puser pargs; do
+    case $puser in
+      runner[0-9]*)
+        if [[ $pargs == *Runner.Worker* || $pargs == *Runner.Listener* ]]; then
+          return 0
+        fi
+        ;;
+    esac
+  done < <(ps -eo user:32=,args= 2>/dev/null || true)
+  return 1
+}
+
+trim_cache_disk() {
+  local cache_mnt now last=0
+  [[ -f $etc/cache_disk ]] || return 0
+  command -v fstrim >/dev/null 2>&1 || return 0
+  IFS= read -r cache_mnt < "$etc/cache_disk" || true
+  [[ -n $cache_mnt ]] && mountpoint -q "$cache_mnt" 2>/dev/null || return 0
+  any_slot_busy && return 0
+  install -d -m 700 "$lib/locks" || return 0
+  # Another slot may start a job after the check; SIGKILL bounds any overlap to 30s.
+  (
+    flock -n 8 || exit 0
+    any_slot_busy && exit 0
+    now=$(date +%s)
+    if [[ -f $lib/last-fstrim ]]; then
+      IFS= read -r last < "$lib/last-fstrim" || true
+      [[ $last =~ ^[0-9]+$ ]] || last=0
+    fi
+    (( now < last || now - last >= 3600 )) || exit 0
+    printf '%s\n' "$now" > "$lib/last-fstrim" || exit 0
+    if command -v timeout >/dev/null 2>&1; then
+      # ext4 FITRIM ignores SIGTERM and only checks fatal signals (SIGKILL)
+      # between block groups.
+      timeout -s KILL 30 fstrim "$cache_mnt" >/dev/null 2>&1 || true
+    else
+      fstrim "$cache_mnt" >/dev/null 2>&1 || true
+    fi
+  ) 8> "$lib/locks/fstrim" || true
+}
+
 ensure_slot_mount() {
   local user=$1 home=$homes/$1 cache_mnt
   [[ -f $etc/cache_disk ]] || return 0
   IFS= read -r cache_mnt < "$etc/cache_disk" || true
   [[ -n $cache_mnt ]] || return 0
   mountpoint -q "$cache_mnt" || die "cache disk $cache_mnt is not mounted"
+  tune_cache_mount
   install -d -m 755 "$cache_mnt/slots"
   install -d -m 750 -o "$user" -g "$user" "$cache_mnt/slots/$user" "$home"
   if ! mountpoint -q "$home"; then
     mount --bind "$cache_mnt/slots/$user" "$home"
   fi
+  tune_slot_mount "$home"
 }
 
 prune_cache_disk() {
@@ -310,6 +385,7 @@ cmd_slot_clean() {
     (umask 077 && printf '%s\n' "$token" > "$homes/$user/actions-runner/.packmule-clean" \
       && printf '%s token=%s\n' "$stamp" "$token" > "$lib/slot-$slot.clean")
   fi
+  trim_cache_disk || true
   printf 'cleaned\n'
 }
 
@@ -526,6 +602,8 @@ cmd_configure() {
   fi
   if [[ $kind_val == buildbox ]]; then
     ensure_builder_cgroup || cgroup_rc=$?
+  elif [[ $kind_val == runner ]]; then
+    tune_cache_mount
   fi
   if ((restart_ssh)); then
     systemctl restart ssh.service
