@@ -99,8 +99,8 @@ func TestRouteActionYAMLStructureAndNoRunInterpolation(t *testing.T) {
 	if doc.Outputs["runner"].Value == "" {
 		t.Fatal("missing runner output")
 	}
-	if doc.Outputs["run_attempt"].Value == "" {
-		t.Fatal("missing run_attempt output")
+	if doc.Outputs["run_attempt"].Value != "${{ steps.route.outputs.run_attempt }}" {
+		t.Fatalf("run_attempt output value = %q, want ${{ steps.route.outputs.run_attempt }}", doc.Outputs["run_attempt"].Value)
 	}
 	for _, step := range doc.Runs.Steps {
 		if strings.Contains(step.Run, "${{") {
@@ -277,7 +277,7 @@ func TestRouteActionPoliciesAndSecurity(t *testing.T) {
 	if err != nil {
 		t.Fatalf("packmule-preferred happy path failed: %v\nstderr:\n%s", err, stderr)
 	}
-	if outs["target"] != "packmule" || !strings.HasPrefix(outs["reservation_id"], "res_") {
+	if outs["target"] != "packmule" || !strings.HasPrefix(outs["reservation_id"], "res_") || outs["run_attempt"] != "1" {
 		t.Fatalf("unexpected happy path outputs: %v", outs)
 	}
 	var runnerLabels []string

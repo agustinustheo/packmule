@@ -397,8 +397,16 @@ func TestWipeUserWithCacheDisk(t *testing.T) {
 	os.WriteFile(filepath.Join(dir, "cache", "slots", "runner1", "actions-runner", "old"), []byte("stale\n"), 0o644)
 	os.WriteFile(filepath.Join(dir, "cache", "slots", "runner1", "stale.txt"), []byte("stale\n"), 0o644)
 
+	mountsFile := filepath.Join(dir, "mounts")
+	os.WriteFile(mountsFile, []byte("/dev/vdb "+filepath.Join(dir, "cache")+" ext4 rw,relatime 0 0\n"), 0o644)
+
 	s := GuestScript()
-	for old, dst := range map[string]string{"etc=/etc/packmule": "etc", "lib=/var/lib/packmule": "lib", "homes=/home": "home"} {
+	for old, dst := range map[string]string{
+		"etc=/etc/packmule":        "etc",
+		"lib=/var/lib/packmule":    "lib",
+		"homes=/home":              "home",
+		"mounts_file=/proc/mounts": "mounts",
+	} {
 		s = strings.ReplaceAll(s, old, strings.SplitN(old, "=", 2)[0]+"="+filepath.Join(dir, dst))
 	}
 	script := filepath.Join(dir, "packmule-guest")
@@ -442,15 +450,27 @@ mount() {
 chown() { :; }
 cp() { :; }
 user_access() { :; }
+ps() { :; }
 fstrim() { printf '%s\n' "$*" >> "$fstrim_log"; }
-timeout() { shift; "$@"; }
+timeout() {
+  printf 'timeout:%s\n' "$*" >> "$timeout_log"
+  while [[ $# -gt 0 ]]; do
+    case $1 in
+      -s|-k) shift 2 ;;
+      [0-9]*) shift; break ;;
+      *) shift ;;
+    esac
+  done
+  "$@"
+}
 flock() { return 0; }
 `
 	fstrimLog := filepath.Join(dir, "fstrim.log")
+	timeoutLog := filepath.Join(dir, "timeout.log")
 	run := func(cmd string) string {
 		t.Helper()
 		c := exec.Command("bash", "-c", stub+cmd, "_", script)
-		c.Env = append(os.Environ(), "cache_dir="+filepath.Join(dir, "cache"), "fstrim_log="+fstrimLog)
+		c.Env = append(os.Environ(), "cache_dir="+filepath.Join(dir, "cache"), "fstrim_log="+fstrimLog, "timeout_log="+timeoutLog)
 		out, err := c.CombinedOutput()
 		if err != nil {
 			t.Fatalf("%s: %v\n%s", cmd, err, out)
@@ -465,20 +485,65 @@ flock() { return 0; }
 	if !strings.Contains(out, "mount:-o remount,noatime,commit=30 "+filepath.Join(dir, "cache")) {
 		t.Fatalf("cache disk should be remounted with noatime,commit=30, got:\n%s", out)
 	}
-	// trim_cache_disk skips while a slot is busy, runs once when idle, and
-	// rate-limits repeat runs within an hour.
-	os.WriteFile(filepath.Join(dir, "etc", "slots"), []byte("2\n"), 0o644)
-	run("has_proc() { [[ $1 == runner2 && $2 == Runner.Worker ]]; }; trim_cache_disk")
-	if b, _ := os.ReadFile(fstrimLog); len(b) != 0 {
-		t.Fatalf("trim_cache_disk must skip while another slot is busy, got:\n%s", b)
+	if !strings.Contains(out, "mount:-o remount,bind,noatime "+filepath.Join(dir, "home", "runner1")) {
+		t.Fatalf("slot bind mount without noatime should be remounted with noatime, got:\n%s", out)
 	}
-	run("has_proc() { return 1; }; trim_cache_disk")
+	// Once both mounts already have adjacent noatime,commit=30 (and noatime on
+	// the bind mount), tune_cache_mount must not remount either one.
+	os.WriteFile(mountsFile, []byte(
+		"/dev/vdb "+filepath.Join(dir, "cache")+" ext4 rw,noatime,commit=30 0 0\n"+
+			"/dev/vdb "+filepath.Join(dir, "home", "runner1")+" ext4 rw,noatime,commit=30 0 0\n",
+	), 0o644)
+	if out := run(`mounted+=("$homes/runner1"); tune_cache_mount`); strings.Contains(out, "mount:") {
+		t.Fatalf("already-tuned cache and slot mounts must not be remounted, got:\n%s", out)
+	}
+	// An upgraded or restarted VM whose slot bind mount still has relatime must
+	// get remount,bind,noatime without remounting the already-tuned cache disk.
+	os.WriteFile(mountsFile, []byte(
+		"/dev/vdb "+filepath.Join(dir, "cache")+" ext4 rw,noatime,commit=30 0 0\n"+
+			"/dev/vdb "+filepath.Join(dir, "home", "runner1")+" ext4 rw,relatime,commit=30 0 0\n",
+	), 0o644)
+	if out := run(`mounted+=("$homes/runner1"); tune_cache_mount`); strings.Contains(out, "remount,noatime,commit=30") || !strings.Contains(out, "mount:-o remount,bind,noatime "+filepath.Join(dir, "home", "runner1")) {
+		t.Fatalf("expected only slot bind-mount remount, got:\n%s", out)
+	}
+	// cmd_configure invokes tune_cache_mount for runner pools, not buildbox pools.
+	inRunner, hRunner := ConfigureInput(Settings{Kind: "runner", Slots: 2})
+	if out := run(`mounted+=("$homes/runner1"); cmd_configure ` + hRunner + ` <<'EOF'` + "\n" + string(inRunner) + "EOF"); !strings.Contains(out, "mount:-o remount,bind,noatime "+filepath.Join(dir, "home", "runner1")) {
+		t.Fatalf("cmd_configure runner should tune cache mounts, got:\n%s", out)
+	}
+	inBox, hBox := ConfigureInput(Settings{Kind: "buildbox", Slots: 2})
+	if out := run(`systemd_dir=/nonexistent; mounted+=("$homes/runner1"); cmd_configure ` + hBox + ` <<'EOF'` + "\n" + string(inBox) + "EOF"); strings.Contains(out, "mount:") {
+		t.Fatalf("cmd_configure buildbox must not tune runner cache mounts, got:\n%s", out)
+	}
+	// trim_cache_disk skips while any slot has a Worker or Listener (including
+	// a draining slot above slot_count), runs with timeout -s KILL 30 when idle,
+	// and rate-limits repeat runs within an hour.
+	os.WriteFile(filepath.Join(dir, "etc", "slots"), []byte("1\n"), 0o644)
+	for _, busyLine := range []string{
+		"runner2 /home/runner2/actions-runner/bin/Runner.Worker",
+		"runner2 /home/runner2/actions-runner/bin/Runner.Listener",
+	} {
+		run(`ps() { printf '%s\n' '` + busyLine + `'; }; trim_cache_disk`)
+		if b, _ := os.ReadFile(fstrimLog); len(b) != 0 {
+			t.Fatalf("trim_cache_disk must skip while %q is running, got:\n%s", busyLine, b)
+		}
+	}
+	run("trim_cache_disk")
 	if b, _ := os.ReadFile(fstrimLog); strings.TrimSpace(string(b)) != filepath.Join(dir, "cache") {
 		t.Fatalf("trim_cache_disk should run fstrim when idle, got:\n%s", b)
 	}
-	run("has_proc() { return 1; }; trim_cache_disk")
+	if b, _ := os.ReadFile(timeoutLog); !strings.Contains(string(b), "timeout:-s KILL 30 fstrim "+filepath.Join(dir, "cache")) {
+		t.Fatalf("trim_cache_disk must bound fstrim with SIGKILL, got:\n%s", b)
+	}
+	run("trim_cache_disk")
 	if b, _ := os.ReadFile(fstrimLog); len(strings.Split(strings.TrimSpace(string(b)), "\n")) != 1 {
 		t.Fatalf("trim_cache_disk must rate-limit within an hour, got:\n%s", b)
+	}
+	// Backward clock jump (last-fstrim in the future) must not suppress trimming.
+	os.WriteFile(filepath.Join(dir, "lib", "last-fstrim"), []byte("9999999999\n"), 0o600)
+	run("trim_cache_disk")
+	if b, _ := os.ReadFile(fstrimLog); len(strings.Split(strings.TrimSpace(string(b)), "\n")) != 2 {
+		t.Fatalf("trim_cache_disk should recover after backward clock jump, got:\n%s", b)
 	}
 	for _, kept := range []string{"_work/repo", "pnpm-store/pkg"} {
 		if _, err := os.Stat(filepath.Join(dir, "cache", "slots", "runner1", kept)); err != nil {
@@ -489,6 +554,23 @@ flock() { return 0; }
 		if _, err := os.Stat(filepath.Join(dir, "cache", "slots", "runner1", wiped)); !os.IsNotExist(err) {
 			t.Errorf("stale file %s from previous VM was not wiped", wiped)
 		}
+	}
+	// A failing trim inside cmd_slot_clean must not fail the clean or skip writing the stamp.
+	os.MkdirAll(filepath.Join(dir, "dist"), 0o755)
+	os.WriteFile(filepath.Join(dir, "dist", "version"), []byte("2.330.0\n"), 0o600)
+	os.WriteFile(filepath.Join(dir, "dist", "runner.tar.gz"), nil, 0o600)
+	cleanOut := run(`dist=` + filepath.Join(dir, "dist") + `
+lock_slot() { :; }
+has_proc() { return 1; }
+pkill() { :; }
+prepare_slot() { mkdir -p "$homes/$1/actions-runner"; }
+trim_cache_disk() { printf 'trimmed\n'; return 1; }
+cmd_slot_clean 1`)
+	if cleanOut != "trimmed\ncleaned\n" {
+		t.Fatalf("cmd_slot_clean with failing trim_cache_disk = %q, want trimmed+cleaned", cleanOut)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "lib", "slot-1.clean")); err != nil {
+		t.Fatalf("cmd_slot_clean must still write slot-1.clean when trim fails: %v", err)
 	}
 
 	// Without keep_cache, wiping a bind-mounted home removes its contents without removing the mountpoint.

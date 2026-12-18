@@ -8,8 +8,8 @@ User-visible changes in each packmule release, newest first.
 
 ## Unreleased (main)
 
-- **Tune `cache_disk` mounts and trim freed blocks when idle.** `packmule-guest` now remounts attached runner cache disks in place with `noatime,commit=30` to cut metadata writes without rebuilding base images. It also runs a bounded `fstrim` at most once per hour after cleaning a slot while no other slot runs a job.
-- **Emit `run_attempt` from `route/action.yml` to prevent stuck re-runs.** The routing action now outputs `run_attempt` (`GITHUB_RUN_ATTEMPT`). Downstream jobs can compare `github.run_attempt == needs.route.outputs.run_attempt` in `runs-on` so **Re-run failed jobs** falls back right away instead of waiting on a closed `packmule-res-*` label.
+- **Tune `cache_disk` mounts and trim freed blocks when idle.** `packmule-guest` now remounts attached runner cache disks with `noatime,commit=30` and slot bind mounts with `noatime` in place without rebuilding base images. On coordinated pools, it also runs a 30-second bounded `fstrim` at most once an hour after cleaning a slot while no other slot runs a job.
+- **Emit `run_attempt` from `route/action.yml` to prevent stuck re-runs.** The routing action now outputs `run_attempt` (`GITHUB_RUN_ATTEMPT`). Workflows using `packmule-preferred` can compare `github.run_attempt == needs.route.outputs.run_attempt` in `runs-on` so **Re-run failed jobs** falls back right away instead of waiting on a closed `packmule-res-*` label.
 
 ## v0.7.1
 
