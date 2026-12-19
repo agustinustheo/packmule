@@ -531,8 +531,8 @@ func sshArgs(t Target, known string) []string {
 	}
 }
 
-func muxDirCandidates() []string {
-	var candidates []string
+func privateMuxDir() string {
+	candidates := []string{}
 	if rt := os.Getenv("XDG_RUNTIME_DIR"); rt != "" {
 		candidates = append(candidates, filepath.Join(rt, "pm-ssh"))
 	}
@@ -542,13 +542,9 @@ func muxDirCandidates() []string {
 	if home, err := os.UserHomeDir(); err == nil && home != "" {
 		candidates = append(candidates, filepath.Join(home, ".packmule", "ssh"))
 	}
-	return candidates
-}
-
-func privateMuxDir() string {
 	uid := uint32(os.Getuid())
-	for _, dir := range muxDirCandidates() {
-		if len(dir) > 72 {
+	for _, dir := range candidates {
+		if len(dir) > 76 {
 			continue
 		}
 		if err := os.MkdirAll(dir, 0o700); err != nil {
@@ -566,43 +562,6 @@ func privateMuxDir() string {
 	return ""
 }
 
-func muxKeyPrefix(hostKey string) string {
-	return sha(strings.TrimSpace(hostKey))[:8]
-}
-
-// ClosePoolMux asks any persistent local SSH ControlMaster for a pool's host
-// key to exit and removes leftover socket files so restarting a VM never leaves
-// the next `packmule run` waiting on a stale mux socket.
-func ClosePoolMux(hostKey string) {
-	if strings.TrimSpace(hostKey) == "" {
-		return
-	}
-	uid := uint32(os.Getuid())
-	for _, dir := range muxDirCandidates() {
-		info, err := os.Lstat(dir)
-		if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 || info.Mode().Perm() != 0o700 {
-			continue
-		}
-		if st, ok := info.Sys().(*syscall.Stat_t); !ok || st.Uid != uid {
-			continue
-		}
-		closePoolMuxIn("ssh", dir, hostKey)
-	}
-}
-
-func closePoolMuxIn(sshBin, dir, hostKey string) {
-	matches, err := filepath.Glob(filepath.Join(dir, muxKeyPrefix(hostKey)+"-*.s"))
-	if err != nil {
-		return
-	}
-	for _, sock := range matches {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		_ = exec.CommandContext(ctx, sshBin, "-F", "/dev/null", "-o", "ControlPath="+sock, "-O", "exit", "_").Run()
-		cancel()
-		_ = os.Remove(sock)
-	}
-}
-
 func sshWithMux(o Options, t Target, known string) (base []string, cleanup func()) {
 	base = sshArgs(t, known)
 	if o.SSH == "ssh" {
@@ -610,7 +569,7 @@ func sshWithMux(o Options, t Target, known string) (base []string, cleanup func(
 		// owned by this user (eliminates TCP+KEX+auth handshake without exposing
 		// predictable paths in shared /tmp). Keep path under macOS's 104B limit.
 		if dir := privateMuxDir(); dir != "" {
-			ctlPath := filepath.Join(dir, muxKeyPrefix(t.HostKey)+"-"+sha(fmt.Sprintf("%s@%s:%d|%s", t.User, t.Host, t.Port, t.Key))[:12]+".s")
+			ctlPath := filepath.Join(dir, sha(fmt.Sprintf("%s@%s:%d|%s|%s", t.User, t.Host, t.Port, t.Key, t.HostKey))[:12]+".s")
 			if len(ctlPath) < 100 {
 				base = append(base, "-o", "ControlMaster=auto", "-o", "ControlPath="+ctlPath, "-o", "ControlPersist=120")
 				return base[:len(base):len(base)], func() {}

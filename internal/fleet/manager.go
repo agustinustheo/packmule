@@ -25,7 +25,6 @@ import (
 	"github.com/agustinustheo/packmule/internal/github"
 	"github.com/agustinustheo/packmule/internal/guest"
 	"github.com/agustinustheo/packmule/internal/hostload"
-	"github.com/agustinustheo/packmule/internal/remoterun"
 	"github.com/agustinustheo/packmule/internal/state"
 	"github.com/agustinustheo/packmule/internal/vm"
 	"github.com/agustinustheo/packmule/internal/vmspec"
@@ -702,7 +701,6 @@ func (m *Manager) bootFailed(ctx context.Context, name string, be *vm.BootError)
 		m.Log.Printf("%s: cannot stop it: %v", name, err)
 		return
 	}
-	m.closeBuildboxMux(name)
 	if _, _, pooled := vmspec.ParseVMName(name); !pooled {
 		return
 	}
@@ -722,7 +720,6 @@ func (m *Manager) bootFailed(ctx context.Context, name string, be *vm.BootError)
 	if err := m.VM.Delete(ctx, name); err != nil {
 		m.Log.Printf("%s: cannot delete it: %v", name, err)
 	}
-	m.closeBuildboxMux(name)
 }
 
 func (m *Manager) saveLogs(ctx context.Context, name string) {
@@ -1352,7 +1349,6 @@ func (m *Manager) apply(ctx context.Context, pool *config.Pool, plan Plan, views
 				return err
 			}
 			m.Log.Printf("%s: stopping", name)
-			defer m.closeBuildboxMux(name)
 			if v.Status == vm.StatusBroken {
 				m.mu.Lock()
 				m.vmStateLocked(name).brokenStopped = true
@@ -1389,7 +1385,6 @@ func (m *Manager) apply(ctx context.Context, pool *config.Pool, plan Plan, views
 					return err
 				}
 			}
-			m.closeBuildboxMux(name)
 			m.mu.Lock()
 			delete(m.portClosedAt, name)
 			m.mu.Unlock()
@@ -1590,27 +1585,7 @@ func (m *Manager) RemoveVM(ctx context.Context, name string, insts []vm.Instance
 	return m.deleteVM(ctx, name, vmStatus, hasCacheDisk && responsive)
 }
 
-func (m *Manager) closeBuildboxMux(name string) {
-	if m.Cfg == nil || m.Store == nil {
-		return
-	}
-	poolName, _, ok := vmspec.ParseVMName(name)
-	if !ok {
-		return
-	}
-	pool, ok := m.Cfg.Pool(poolName)
-	if !ok || pool.Kind != config.KindBuildbox {
-		return
-	}
-	pub, err := os.ReadFile(m.Store.Path("keys", "host-"+poolName+".pub"))
-	if err != nil {
-		return
-	}
-	remoterun.ClosePoolMux(string(pub))
-}
-
 func (m *Manager) deleteVM(ctx context.Context, name, status string, graceful bool) error {
-	defer m.closeBuildboxMux(name)
 	if graceful && status == vm.StatusRunning {
 		if err := m.VM.Stop(ctx, name); err != nil {
 			m.Log.Printf("%s: graceful stop before delete failed (%v); deleting with --force", name, err)
