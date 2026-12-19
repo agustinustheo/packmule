@@ -1104,4 +1104,137 @@ exit 0
 	if strings.Contains(string(logged), "git-receive-pack") {
 		t.Fatalf("git push should have been skipped after HAVE:\n%s", logged)
 	}
+	if !strings.Contains(string(logged), "--refs64") {
+		t.Fatalf("run after HAVE should pass --refs64:\n%s", logged)
+	}
+}
+
+func TestRunCheckDoesNotLeakRefsOnOtherTargets(t *testing.T) {
+	if _, err := exec.LookPath("flock"); err != nil {
+		t.Skip("flock is not installed")
+	}
+	if _, err := exec.LookPath("setsid"); err != nil {
+		t.Skip("setsid is not installed")
+	}
+	dir := t.TempDir()
+	workerPath := filepath.Join(dir, "packmule-worker")
+	etcDir := filepath.Join(dir, "etc")
+	os.MkdirAll(etcDir, 0o755)
+	write(t, filepath.Join(etcDir, "slots"), "1\n")
+	write(t, workerPath, strings.ReplaceAll(guest.WorkerScript(), "/etc/packmule", etcDir))
+	os.Chmod(workerPath, 0o755)
+
+	sshPath := filepath.Join(dir, "ssh")
+	write(t, sshPath, `#!/bin/bash
+port=
+while [ $# -gt 0 ]; do
+  case $1 in
+    -p) port=$2; shift 2 ;;
+    -O) exit 0 ;;
+    -F|-i|-o) shift 2 ;;
+    -*) shift ;;
+    *) break ;;
+  esac
+done
+shift
+export HOME="$FAKE_ROOT/$port"
+mkdir -p "$HOME"
+cmd="$*"
+cmd=${cmd//\/usr\/local\/bin\/packmule-worker/$FAKE_WORKER}
+case $cmd in
+  git-receive-pack*)
+    eval "set -- $cmd"
+    repo=${2/#\~/$HOME}
+    exec git receive-pack "$repo" ;;
+esac
+exec bash -c "$cmd"
+`)
+	os.Chmod(sshPath, 0o755)
+	t.Setenv("FAKE_ROOT", filepath.Join(dir, "boxes"))
+	t.Setenv("FAKE_WORKER", workerPath)
+	repo := newRepo(t)
+
+	t1 := Target{Name: "box-1", Host: "box", Port: 1, User: "builder", Key: "/dev/null", HostKey: "ssh-ed25519 AAAA1"}
+	t2 := Target{Name: "box-2", Host: "box", Port: 2, User: "builder", Key: "/dev/null", HostKey: "ssh-ed25519 AAAA2"}
+	// Seed both boxes so both report HAVE on check.
+	for _, tgt := range []Target{t1, t2} {
+		code, _, errOut, err := runWith(t, sshPath, repo, func(o *Options) { o.Targets = []Target{tgt} }, "true")
+		if err != nil || code != 0 {
+			t.Fatalf("seed %s failed: %d %v\n%s", tgt.Name, code, err, errOut)
+		}
+	}
+	// Run with both targets; probeTargets checks both, box-1 executes the job.
+	code, _, errOut, err := runWith(t, sshPath, repo, func(o *Options) { o.Targets = []Target{t1, t2} }, "true")
+	if err != nil || code != 0 {
+		t.Fatalf("multi-target HAVE run failed: %d %v\n%s", code, err, errOut)
+	}
+	for _, port := range []string{"1", "2"} {
+		matches, _ := filepath.Glob(filepath.Join(dir, "boxes", port, "packmule", "mirrors", "*.git"))
+		if len(matches) != 1 {
+			t.Fatalf("box %s mirrors = %v, want 1", port, matches)
+		}
+		refs, err := gitOut(context.Background(), matches[0], nil, "for-each-ref", "--format=%(refname)", "refs/heads/")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if refs != "" {
+			t.Fatalf("box %s leaked job refs: %q", port, refs)
+		}
+	}
+}
+
+func TestRunNvmrcSemverSubdirAndCorepack(t *testing.T) {
+	sshPath := setupFakeBox(t)
+	boxHome := os.Getenv("FAKE_HOME")
+	nvmLog := filepath.Join(t.TempDir(), "nvm.log")
+	cpLog := filepath.Join(t.TempDir(), "corepack.log")
+
+	// Install fake nvm with v20.9.0 and v20.18.1 (C sort puts v20.9.0 > v20.18.1!).
+	nvmDir := filepath.Join(boxHome, ".nvm")
+	os.MkdirAll(nvmDir, 0o755)
+	write(t, filepath.Join(nvmDir, "nvm.sh"), "nvm() { printf '%s\\n' \"$*\" >> "+nvmLog+"; }\n")
+	for _, v := range []string{"v20.9.0", "v20.18.1"} {
+		binDir := filepath.Join(nvmDir, "versions", "node", v, "bin")
+		os.MkdirAll(binDir, 0o755)
+		write(t, filepath.Join(binDir, "node"), "#!/bin/sh\necho "+v+"\n")
+		os.Chmod(filepath.Join(binDir, "node"), 0o755)
+		write(t, filepath.Join(binDir, "corepack"), "#!/bin/sh\necho "+v+" \"$*\" >> "+cpLog+"\n")
+		os.Chmod(filepath.Join(binDir, "corepack"), 0o755)
+	}
+
+	repo := newRepo(t)
+	write(t, filepath.Join(repo, ".nvmrc"), "20\n")
+	write(t, filepath.Join(repo, "sub", ".nvmrc"), "20.9.0\n")
+	write(t, filepath.Join(repo, "package.json"), `{"name":"x"}`+"\n")
+	write(t, filepath.Join(repo, "pnpm-lock.yaml"), "lockfileVersion: '9.0'\n")
+	git(t, repo, "add", ".")
+	git(t, repo, "commit", "-m", "nvmrc")
+
+	// 1. Root `.nvmrc` = "20" must pick v20.18.1 (highest semver) and run corepack enable on setup without sourcing nvm.sh.
+	code, out, errOut, err := runWith(t, sshPath, repo, func(o *Options) { o.NoSetup = false }, "node")
+	if err != nil || code != 0 || strings.TrimSpace(out) != "v20.18.1" {
+		t.Fatalf("root nvmrc=20: code=%d out=%q err=%v\n%s", code, out, err, errOut)
+	}
+	if b, _ := os.ReadFile(nvmLog); len(b) != 0 {
+		t.Fatalf("fast path should not invoke nvm.sh, got %q", string(b))
+	}
+	if b, _ := os.ReadFile(cpLog); !strings.Contains(string(b), "v20.18.1 enable") {
+		t.Fatalf("setup must still run corepack enable, got %q", string(b))
+	}
+
+	// 2. Running in `sub/` must pick sub/.nvmrc (20.9.0) via upward search.
+	code, out, errOut, err = runWith(t, sshPath, filepath.Join(repo, "sub"), func(o *Options) { o.NoSetup = true }, "node")
+	if err != nil || code != 0 || strings.TrimSpace(out) != "v20.9.0" {
+		t.Fatalf("subdir nvmrc=20.9.0: code=%d out=%q err=%v\n%s", code, out, err, errOut)
+	}
+
+	// 3. Alias like "lts/*" must fall back to nvm.sh.
+	write(t, filepath.Join(repo, ".nvmrc"), "lts/*\n")
+	code, _, errOut, err = runWith(t, sshPath, repo, func(o *Options) { o.NoSetup = true }, "true")
+	if err != nil || code != 0 {
+		t.Fatalf("alias nvmrc fallback failed: code=%d err=%v\n%s", code, err, errOut)
+	}
+	if b, _ := os.ReadFile(nvmLog); !strings.Contains(string(b), "use --silent") {
+		t.Fatalf("alias nvmrc should fall back to nvm.sh, got %q", string(b))
+	}
 }

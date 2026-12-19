@@ -33,6 +33,43 @@ func parseTop(out string) (float64, error) {
 	return user + sys, nil
 }
 
+// parseIOStatCPU parses the final 1-second sample row of `iostat -C -n 0 -c 2 -w 1`
+// on macOS, returning host-wide user + sys CPU percentage.
+func parseIOStatCPU(out string) (float64, error) {
+	usIdx, syIdx := -1, -1
+	var pct float64
+	rows := 0
+	for _, line := range strings.Split(out, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 2 {
+			continue
+		}
+		if usIdx < 0 {
+			for i, f := range fields {
+				if f == "us" {
+					usIdx = i
+				} else if f == "sy" {
+					syIdx = i
+				}
+			}
+			continue
+		}
+		if len(fields) <= max(usIdx, syIdx) {
+			continue
+		}
+		u, err1 := strconv.ParseFloat(fields[usIdx], 64)
+		s, err2 := strconv.ParseFloat(fields[syIdx], 64)
+		if err1 == nil && err2 == nil {
+			pct = min(100, max(0, u+s))
+			rows++
+		}
+	}
+	if rows < 2 {
+		return 0, fmt.Errorf("iostat printed fewer than 2 CPU samples")
+	}
+	return pct, nil
+}
+
 func parseVMStat(out string) (int64, error) {
 	ps := int64(16384)
 	if i := strings.Index(out, "page size of "); i >= 0 {

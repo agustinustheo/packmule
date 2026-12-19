@@ -85,15 +85,25 @@ func (m *Manager) HeartbeatWait(ctx context.Context, wait time.Duration) bool {
 	return m.heartbeatTick(ctx, wait)
 }
 
+// MemoryGateFlipped checks whether host memory has crossed the admission gate
+// since the last Pass, without running a full CPU sample or VM probe.
+func (m *Manager) MemoryGateFlipped(ctx context.Context) bool {
+	m.init()
+	ms, ok := m.Sampler.(hostload.MemorySampler)
+	if !ok {
+		return false
+	}
+	load, err := ms.SampleMemory(ctx)
+	return err == nil && m.memoryGateFlipped(load, m.Now())
+}
+
 func (m *Manager) heartbeatTick(ctx context.Context, wait time.Duration) bool {
 	m.init()
 	if !m.HasCoordinatedPools() {
 		return false
 	}
-	if ms, ok := m.Sampler.(hostload.MemorySampler); ok {
-		if load, err := ms.SampleMemory(ctx); err == nil && m.memoryGateFlipped(load, m.Now()) {
-			return true
-		}
+	if m.MemoryGateFlipped(ctx) {
+		return true
 	}
 	m.mu.Lock()
 	if len(m.lastReports) == 0 {

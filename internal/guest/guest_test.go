@@ -769,3 +769,145 @@ pkill() { printf '%s\n' "$*" >> "$killed_file"; }
 		t.Fatalf("slot-warm-stop with a bad slot: %v\n%s", err, out)
 	}
 }
+
+func TestConfigureCacheDiskWithoutSlotHomes(t *testing.T) {
+	dir := t.TempDir()
+	for _, d := range []string{"etc", "lib", "dist", "home", "mnt/cache"} {
+		os.MkdirAll(filepath.Join(dir, d), 0o755)
+	}
+	os.WriteFile(filepath.Join(dir, "etc", "cache_disk"), []byte(filepath.Join(dir, "mnt", "cache")+"\n"), 0o600)
+	s := GuestScript()
+	for old, dst := range map[string]string{
+		"etc=/etc/packmule":             "etc",
+		"lib=/var/lib/packmule":         "lib",
+		"dist=/opt/actions-runner-dist": "dist",
+		"homes=/home":                   "home",
+		"systemd_dir=/run/systemd/system": "no-systemd",
+	} {
+		s = strings.ReplaceAll(s, old, strings.SplitN(old, "=", 2)[0]+"="+filepath.Join(dir, dst))
+	}
+	script := filepath.Join(dir, "packmule-guest")
+	os.WriteFile(script, []byte(s), 0o700)
+	in, hash := ConfigureInput(Settings{Kind: "runner", Slots: 2})
+	c := exec.Command("bash", "-c", `eval "$(sed '/^case \${1:-} in/,$d' "$1")"
+mountpoint() { return 0; }
+mount_opts() { printf 'rw,noatime,commit=30\n'; }
+cmd_configure "$2"
+`, "_", script, hash)
+	c.Stdin = bytes.NewReader(in)
+	if out, err := c.CombinedOutput(); err != nil || !strings.Contains(string(out), "configured") {
+		t.Fatalf("configure with cache_disk and no runner homes failed: %v\n%s", err, out)
+	}
+}
+
+func TestCopyUnpackedRunnerConcurrent(t *testing.T) {
+	if _, err := exec.LookPath("flock"); err != nil {
+		t.Skip("flock is not installed")
+	}
+	dir := t.TempDir()
+	for _, d := range []string{"etc", "lib", "dist", "src"} {
+		os.MkdirAll(filepath.Join(dir, d), 0o755)
+	}
+	for i := 0; i < 40; i++ {
+		name := filepath.Join(dir, "src", "file-"+strings.Repeat("x", 4)+string(rune('a'+i%26))+string(rune('0'+i/26)))
+		os.WriteFile(name, []byte("payload\n"), 0o644)
+	}
+	if out, err := exec.Command("tar", "-czf", filepath.Join(dir, "dist", "runner.tar.gz"), "-C", filepath.Join(dir, "src"), ".").CombinedOutput(); err != nil {
+		t.Fatalf("tar: %v\n%s", err, out)
+	}
+	os.WriteFile(filepath.Join(dir, "dist", "version"), []byte("2.330.0\n"), 0o644)
+	s := GuestScript()
+	for old, dst := range map[string]string{
+		"etc=/etc/packmule":             "etc",
+		"lib=/var/lib/packmule":         "lib",
+		"dist=/opt/actions-runner-dist": "dist",
+		"homes=/home":                   "home",
+	} {
+		s = strings.ReplaceAll(s, old, strings.SplitN(old, "=", 2)[0]+"="+filepath.Join(dir, dst))
+	}
+	script := filepath.Join(dir, "packmule-guest")
+	os.WriteFile(script, []byte(s), 0o700)
+
+	const workers = 4
+	errs := make(chan error, workers)
+	for i := 0; i < workers; i++ {
+		dst := filepath.Join(dir, "dst-"+string(rune('1'+i)))
+		os.MkdirAll(dst, 0o755)
+		go func(dst string) {
+			c := exec.Command("bash", "-c", `eval "$(sed '/^case \${1:-} in/,$d' "$1")"
+chown() { :; }
+copy_unpacked_runner runner1 "$2"
+`, "_", script, dst)
+			if out, err := c.CombinedOutput(); err != nil {
+				errs <- os.ErrInvalid
+				t.Errorf("worker %s failed: %v\n%s", dst, err, out)
+				return
+			}
+			entries, err := os.ReadDir(dst)
+			if err != nil || len(entries) != 40 {
+				errs <- os.ErrInvalid
+				t.Errorf("worker %s got %d files, want 40 (err=%v)", dst, len(entries), err)
+				return
+			}
+			errs <- nil
+		}(dst)
+	}
+	for i := 0; i < workers; i++ {
+		if err := <-errs; err != nil {
+			t.FailNow()
+		}
+	}
+}
+
+func TestSlotWarmScopeFallback(t *testing.T) {
+	dir := t.TempDir()
+	for _, d := range []string{"etc", "lib", "dist", "home/runner1/pnpm-store", "systemd", "bin", "src"} {
+		os.MkdirAll(filepath.Join(dir, d), 0o755)
+	}
+	os.WriteFile(filepath.Join(dir, "etc", "kind"), []byte("runner\n"), 0o600)
+	os.WriteFile(filepath.Join(dir, "etc", "slots"), []byte("1\n"), 0o600)
+	os.WriteFile(filepath.Join(dir, "etc", "keep_cache"), nil, 0o600)
+	os.WriteFile(filepath.Join(dir, "dist", "runner.tar.gz"), nil, 0o600)
+	// Fake systemd-run that fails before starting the warm command (like non-root polkit).
+	os.WriteFile(filepath.Join(dir, "bin", "systemd-run"), []byte("#!/bin/sh\necho 'Failed to start transient scope unit: Interactive authentication required' >&2\nexit 1\n"), 0o755)
+	os.WriteFile(filepath.Join(dir, "bin", "systemctl"), []byte("#!/bin/sh\nexit 0\n"), 0o755)
+	s := GuestScript()
+	for old, dst := range map[string]string{
+		"etc=/etc/packmule":             "etc",
+		"lib=/var/lib/packmule":         "lib",
+		"dist=/opt/actions-runner-dist": "dist",
+		"homes=/home":                   "home",
+		"systemd_dir=/run/systemd/system": "systemd",
+	} {
+		s = strings.ReplaceAll(s, old, strings.SplitN(old, "=", 2)[0]+"="+filepath.Join(dir, dst))
+	}
+	script := filepath.Join(dir, "packmule-guest")
+	os.WriteFile(script, []byte(s), 0o700)
+
+	runs := filepath.Join(dir, "runs")
+	os.WriteFile(filepath.Join(dir, "src", "warm.sh"), []byte("#!/bin/bash\necho ran >> "+runs+"\n"), 0o755)
+	tarBytes, err := exec.Command("tar", "-cf", "-", "-C", filepath.Join(dir, "src"), "warm.sh").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := exec.Command("bash", "-c", `eval "$(sed '/^case \${1:-} in/,$d' "$1")"
+lock_slot() { :; }
+has_proc() { return 1; }
+pkill() { :; }
+chown() { :; }
+flock() { :; }
+runuser() { shift 2; [[ $1 == -- ]] && shift; "$@"; }
+wipe_user() { mkdir -p "$homes/$1"; }
+install() { local args=(); while [[ $# -gt 0 ]]; do case $1 in -d) shift ;; -m|-o|-g) shift 2 ;; *) args+=("$1"); shift ;; esac; done; mkdir -p "${args[@]}"; }
+prepare_slot() { mkdir -p "$homes/$1/actions-runner"; }
+cmd_slot_warm 1 0123456789abcdef 0
+`, "_", script)
+	c.Env = append(os.Environ(), "PATH="+filepath.Join(dir, "bin")+":"+os.Getenv("PATH"))
+	c.Stdin = bytes.NewReader(tarBytes)
+	if out, err := c.CombinedOutput(); err != nil || !strings.Contains(string(out), "warmed") {
+		t.Fatalf("slot-warm should fall back when systemd-run fails: %v\n%s", err, out)
+	}
+	if b, _ := os.ReadFile(runs); string(b) != "ran\n" {
+		t.Fatalf("warm script ran %q, want once", string(b))
+	}
+}

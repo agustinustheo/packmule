@@ -363,7 +363,7 @@ func Load(path string) (*Config, error) {
 
 // Parse reads a config from YAML, fills in defaults and checks it.
 func Parse(data []byte) (*Config, error) {
-	cfg := defaultConfig()
+	var cfg Config
 	dec := yaml.NewDecoder(strings.NewReader(string(data)))
 	dec.KnownFields(true)
 	if err := dec.Decode(&cfg); err != nil && !errors.Is(err, io.EOF) {
@@ -384,40 +384,6 @@ func GuestArch() string {
 	return "x64"
 }
 
-func defaultConfig() Config {
-	local := true
-	return Config{
-		Host: Host{
-			Backend:       BackendLima,
-			ReserveMemory: 2 * GiB,
-			MaxCPUPercent: 75,
-			Interval:      Duration(15 * time.Second),
-		},
-		Lima: Lima{
-			Limactl:      "limactl",
-			Template:     "ubuntu-24.04",
-			StartTimeout: Duration(30 * time.Minute),
-		},
-		Incus: Incus{
-			Project:      "default",
-			Image:        "ubuntu-24.04",
-			StartTimeout: Duration(30 * time.Minute),
-		},
-		GitHub: GitHub{
-			APIURL:   "https://api.github.com",
-			TokenEnv: "GITHUB_TOKEN",
-		},
-		Coordinator: Coordinator{
-			TokenEnv: "PACKMULE_COORDINATOR_AGENT_TOKEN",
-		},
-		Remote: Remote{
-			Local:    &local,
-			Fallback: "fail",
-			Timeout:  Duration(10 * time.Minute),
-		},
-	}
-}
-
 func (c *Config) applyDefaults() {
 	if c.Host.Name == "" {
 		h, _ := os.Hostname()
@@ -430,22 +396,45 @@ func (c *Config) applyDefaults() {
 		}
 		c.Host.Name = h
 	}
+	defStr(&c.Host.Backend, BackendLima)
+	if c.Host.ReserveMemory == 0 {
+		c.Host.ReserveMemory = 2 * GiB
+	}
+	if c.Host.MaxCPUPercent == 0 {
+		c.Host.MaxCPUPercent = 75
+	}
+	if c.Host.Interval == 0 {
+		c.Host.Interval = Duration(15 * time.Second)
+	}
 	if c.Host.StateDir == "" {
 		c.Host.StateDir = filepath.Join(xdgHome("XDG_STATE_HOME", ".local", "state"), "packmule")
 	}
 	c.Host.StateDir = ExpandHome(c.Host.StateDir)
+	defStr(&c.Lima.Limactl, "limactl")
+	defStr(&c.Lima.Template, "ubuntu-24.04")
 	if len(c.Lima.DNS) == 0 {
 		c.Lima.DNS = []string{"1.1.1.1", "8.8.8.8"}
 	}
+	if c.Lima.StartTimeout == 0 {
+		c.Lima.StartTimeout = Duration(30 * time.Minute)
+	}
+	defStr(&c.Incus.Project, "default")
+	defStr(&c.Incus.Image, "ubuntu-24.04")
 	if len(c.Incus.DNS) == 0 {
 		c.Incus.DNS = []string{"1.1.1.1", "8.8.8.8"}
 	}
+	if c.Incus.StartTimeout == 0 {
+		c.Incus.StartTimeout = Duration(30 * time.Minute)
+	}
 	c.Incus.Socket = ExpandHome(c.Incus.Socket)
+	defStr(&c.GitHub.APIURL, "https://api.github.com")
 	c.GitHub.APIURL = strings.TrimRight(c.GitHub.APIURL, "/")
+	defStr(&c.GitHub.TokenEnv, "GITHUB_TOKEN")
 	if len(c.GitHub.TokenCommand) == 0 {
 		c.GitHub.TokenCommand = []string{"gh", "auth", "token"}
 	}
 	c.Coordinator.URL = strings.TrimRight(strings.TrimSpace(c.Coordinator.URL), "/")
+	defStr(&c.Coordinator.TokenEnv, "PACKMULE_COORDINATOR_AGENT_TOKEN")
 
 	defTmpl := c.Lima.Template
 	if c.IsIncus() {
@@ -480,6 +469,14 @@ func (c *Config) applyDefaults() {
 			defStr(&p.Buildbox.Listen, "127.0.0.1")
 			defInt(&p.Buildbox.Port, 2222)
 		}
+	}
+	if c.Remote.Local == nil {
+		t := true
+		c.Remote.Local = &t
+	}
+	defStr(&c.Remote.Fallback, "fail")
+	if c.Remote.Timeout == 0 {
+		c.Remote.Timeout = Duration(10 * time.Minute)
 	}
 	for i := range c.Remote.Targets {
 		t := &c.Remote.Targets[i]

@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/agustinustheo/packmule/internal/vm"
+	"golang.org/x/term"
 )
 
 func stripLeadingSudo(args []string) []string {
@@ -28,10 +29,7 @@ func (d *Driver) incusBin() string {
 }
 
 func (d *Driver) execCmd(ctx context.Context, name string, interactive bool, args []string) *exec.Cmd {
-	cli := []string{"exec"}
-	if proj := d.project(); proj != "" && proj != "default" {
-		cli = append(cli, "--project", proj)
-	}
+	cli := []string{"exec", "--project", d.project()}
 	if interactive {
 		cli = append(cli, "--mode=auto")
 	} else {
@@ -39,13 +37,13 @@ func (d *Driver) execCmd(ctx context.Context, name string, interactive bool, arg
 	}
 	cli = append(cli, "--cwd", "/", "--env", "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "--env", "HOME=/root")
 	if interactive {
-		term := os.Getenv("TERM")
-		if term == "" {
-			term = "xterm-256color"
+		termEnv := os.Getenv("TERM")
+		if termEnv == "" {
+			termEnv = "xterm-256color"
 		}
-		cli = append(cli, "--env", "TERM="+term)
+		cli = append(cli, "--env", "TERM="+termEnv)
 	}
-	cli = append(cli, name, "--")
+	cli = append(cli, "local:"+name, "--")
 	cli = append(cli, args...)
 	c := exec.CommandContext(ctx, d.incusBin(), cli...)
 	if d.Socket != "" {
@@ -92,6 +90,11 @@ func (d *Driver) InteractiveShell(ctx context.Context, name string, args []strin
 	}
 	if len(args) == 0 {
 		args = []string{"sh", "-c", `exec "${SHELL:-/bin/bash}" -l`}
+	}
+	if f, ok := stdin.(*os.File); ok && term.IsTerminal(int(f.Fd())) {
+		if saved, err := term.GetState(int(f.Fd())); err == nil {
+			defer term.Restore(int(f.Fd()), saved)
+		}
 	}
 	c := d.execCmd(ctx, name, true, args)
 	c.Stdin, c.Stdout, c.Stderr = stdin, stdout, stderr

@@ -145,6 +145,7 @@ type fakeIncusDaemon struct {
 	files       map[string]map[string]string
 	logs        map[string]map[string]string
 	resetOnce   map[string]bool
+	neverReady  map[string]bool
 	startCalls  map[string]int
 	pullDelay   time.Duration
 	activePulls int
@@ -168,6 +169,7 @@ func startFakeIncus(t *testing.T) (*fakeIncusDaemon, string) {
 		files:      map[string]map[string]string{},
 		logs:       map[string]map[string]string{},
 		resetOnce:  map[string]bool{},
+		neverReady: map[string]bool{},
 		startCalls: map[string]int{},
 	}
 	sockDir, err := os.MkdirTemp("/tmp", "pm-inc-")
@@ -232,6 +234,10 @@ func startFakeIncus(t *testing.T) (*fakeIncusDaemon, string) {
 				d.mu.Lock()
 				d.activePulls--
 			}
+			if _, exists := d.instances[req.Name]; exists {
+				errResp(w, 400, "Instance already exists")
+				return
+			}
 			d.instances[req.Name] = &incusInstance{Name: req.Name, Type: "virtual-machine", Status: "Stopped", StatusCode: statusStopped, Config: req.Config, Devices: req.Devices}
 			d.states[req.Name] = &incusState{Status: "Stopped", StatusCode: statusStopped}
 			d.logs[req.Name] = map[string]string{"qemu.log": "boot ok\n"}
@@ -283,7 +289,9 @@ func startFakeIncus(t *testing.T) (*fakeIncusDaemon, string) {
 					if d.files[name] == nil {
 						d.files[name] = map[string]string{}
 					}
-					d.files[name]["/run/packmule/ready"] = "1\n"
+					if !d.neverReady[name] {
+						d.files[name]["/run/packmule/ready"] = "1\n"
+					}
 				} else {
 					in.Status, in.StatusCode = "Stopped", statusStopped
 					d.states[name] = &incusState{Status: "Stopped", StatusCode: statusStopped}
@@ -479,5 +487,49 @@ func TestCreateBaseSerializesConcurrentPulls(t *testing.T) {
 	d.mu.Unlock()
 	if maxP != 1 {
 		t.Fatalf("max concurrent remote image pulls = %d, want 1", maxP)
+	}
+}
+
+func TestWaitReadyDetectsFailedBootUnitWithJournal(t *testing.T) {
+	origPoll := readyPollInterval
+	readyPollInterval = 5 * time.Millisecond
+	t.Cleanup(func() { readyPollInterval = origPoll })
+
+	d, sock := startFakeIncus(t)
+	bin := filepath.Join(t.TempDir(), "incus")
+	os.WriteFile(bin, []byte("#!/bin/sh\necho FAILED\necho 'OOM killed packmule-boot.service'\n"), 0o755)
+	drv := &Driver{Socket: sock, Owner: "fleet-a", StateDir: t.TempDir(), IncusBin: bin}
+	cfg := &config.Config{Host: config.Host{Backend: config.BackendIncus}, Incus: config.Incus{Image: "ubuntu-24.04"}}
+	pool := &config.Pool{Name: "ci", Kind: config.KindRunner, CPUs: 2, Memory: 4 * config.GiB, Disk: 30 * config.GiB, Template: "ubuntu-24.04", Egress: config.EgressInternet, Runner: &config.RunnerSpec{Repo: "acme/app"}}
+	if err := drv.CreateBase(t.Context(), "packmule-ci-base", vm.BaseSpec{Config: cfg, Pool: pool}); err != nil {
+		t.Fatal(err)
+	}
+	// Hold VM running without creating /run/packmule/ready or /run/packmule/failed.
+	d.mu.Lock()
+	d.neverReady["packmule-ci-base"] = true
+	d.mu.Unlock()
+	err := drv.Start(t.Context(), "packmule-ci-base")
+	if err == nil || !strings.Contains(err.Error(), "OOM killed packmule-boot.service") {
+		t.Fatalf("Start error = %v, want failed-unit journal tail", err)
+	}
+}
+
+func TestCreateBaseDoesNotDeleteExistingOnPostError(t *testing.T) {
+	d, sock := startFakeIncus(t)
+	drv := &Driver{Socket: sock, Owner: "fleet-a", StateDir: t.TempDir()}
+	cfg := &config.Config{Host: config.Host{Backend: config.BackendIncus}, Incus: config.Incus{Image: "ubuntu-24.04"}}
+	pool := &config.Pool{Name: "ci", Kind: config.KindRunner, CPUs: 2, Memory: 4 * config.GiB, Disk: 30 * config.GiB, Template: "local:myimg", Egress: config.EgressInternet, Runner: &config.RunnerSpec{Repo: "acme/app"}}
+	if err := drv.CreateBase(t.Context(), "packmule-ci-base", vm.BaseSpec{Config: cfg, Pool: pool}); err != nil {
+		t.Fatal(err)
+	}
+	// Second CreateBase fails synchronously on POST (already exists); it must NOT delete the existing base VM.
+	if err := drv.CreateBase(t.Context(), "packmule-ci-base", vm.BaseSpec{Config: cfg, Pool: pool}); err == nil {
+		t.Fatal("expected duplicate CreateBase to fail")
+	}
+	d.mu.Lock()
+	_, stillExists := d.instances["packmule-ci-base"]
+	d.mu.Unlock()
+	if !stillExists {
+		t.Fatal("sync POST error must not delete an existing VM created concurrently")
 	}
 }

@@ -428,34 +428,37 @@ func (m *Manager) LastReport(ctx context.Context) (*Report, error) {
 	return m.buildReport(ctx, insts, disks, overrides, verdict, load, loadOK, viewsCopy, true)
 }
 
-func (m *Manager) publishCache(ctx context.Context, insts []vm.Instance, overrides map[string]state.Override, verdict hostload.Verdict, observed map[string][]VMView) {
+func fileModTime(path string) time.Time {
+	if path == "" {
+		return time.Time{}
+	}
+	if info, err := os.Stat(path); err == nil {
+		return info.ModTime()
+	}
+	return time.Time{}
+}
+
+func (m *Manager) publishCache(ctx context.Context, insts []vm.Instance, overrides map[string]state.Override, verdict hostload.Verdict, observed map[string][]VMView, ovMod time.Time) {
 	if m.Foreground || m.Store == nil || m.Store.Dir == "" {
 		return
 	}
-	m.mu.Lock()
-	for k, v := range observed {
-		m.lastViews[k] = v
-	}
-	if len(m.lastViews) < len(m.Cfg.Pools) {
-		m.mu.Unlock()
+	// Only publish status.json when every pool was freshly observed in this
+	// pass so generated_at never masks stale pool views from earlier ticks.
+	if len(observed) < len(m.Cfg.Pools) {
 		return
 	}
-	viewsCopy := make(map[string][]VMView, len(m.Cfg.Pools))
 	for i := range m.Cfg.Pools {
-		name := m.Cfg.Pools[i].Name
-		if v, ok := m.lastViews[name]; ok {
-			viewsCopy[name] = v
-		} else {
-			m.mu.Unlock()
+		if _, ok := observed[m.Cfg.Pools[i].Name]; !ok {
 			return
 		}
 	}
-	load, loadOK := m.lastLoad, m.lastLoadOK
-	m.mu.Unlock()
-
-	now := m.Now()
+	if !fileModTime(m.Store.Path("overrides.json")).Equal(ovMod) {
+		return
+	}
 	m.mu.Lock()
+	load, loadOK := m.lastLoad, m.lastLoadOK
 	disks := m.lastDisks
+	now := m.Now()
 	refreshDisks := m.lastDisksAt.IsZero() || now.Sub(m.lastDisksAt) >= time.Minute
 	m.mu.Unlock()
 	if refreshDisks {
@@ -466,8 +469,10 @@ func (m *Manager) publishCache(ctx context.Context, insts []vm.Instance, overrid
 			m.mu.Unlock()
 		}
 	}
-	if rep, err := m.buildReport(ctx, insts, disks, overrides, verdict, load, loadOK, viewsCopy, false); err == nil {
-		writeCachedJSON(filepath.Join(m.Store.Dir, "status.json"), now, *rep)
+	if rep, err := m.buildReport(ctx, insts, disks, overrides, verdict, load, loadOK, observed, true); err == nil {
+		if fileModTime(m.Store.Path("overrides.json")).Equal(ovMod) {
+			writeCachedJSON(filepath.Join(m.Store.Dir, "status.json"), now, *rep)
+		}
 	}
 	var targets []LocalTargetEntry
 	for i := range m.Cfg.Pools {
@@ -480,7 +485,7 @@ func (m *Manager) publishCache(ctx context.Context, insts []vm.Instance, overrid
 			continue
 		}
 		vms, _ := poolInstances(p.Name, insts)
-		for _, v := range viewsCopy[p.Name] {
+		for _, v := range observed[p.Name] {
 			if v.Status != vm.StatusRunning {
 				continue
 			}
@@ -495,5 +500,7 @@ func (m *Manager) publishCache(ctx context.Context, insts []vm.Instance, overrid
 			targets = append(targets, LocalTargetEntry{Name: v.Name, Pool: p.Name, Address: addr, Port: port, HostKey: pub, Slots: p.Slots})
 		}
 	}
-	writeCachedJSON(filepath.Join(m.Store.Dir, "local-targets.json"), now, targets)
+	if fileModTime(m.Store.Path("overrides.json")).Equal(ovMod) {
+		writeCachedJSON(filepath.Join(m.Store.Dir, "local-targets.json"), now, targets)
+	}
 }

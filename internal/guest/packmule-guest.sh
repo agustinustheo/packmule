@@ -151,7 +151,8 @@ tune_cache_mount() {
     mount -o remount,noatime,commit=30 "$cache_mnt" 2>/dev/null || true
   fi
   for home in "$homes"/runner[0-9]*; do
-    [[ -d $home ]] && tune_slot_mount "$home"
+    [[ -d $home ]] || continue
+    tune_slot_mount "$home"
   done
 }
 
@@ -245,18 +246,13 @@ wipe_user() {
   ensure_slot_mount "$user"
   if [[ -f $etc/keep_cache && -d $home ]]; then
     find "$home" -mindepth 1 -maxdepth 1 ! -name _work ! -name toolcache ! -name pnpm-store -exec rm -rf {} +
-    local d uid
+    local d
     local -a fix_dirs=()
-    uid=$(id -u "$user" 2>/dev/null || true)
     for d in _work toolcache pnpm-store; do
       if [[ -L $home/$d || ( -e $home/$d && ! -d $home/$d ) ]]; then
         rm -rf "${home:?}/$d"
       elif [[ -d $home/$d ]]; then
-        # Only walk large kept caches when sudo/docker could have created
-        # foreign-owned files, or when the directory itself has a different UID.
-        if [[ -f $etc/sudo ]] || getent group docker >/dev/null 2>&1 || [[ "$(stat -c %u "$home/$d" 2>/dev/null || true)" != "$uid" ]]; then
-          fix_dirs+=("$home/$d")
-        fi
+        fix_dirs+=("$home/$d")
       fi
     done
     if ((${#fix_dirs[@]})); then
@@ -318,28 +314,43 @@ lock_slot() {
   flock -w "$2" 9 || die "slot $1 is still locked by another command"
 }
 
-# Pre-unpack runner.tar.gz once into $dist/unpacked so every slot clean copies
-# (with reflink when supported) instead of decompressing ~200 MiB every job.
-ensure_unpacked_runner() {
-  local ver
+# Pre-unpack runner.tar.gz once into $dist/unpacked under a shared/exclusive
+# VM-wide lock so concurrent slot cleans copy safely without racing.
+copy_unpacked_runner() {
+  local user=$1 dst=$2 ver tmp
+  install -d -m 700 "$lib/locks"
   ver=$(read_file "$dist/version")
-  [[ -d $dist/unpacked && -f $dist/unpacked/.packmule-ver && $(read_file "$dist/unpacked/.packmule-ver") == "${ver:-none}" ]] && return 0
-  rm -rf "$dist/unpacked.new"
-  install -d -m 755 "$dist/unpacked.new"
-  tar -xzf "$dist/runner.tar.gz" -C "$dist/unpacked.new"
-  printf '%s\n' "${ver:-none}" > "$dist/unpacked.new/.packmule-ver"
-  rm -rf "$dist/unpacked"
-  mv "$dist/unpacked.new" "$dist/unpacked"
+  ver=${ver:-none}
+  (
+    flock -w 300 -s 7 || die "runner unpack lock timed out"
+    if [[ ! -f $dist/unpacked/.packmule-ver || $(read_file "$dist/unpacked/.packmule-ver") != "$ver" ]]; then
+      flock -u 7
+      flock -w 300 -x 7 || die "runner unpack lock timed out"
+      if [[ ! -f $dist/unpacked/.packmule-ver || $(read_file "$dist/unpacked/.packmule-ver") != "$ver" ]]; then
+        tmp=$(mktemp -d "$dist/unpacked.XXXXXX")
+        chmod 755 "$tmp"
+        if ! tar -xzf "$dist/runner.tar.gz" -C "$tmp"; then
+          rm -rf "$tmp"
+          die "failed to unpack $dist/runner.tar.gz"
+        fi
+        printf '%s\n' "$ver" > "$tmp/.packmule-ver"
+        rm -rf "$dist/unpacked"
+        mv "$tmp" "$dist/unpacked"
+      fi
+      flock -u 7
+      flock -w 300 -s 7 || die "runner unpack lock timed out"
+    fi
+    cp -a --reflink=auto "$dist/unpacked/." "$dst/" 2>/dev/null || cp -a "$dist/unpacked/." "$dst/"
+  ) 7> "$lib/locks/runner-unpack"
+  rm -f "$dst/.packmule-ver"
+  chown -R "$user:$user" "$dst"
 }
 
 prepare_slot() {
   local user=$1 home=$homes/$1
   wipe_user "$user"
   install -d -m 750 -o "$user" -g "$user" "$home/actions-runner" "$home/_work" "$home/toolcache" "$home/pnpm-store"
-  ensure_unpacked_runner
-  cp -a --reflink=auto "$dist/unpacked/." "$home/actions-runner/" 2>/dev/null || cp -a "$dist/unpacked/." "$home/actions-runner/"
-  rm -f "$home/actions-runner/.packmule-ver"
-  chown -R "$user:$user" "$home/actions-runner"
+  copy_unpacked_runner "$user" "$home/actions-runner"
   runuser -u "$user" -- ln -sfn ../_work "$home/actions-runner/_work" 9>&-
 }
 
@@ -482,12 +493,20 @@ cmd_slot_warm() {
     [[ -n $env_line ]] && cmd+=("$env_line")
   done < <(runner_env "$home")
   command -v timeout >/dev/null 2>&1 && cmd+=(timeout -k 30 1800)
-  cmd+=(bash -c 'cd "$1" && exec bash -euo pipefail ./warm.sh' warm "$dir")
+  local entered=$dir/.packmule-entered unit="packmule-warm-${slot}-$$.scope" unit_file=$lib/slot-$slot.warm.unit
+  cmd+=(bash -c ': > "$2" && cd "$1" && exec bash -euo pipefail ./warm.sh' warm "$dir" "$entered")
   set +e
-  if [[ -d $systemd_dir ]] && command -v systemd-run >/dev/null 2>&1; then
-    systemd-run --scope --quiet --collect --unit="packmule-warm-$slot.scope" \
+  if [[ ( ${EUID:-$(id -u)} -eq 0 || $systemd_dir != /run/systemd/system ) && -d $systemd_dir ]] && command -v systemd-run >/dev/null 2>&1; then
+    (umask 077 && printf '%s\n' "$unit" > "$unit_file")
+    systemd-run --scope --quiet --collect --unit="$unit" \
       runuser -u "$user" -- "${cmd[@]}" < /dev/null >> "$log" 2>&1 8>&- 9>&-
     rc=$?
+    rm -f "$unit_file"
+    if ((rc != 0)) && [[ ! -e $entered ]]; then
+      systemctl reset-failed "$unit" >/dev/null 2>&1 || true
+      runuser -u "$user" -- "${cmd[@]}" < /dev/null >> "$log" 2>&1 8>&- 9>&-
+      rc=$?
+    fi
   else
     runuser -u "$user" -- "${cmd[@]}" < /dev/null >> "$log" 2>&1 8>&- 9>&-
     rc=$?
@@ -508,14 +527,22 @@ cmd_slot_warm() {
 }
 
 cmd_slot_warm_stop() {
-  local slot=${1:-} user
+  local slot=${1:-} user unit='' unit_file
   valid_slot "$slot"
   user=runner$slot
+  unit_file=$lib/slot-$slot.warm.unit
   id "$user" >/dev/null 2>&1 || return 0
   if has_proc "$user" 'Runner.Listener' || has_proc "$user" 'Runner.Worker'; then
     die "the runner of slot $slot runs; its processes stay"
   fi
-  [[ -d $systemd_dir ]] && systemctl stop "packmule-warm-$slot.scope" >/dev/null 2>&1 || true
+  unit=$(read_file "$unit_file")
+  if [[ -d $systemd_dir ]]; then
+    if [[ -n $unit ]]; then
+      systemctl stop "$unit" >/dev/null 2>&1 || true
+    fi
+    systemctl stop "packmule-warm-$slot.scope" >/dev/null 2>&1 || true
+  fi
+  rm -f "$unit_file"
   pkill -KILL -u "$user" 2>/dev/null || true
   printf 'stopped\n'
 }
@@ -588,9 +615,13 @@ cmd_runner_update() {
   esac
   curl -fsSL --retry 5 --retry-delay 3 -o "$dist/runner.tar.gz.new" \
     "https://github.com/actions/runner/releases/download/v${version}/actions-runner-linux-${arch}-${version}.tar.gz"
-  mv "$dist/runner.tar.gz.new" "$dist/runner.tar.gz"
-  printf '%s\n' "$version" > "$dist/version"
-  rm -rf "$dist/unpacked"
+  install -d -m 700 "$lib/locks"
+  (
+    flock -w 300 -x 7 || die "runner unpack lock timed out"
+    mv "$dist/runner.tar.gz.new" "$dist/runner.tar.gz"
+    printf '%s\n' "$version" > "$dist/version"
+    rm -rf "$dist/unpacked"
+  ) 7> "$lib/locks/runner-unpack"
   printf 'updated\n'
 }
 

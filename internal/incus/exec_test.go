@@ -36,8 +36,18 @@ fi
 		t.Fatal(err)
 	}
 	s := string(out)
-	if strings.Contains(s, " sudo ") || !strings.Contains(s, "--project ci") || !strings.Contains(s, "--mode=non-interactive") || !strings.Contains(s, "SOCK:/tmp/custom.sock") || !strings.Contains(s, "hello") {
+	if strings.Contains(s, " sudo ") || !strings.Contains(s, "--project ci") || !strings.Contains(s, "local:vm-1 --") || !strings.Contains(s, "--mode=non-interactive") || !strings.Contains(s, "SOCK:/tmp/custom.sock") || !strings.Contains(s, "hello") {
 		t.Fatalf("unexpected Shell output:\n%s", s)
+	}
+
+	// Default project still passes --project default and local: explicitly.
+	defDrv := &Driver{Owner: "fleet-a", IncusBin: bin}
+	defOut, err := defDrv.Shell(ctx, "vm-2", nil, "true")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(defOut), "--project default") || !strings.Contains(string(defOut), "local:vm-2 --") {
+		t.Fatalf("default project must pass --project default and local: prefix, got:\n%s", defOut)
 	}
 
 	// Non-zero exit wraps vm.ShellError with exit code and stderr.

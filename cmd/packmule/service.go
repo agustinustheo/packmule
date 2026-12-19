@@ -147,6 +147,8 @@ func requiredToolDirs(cfg *config.Config, goos, goarch string, lookPath func(str
 			limaBin = cfg.Lima.Limactl
 		}
 		addTool(limaBin)
+	} else {
+		addTool("incus")
 	}
 	if cfg != nil && len(cfg.GitHub.TokenCommand) > 0 {
 		addTool(cfg.GitHub.TokenCommand[0])

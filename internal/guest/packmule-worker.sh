@@ -119,25 +119,19 @@ if [[ ${1:-} == check ]]; then
   init_mirrors "$@"
   if [[ -n $spec64 ]]; then
     have_all=1
-    lines=()
+    have_any=0
     while IFS=$'\t' read -r m_id m_ref m_sha; do
       [[ -n $m_id ]] || continue
       hex "$m_id" 64 && hex "$m_sha" 40 || fail 2 "check spec is not valid"
+      have_any=1
       if ! git -C "$mirrors/$m_id.git" cat-file -e "$m_sha^{commit}" 2>/dev/null; then
         have_all=0
         break
       fi
-      lines+=("$m_id"$'\t'"$m_ref"$'\t'"$m_sha")
     done < <(printf '%s' "$spec64" | base64 -d)
-    if ((have_all && ${#lines[@]} > 0)); then
-      for entry in "${lines[@]}"; do
-        IFS=$'\t' read -r m_id m_ref m_sha <<< "$entry"
-        git -C "$mirrors/$m_id.git" update-ref "$m_ref" "$m_sha" || { have_all=0; break; }
-      done
-      if ((have_all)); then
-        printf 'HAVE\n' >&3
-        exit 0
-      fi
+    if ((have_all && have_any)); then
+      printf 'HAVE\n' >&3
+      exit 0
     fi
   fi
   printf 'NEED\n' >&3
@@ -146,7 +140,7 @@ fi
 
 [[ ${1:-} == run ]] || fail 2 "usage: packmule-worker init|check|run"
 shift
-checkout='' repo='' ref='' snapshot='' base='' token='' prefix='' subs64='' setup64='' wait=60 mem_arg='' mem_set=0
+checkout='' repo='' ref='' snapshot='' base='' token='' prefix='' subs64='' setup64='' refs64='' wait=60 mem_arg='' mem_set=0
 while [[ $# -gt 0 ]]; do
   case $1 in
     --checkout) checkout=$2; shift 2 ;;
@@ -158,6 +152,7 @@ while [[ $# -gt 0 ]]; do
     --prefix) prefix=$2; shift 2 ;;
     --subs64) subs64=$2; shift 2 ;;
     --setup64) setup64=$2; shift 2 ;;
+    --refs64) refs64=$2; shift 2 ;;
     --wait) wait=$2; shift 2 ;;
     --memory) mem_arg=$2; mem_set=1; shift 2 ;;
     --) shift; break ;;
@@ -201,9 +196,27 @@ if [[ -n $setup64 ]]; then
   [[ -n $setup_cmd ]] || fail 2 "setup spec has no command"
 fi
 
+ref_entries=()
+if [[ -n $refs64 ]]; then
+  while IFS=$'\t' read -r m_id m_ref m_sha; do
+    [[ -n $m_id ]] || continue
+    hex "$m_id" 64 && hex "$m_sha" 40 || fail 2 "ref spec is not valid"
+    [[ $m_ref != *..* ]] || fail 2 "ref spec is not valid"
+    case $m_ref in
+      "$ref"|"$ref"-*|"refs/keep/$checkout"|"refs/keep/$checkout"-*|"refs/tracking/$checkout/"*) ;;
+      *) fail 2 "ref spec '$m_ref' is not allowed" ;;
+    esac
+    ref_entries+=("$m_id"$'\t'"$m_ref"$'\t'"$m_sha")
+  done < <(printf '%s' "$refs64" | base64 -d)
+fi
+
 prune() {
-  local keep=$((slots + 1)) dir name t pfd
+  local keep=$((slots + 1)) dir name t pfd count=0
   ((keep >= 6)) || keep=6
+  for dir in "$worktrees"/*; do
+    [[ -d $dir ]] && count=$((count + 1))
+  done
+  ((count > keep)) || return 0
   for dir in "$worktrees"/*; do
     [[ -d $dir ]] || continue
     name=${dir##*/}
@@ -231,11 +244,8 @@ cleanup() {
     git -C "$mirrors/${sub_mirrors[$i]}.git" update-ref -d "${sub_refs[$i]}" 2>/dev/null || true
   done
   if [[ -n $lane ]]; then
-    (
-      exec {slot_fd}>&- {wfd}>&- 3>&-
-      git -C "$mirrors/$repo.git" gc --auto --quiet
-      prune
-    ) < /dev/null > /dev/null 2>&1 &
+    git -C "$mirrors/$repo.git" gc --auto --quiet 2>/dev/null || true
+    prune
   fi
 }
 trap cleanup EXIT
@@ -271,6 +281,14 @@ done
 touch "$state/used/$lane"
 
 worktree=$worktrees/$lane
+if ((${#ref_entries[@]})); then
+  export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null
+  for entry in "${ref_entries[@]}"; do
+    IFS=$'\t' read -r m_id m_ref m_sha <<< "$entry"
+    git -C "$mirrors/$m_id.git" update-ref "$m_ref" "$m_sha" || fail 78 "cannot update mirror ref in the build box. Nothing ran."
+  done
+fi
+
 sync_repo() {
   local dir=$1 mirror=$2 r=$3 snap=$4 b=$5 tracking=${6:-} fresh=0
   if [[ ! -e $dir/.git ]]; then
@@ -287,11 +305,6 @@ sync_repo() {
     m_refs=$(git -C "$mirror" for-each-ref --format='%(refname:lstrip=3) %(objectname)' "refs/tracking/$checkout" 2>/dev/null || true)
     d_refs=$(git -C "$dir" for-each-ref --format='%(refname:lstrip=2) %(objectname)' refs/remotes 2>/dev/null || true)
     [[ $m_refs == "$d_refs" ]] || git -C "$dir" fetch --quiet --force --prune "$mirror" "$tracking" || true
-  fi
-  if ((!fresh)) && [[ $b == - || $b == "$snap" ]] && [[ $(git -C "$dir" rev-parse --abbrev-ref HEAD 2>/dev/null) == HEAD ]] &&
-    [[ $(git -C "$dir" rev-parse HEAD 2>/dev/null) == "$snap" ]] &&
-    [[ -z $(git -C "$dir" status --porcelain 2>/dev/null) ]]; then
-    return 0
   fi
   ((fresh)) || git -C "$dir" clean -fdq || return
   git -C "$dir" checkout --quiet --force --detach "$snap" || return
@@ -316,23 +329,42 @@ export npm_config_side_effects_cache=false pnpm_config_side_effects_cache=false
 if mountpoint -q "$state" 2>/dev/null; then
   export npm_config_store_dir=$state/pnpm-store pnpm_config_store_dir=$state/pnpm-store
 fi
-node_setup='' node_use=''
-if [[ -s $HOME/.nvm/nvm.sh && -f $worktree/.nvmrc ]]; then
-  nvm_want=''
-  IFS= read -r nvm_want < "$worktree/.nvmrc" || true
-  nvm_want=${nvm_want//[^a-zA-Z0-9._-]/}
-  # Fast path: prepend matching installed nvm bin dir directly without sourcing nvm.sh (~400ms saved).
-  nvm_bin=''
-  if [[ -n $nvm_want && -d $HOME/.nvm/versions/node ]]; then
-    for cand in "$HOME/.nvm/versions/node/v${nvm_want#v}" "$HOME/.nvm/versions/node/v${nvm_want#v}."*; do
-      [[ -x $cand/bin/node ]] && nvm_bin=$cand/bin
-    done
-  fi
-  if [[ -n $nvm_bin ]]; then
-    node_use="export PATH=\"$nvm_bin:\$PATH\"; "
-  else
-    node_setup='. "$HOME/.nvm/nvm.sh" && nvm install > /dev/null && { corepack enable > /dev/null 2>&1 || true; } && '
-    node_use='{ . "$HOME/.nvm/nvm.sh" && nvm use --silent; } > /dev/null 2>&1; '
+node_setup='' node_use='' nvmrc_file=''
+if [[ -s $HOME/.nvm/nvm.sh ]]; then
+  search_dir=$worktree
+  [[ -z $prefix ]] || search_dir=$worktree/$prefix
+  while :; do
+    if [[ -f $search_dir/.nvmrc ]]; then
+      nvmrc_file=$search_dir/.nvmrc
+      break
+    fi
+    [[ $search_dir == "$worktree" || $search_dir == / ]] && break
+    search_dir=${search_dir%/*}
+  done
+  if [[ -n $nvmrc_file ]]; then
+    nvm_want=''
+    IFS= read -r nvm_want < "$nvmrc_file" || true
+    nvm_want=${nvm_want%%#*}
+    nvm_want=${nvm_want//[[:space:]]/}
+    # Fast path: for a concrete numeric version already installed under nvm, pick
+    # the highest matching semver and prepend its bin dir without sourcing nvm.sh.
+    nvm_bin=''
+    if [[ $nvm_want =~ ^[vV]?[0-9]+(\.[0-9]+){0,2}$ && -d $HOME/.nvm/versions/node ]]; then
+      nvm_ver=${nvm_want#[vV]}
+      nvm_match=$(
+        for cand in "$HOME/.nvm/versions/node/v${nvm_ver}" "$HOME/.nvm/versions/node/v${nvm_ver}."*; do
+          [[ -x $cand/bin/node ]] && printf '%s\n' "$cand"
+        done | sort -V | tail -n 1
+      )
+      [[ -n $nvm_match ]] && nvm_bin=$nvm_match/bin
+    fi
+    if [[ -n $nvm_bin ]]; then
+      node_setup="export PATH=\"$nvm_bin:\$PATH\" && { corepack enable > /dev/null 2>&1 || true; } && "
+      node_use="export PATH=\"$nvm_bin:\$PATH\"; "
+    else
+      node_setup='. "$HOME/.nvm/nvm.sh" && nvm install > /dev/null && { corepack enable > /dev/null 2>&1 || true; } && '
+      node_use='{ . "$HOME/.nvm/nvm.sh" && nvm use --silent; } > /dev/null 2>&1; '
+    fi
   fi
 fi
 
@@ -343,7 +375,7 @@ if [[ -n $setup_cmd ]]; then
   if ((${#pathspecs[@]})); then
     inputs=$(git -C "$worktree" ls-files -s -- "${pathspecs[@]}") || fail 78 "cannot read the setup inputs. Nothing ran."
   fi
-  hash=$(printf '%s\0%s\0%s' "$node_setup$setup_cmd" "$inputs" "$(cat "$worktree/.nvmrc" 2>/dev/null || true)" | sha256sum | cut -c1-64)
+  hash=$(printf '%s\0%s\0%s' "${nvmrc_file:+nvm:}$setup_cmd" "$inputs" "$([[ -n $nvmrc_file ]] && cat "$nvmrc_file" 2>/dev/null || true)" | sha256sum | cut -c1-64)
   marker=$state/setup/$lane
   need=1
   if [[ -f $marker && $(<"$marker") == "$hash" ]]; then

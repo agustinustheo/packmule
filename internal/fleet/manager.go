@@ -261,6 +261,7 @@ type PassResult struct {
 
 func (m *Manager) Pass(ctx context.Context) (*PassResult, error) {
 	m.init()
+	ovMod := fileModTime(m.Store.Path("overrides.json"))
 	overrides, err := m.Store.Overrides()
 	if err != nil {
 		return nil, err
@@ -354,7 +355,7 @@ func (m *Manager) Pass(ctx context.Context) (*PassResult, error) {
 		m.lastViews[k] = v
 	}
 	m.mu.Unlock()
-	m.publishCache(ctx, insts, overrides, verdict, observed)
+	m.publishCache(ctx, insts, overrides, verdict, observed, ovMod)
 	return res, nil
 }
 
@@ -1925,35 +1926,50 @@ func (m *Manager) create(ctx context.Context, pool *config.Pool, n int, verdict 
 	}
 	lock := m.baseLock(pool.Name)
 	cloneSpec := vm.CloneSpec{Config: m.Cfg, Pool: pool, N: n}
-	// Parallel clone fast path when base is already known valid.
-	cloned := false
-	lock.RLock()
-	m.mu.Lock()
-	ready := m.poolStateLocked(pool.Name).baseReadySpec == spec
-	m.mu.Unlock()
-	if ready {
-		if _, statErr := os.Stat(m.baseMarker(pool.Name, spec)); statErr == nil {
-			m.Log.Printf("%s: creating from the base image", name)
-			if cerr := m.VM.Clone(ctx, vmspec.BaseName(pool.Name), name, cloneSpec); cerr == nil {
-				cloned = true
+	if m.Cfg.IsIncus() {
+		// Parallel clone fast path on Incus when base is already known valid.
+		cloned := false
+		lock.RLock()
+		m.mu.Lock()
+		ready := m.poolStateLocked(pool.Name).baseReadySpec == spec
+		m.mu.Unlock()
+		if ready {
+			if _, statErr := os.Stat(m.baseMarker(pool.Name, spec)); statErr == nil {
+				m.Log.Printf("%s: creating from the base image", name)
+				if cerr := m.VM.Clone(ctx, vmspec.BaseName(pool.Name), name, cloneSpec); cerr == nil {
+					cloned = true
+				}
 			}
 		}
-	}
-	lock.RUnlock()
-	if !cloned {
-		lock.Lock()
-		m.mu.Lock()
-		m.poolStateLocked(pool.Name).baseReadySpec = ""
-		m.mu.Unlock()
-		err := m.ensureBase(ctx, pool)
-		lock.Unlock()
-		if err != nil {
-			return err
-		}
-		lock.RLock()
-		m.Log.Printf("%s: creating from the base image", name)
-		err = m.VM.Clone(ctx, vmspec.BaseName(pool.Name), name, cloneSpec)
 		lock.RUnlock()
+		if !cloned {
+			lock.Lock()
+			m.mu.Lock()
+			m.poolStateLocked(pool.Name).baseReadySpec = ""
+			m.mu.Unlock()
+			err := m.ensureBase(ctx, pool)
+			lock.Unlock()
+			if err != nil {
+				return err
+			}
+			lock.RLock()
+			m.Log.Printf("%s: creating from the base image", name)
+			err = m.VM.Clone(ctx, vmspec.BaseName(pool.Name), name, cloneSpec)
+			lock.RUnlock()
+			if err != nil {
+				return err
+			}
+		}
+	} else {
+		// Serialize base verification and clone on Lima so concurrent limactl
+		// clones never contend on the shared base instance directory.
+		lock.Lock()
+		err := m.ensureBase(ctx, pool)
+		if err == nil {
+			m.Log.Printf("%s: creating from the base image", name)
+			err = m.VM.Clone(ctx, vmspec.BaseName(pool.Name), name, cloneSpec)
+		}
+		lock.Unlock()
 		if err != nil {
 			return err
 		}

@@ -10,7 +10,7 @@ import (
 	"time"
 )
 
-var sampleWindow = 150 * time.Millisecond
+var sampleWindow = time.Second
 
 // System samples the real Linux host, reusing the prior CPU snapshot when 1-30s
 // old with the same VM PIDs so agent passes avoid sleeping.
@@ -21,8 +21,16 @@ type System struct {
 	prevVM map[int]uint64
 }
 
-// Start is a no-op on Linux because delta CPU sampling is already non-blocking.
-func (*System) Start(context.Context, time.Duration) {}
+// Start seeds the initial CPU snapshot at agent startup.
+func (s *System) Start(context.Context, time.Duration) {
+	if c, err := readCPU(); err == nil {
+		s.mu.Lock()
+		if s.prevAt.IsZero() {
+			s.prev, s.prevAt = c, time.Now()
+		}
+		s.mu.Unlock()
+	}
+}
 
 func readCPU() (cpuTimes, error) {
 	data, err := os.ReadFile("/proc/stat")

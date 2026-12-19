@@ -183,6 +183,11 @@ func (a *app) cmdDoctor(ctx context.Context, args []string) (int, error) {
 			incusDrv = incusFor(cfg, io.Discard)
 		}
 		drv = incusDrv
+		if p, err := exec.LookPath("incus"); err != nil {
+			add(false, "incus CLI: not found on PATH (%v). Install the incus client CLI so packmule can run guest commands", err)
+		} else {
+			add(true, "incus CLI: %s", p)
+		}
 		info, err := incusDrv.Inspect(ctx)
 		if err != nil {
 			add(false, "Incus: %v", err)

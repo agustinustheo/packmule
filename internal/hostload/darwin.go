@@ -13,8 +13,17 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// System samples the real macOS host via parallel ps/vm_stat/ioreg/pmset (~20ms).
-type System struct{}
+// System samples the real macOS host. When Start is called (in the agent), a
+// background goroutine refreshes 1-second host-wide CPU usage asynchronously so
+// Sample never blocks on the measurement window.
+type System struct {
+	mu       sync.Mutex
+	started  bool
+	interval time.Duration
+	cpuAt    time.Time
+	cpuPct   float64
+	vmPct    float64
+}
 
 var (
 	memTotalOnce sync.Once
@@ -53,30 +62,127 @@ func output(ctx context.Context, name string, args ...string) (string, error) {
 	return string(out), nil
 }
 
-// Start is a no-op on macOS because Sample completes in ~20ms without sleeping.
-func (*System) Start(context.Context, time.Duration) {}
+func sampleMacHostCPU(ctx context.Context) (float64, error) {
+	if out, err := output(ctx, "iostat", "-C", "-n", "0", "-c", "2", "-w", "1"); err == nil {
+		if pct, perr := parseIOStatCPU(out); perr == nil {
+			return pct, nil
+		}
+	}
+	out, err := output(ctx, "top", "-l", "2", "-n", "0", "-s", "1")
+	if err != nil {
+		return 0, err
+	}
+	return parseTop(out)
+}
 
-func (*System) Sample(ctx context.Context, _ []int) (Load, error) {
+func sampleMacCPUAndVM(ctx context.Context) (cpuPct, vmPct float64, err error) {
 	var (
-		psOut, vmOut, ioregOut, pmsetOut string
-		psErr, vmErr, ioregErr, pmsetErr error
-		wg                               sync.WaitGroup
+		psOut string
+		psErr error
+		wg    sync.WaitGroup
+	)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		psOut, psErr = output(ctx, "ps", "-Ax", "-o", "%cpu=,comm=")
+	}()
+	cpuPct, err = sampleMacHostCPU(ctx)
+	wg.Wait()
+	if err != nil {
+		return 0, 0, err
+	}
+	if psErr == nil {
+		_, vmPct = parsePSCPU(psOut, runtime.NumCPU())
+		vmPct = min(vmPct, cpuPct)
+	}
+	return cpuPct, vmPct, nil
+}
+
+// Start runs a background goroutine that refreshes 1-second host-wide CPU%
+// every interval so agent passes do not block on the CPU window.
+func (s *System) Start(ctx context.Context, interval time.Duration) {
+	if interval < 2*time.Second {
+		interval = 2 * time.Second
+	}
+	s.mu.Lock()
+	if s.started {
+		s.mu.Unlock()
+		return
+	}
+	s.started = true
+	s.interval = interval
+	s.mu.Unlock()
+
+	go func() {
+		refresh := func() {
+			rctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			cpuPct, vmPct, err := sampleMacCPUAndVM(rctx)
+			cancel()
+			if err == nil {
+				s.mu.Lock()
+				s.cpuPct, s.vmPct, s.cpuAt = cpuPct, vmPct, time.Now()
+				s.mu.Unlock()
+			}
+		}
+		refresh()
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				refresh()
+			}
+		}
+	}()
+}
+
+func (s *System) cachedCPU() (cpuPct, vmPct float64, ok bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.cpuAt.IsZero() {
+		return 0, 0, false
+	}
+	maxAge := max(2*s.interval, 20*time.Second)
+	if time.Since(s.cpuAt) > maxAge {
+		return 0, 0, false
+	}
+	return s.cpuPct, s.vmPct, true
+}
+
+func (s *System) Sample(ctx context.Context, _ []int) (Load, error) {
+	var (
+		vmOut, ioregOut, pmsetOut string
+		vmErr, ioregErr, pmsetErr error
+		cpuPct, vmPct             float64
+		cpuErr                    error
+		wg                        sync.WaitGroup
 	)
 	run := func(out *string, err *error, name string, args ...string) {
 		wg.Add(1)
 		go func() { defer wg.Done(); *out, *err = output(ctx, name, args...) }()
 	}
-	run(&psOut, &psErr, "ps", "-Ax", "-o", "%cpu=,comm=")
 	run(&vmOut, &vmErr, "vm_stat")
 	run(&ioregOut, &ioregErr, "ioreg", "-c", "IOHIDSystem", "-d", "4")
 	run(&pmsetOut, &pmsetErr, "pmset", "-g", "assertions")
+	cachedCPUPct, cachedVMPct, haveCPU := s.cachedCPU()
+	if !haveCPU {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			cpuPct, vmPct, cpuErr = sampleMacCPUAndVM(ctx)
+		}()
+	} else {
+		cpuPct, vmPct = cachedCPUPct, cachedVMPct
+	}
 	wg.Wait()
 
 	l := Load{MemTotal: hostMemTotal(), MemPSI: -1, MemPressure: macMemoryPressure()}
-	if psErr != nil {
-		return l, psErr
+	if cpuErr != nil {
+		return l, cpuErr
 	}
-	l.CPUPercent, l.VMCPUPercent = parsePSCPU(psOut, runtime.NumCPU())
+	l.CPUPercent, l.VMCPUPercent = cpuPct, vmPct
 	if vmErr != nil {
 		return l, vmErr
 	}

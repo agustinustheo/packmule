@@ -20,6 +20,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/agustinustheo/packmule/internal/guest"
@@ -529,15 +530,50 @@ func sshArgs(t Target, known string) []string {
 	}
 }
 
+func privateMuxDir() string {
+	candidates := []string{}
+	if rt := os.Getenv("XDG_RUNTIME_DIR"); rt != "" {
+		candidates = append(candidates, filepath.Join(rt, "pm-ssh"))
+	}
+	if tmp := os.TempDir(); tmp != "" && tmp != "/tmp" {
+		candidates = append(candidates, filepath.Join(tmp, "pm-ssh"))
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		candidates = append(candidates, filepath.Join(home, ".packmule", "ssh"))
+	}
+	uid := uint32(os.Getuid())
+	for _, dir := range candidates {
+		if len(dir) > 76 {
+			continue
+		}
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			continue
+		}
+		_ = os.Chmod(dir, 0o700)
+		info, err := os.Lstat(dir)
+		if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 || info.Mode().Perm() != 0o700 {
+			continue
+		}
+		if st, ok := info.Sys().(*syscall.Stat_t); ok && st.Uid == uid {
+			return dir
+		}
+	}
+	return ""
+}
+
 func sshWithMux(o Options, t Target, known string) (base []string, cleanup func()) {
 	base = sshArgs(t, known)
 	if o.SSH == "ssh" {
-		// Reuse a persistent ControlMaster socket across repeated `packmule run`
-		// invocations (eliminates TCP+KEX+auth handshake on every run). Keep path
-		// short (<104B macOS Unix socket limit).
-		ctlPath := fmt.Sprintf("/tmp/pm-ssh-%d-%s.sock", os.Getuid(), sha(fmt.Sprintf("%s@%s:%d|%s|%s", t.User, t.Host, t.Port, t.Key, t.HostKey))[:12])
-		base = append(base, "-o", "ControlMaster=auto", "-o", "ControlPath="+ctlPath, "-o", "ControlPersist=120")
-		return base[:len(base):len(base)], func() {}
+		// Reuse a persistent ControlMaster socket in a private 0700 directory
+		// owned by this user (eliminates TCP+KEX+auth handshake without exposing
+		// predictable paths in shared /tmp). Keep path under macOS's 104B limit.
+		if dir := privateMuxDir(); dir != "" {
+			ctlPath := filepath.Join(dir, sha(fmt.Sprintf("%s@%s:%d|%s|%s", t.User, t.Host, t.Port, t.Key, t.HostKey))[:12]+".s")
+			if len(ctlPath) < 100 {
+				base = append(base, "-o", "ControlMaster=auto", "-o", "ControlPath="+ctlPath, "-o", "ControlPersist=120")
+				return base[:len(base):len(base)], func() {}
+			}
+		}
 	}
 	if ctlDir, err := os.MkdirTemp("", "pm-"); err == nil && len(ctlDir) <= 80 {
 		ctlPath := filepath.Join(ctlDir, "s")
@@ -699,6 +735,9 @@ func tryTarget(ctx context.Context, o Options, t Target, j *job, known string, w
 	}
 	if j.setup != "" {
 		args = append(args, "--setup64", j.setup)
+	}
+	if pr.have {
+		args = append(args, "--refs64", j.checkSpec64())
 	}
 	if j.memoryLimitSet {
 		args = append(args, "--memory", strconv.FormatInt(j.memoryLimit, 10))

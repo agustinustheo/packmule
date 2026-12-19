@@ -183,6 +183,8 @@ func incusInfraChanged(old, fresh *config.Config) bool {
 		old.Incus.Network != fresh.Incus.Network
 }
 
+var memCheckEvery = 2 * time.Second
+
 func waitNextPass(ctx context.Context, m *fleet.Manager, interval time.Duration) bool {
 	if !m.HasCoordinatedPools() {
 		select {
@@ -204,6 +206,8 @@ func waitNextPass(ctx context.Context, m *fleet.Manager, interval time.Duration)
 	deadline := time.Now().Add(interval)
 	wakeCh := m.WakeCh()
 	if m.SupportsLongPoll() {
+		memTicker := time.NewTicker(min(interval, memCheckEvery))
+		defer memTicker.Stop()
 		for {
 			rem := time.Until(deadline)
 			if rem <= 0 {
@@ -213,33 +217,48 @@ func waitNextPass(ctx context.Context, m *fleet.Manager, interval time.Duration)
 			lpCtx, cancel := context.WithCancel(ctx)
 			done := make(chan bool, 1)
 			go func(w time.Duration) { done <- m.HeartbeatWait(lpCtx, w) }(min(rem, 20*time.Second))
-			select {
-			case <-ctx.Done():
-				cancel()
-				<-done
-				return true
-			case <-wakeCh:
-				cancel()
-				<-done
-				return false
-			case wake := <-done:
-				cancel()
-				if wake {
+			for {
+				select {
+				case <-ctx.Done():
+					cancel()
+					<-done
+					return true
+				case <-wakeCh:
+					cancel()
+					<-done
 					return false
-				}
-				if gap := min(time.Until(deadline), 2*time.Second-time.Since(t0)); gap > 0 {
-					t := time.NewTimer(gap)
-					select {
-					case <-ctx.Done():
-						t.Stop()
-						return true
-					case <-wakeCh:
-						t.Stop()
+				case <-memTicker.C:
+					if m.MemoryGateFlipped(ctx) {
+						cancel()
+						<-done
 						return false
-					case <-t.C:
 					}
+					if !time.Now().Before(deadline) {
+						cancel()
+						<-done
+						return false
+					}
+				case wake := <-done:
+					cancel()
+					if wake {
+						return false
+					}
+					if gap := min(time.Until(deadline), memCheckEvery-time.Since(t0)); gap > 0 {
+						t := time.NewTimer(gap)
+						select {
+						case <-ctx.Done():
+							t.Stop()
+							return true
+						case <-wakeCh:
+							t.Stop()
+							return false
+						case <-t.C:
+						}
+					}
+					goto nextWait
 				}
 			}
+		nextWait:
 		}
 	}
 	passTimer := time.NewTimer(interval)

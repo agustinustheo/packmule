@@ -80,6 +80,16 @@ type apiError struct {
 
 func (e *apiError) Error() string { return e.Msg }
 
+type opError struct{ err error }
+
+func (e *opError) Error() string { return e.err.Error() }
+func (e *opError) Unwrap() error { return e.err }
+
+func isAsyncOpErr(err error) bool {
+	var oe *opError
+	return errors.As(err, &oe)
+}
+
 func isNotFound(err error) bool {
 	var ae *apiError
 	return (errors.As(err, &ae) && ae.StatusCode == http.StatusNotFound) ||
@@ -247,7 +257,10 @@ func (d *Driver) do(ctx context.Context, method, path string, scoped bool, body,
 				opPath = "/1.0/operations/" + opMeta.ID
 			}
 		}
-		return resp.Header.Get("ETag"), d.waitOp(ctx, opPath)
+		if err := d.waitOp(ctx, opPath); err != nil {
+			return "", &opError{err: err}
+		}
+		return resp.Header.Get("ETag"), nil
 	}
 	if out != nil && len(env.Metadata) > 0 {
 		if err := json.Unmarshal(env.Metadata, out); err != nil {
@@ -448,7 +461,7 @@ func (d *Driver) List(ctx context.Context) ([]vm.Instance, error) {
 		return nil, err
 	}
 	var insts []incusInstance
-	if _, err := d.do(ctx, http.MethodGet, "/1.0/instances?recursion=2", true, nil, &insts, ""); err != nil {
+	if _, err := d.do(ctx, http.MethodGet, "/1.0/instances?recursion=1", true, nil, &insts, ""); err != nil {
 		return nil, fmt.Errorf("listing Incus VMs failed: %w", err)
 	}
 	var owned []incusInstance
@@ -460,8 +473,8 @@ func (d *Driver) List(ctx context.Context) ([]vm.Instance, error) {
 	visible := make([]vm.Instance, len(owned))
 	var wg sync.WaitGroup
 	for i, in := range owned {
-		if in.StatusCode == statusStopped || in.State != nil {
-			visible[i] = instanceToVM(in, in.State)
+		if in.StatusCode == statusStopped {
+			visible[i] = instanceToVM(in, nil)
 			continue
 		}
 		wg.Add(1)
@@ -640,7 +653,9 @@ func (d *Driver) CreateBase(ctx context.Context, name string, spec vm.BaseSpec) 
 	if imgRef.Local {
 		body["source"] = map[string]any{"type": "image", "alias": imgRef.Alias}
 		if _, err := d.do(ctx, http.MethodPost, "/1.0/instances", true, body, nil, ""); err != nil {
-			d.cleanupPartial(name)
+			if isAsyncOpErr(err) {
+				d.cleanupPartial(name)
+			}
 			return fmt.Errorf("creating base VM %s from local image %q failed: %w", name, imgRef.Alias, err)
 		}
 		return nil
@@ -659,13 +674,17 @@ func (d *Driver) CreateBase(ctx context.Context, name string, spec vm.BaseSpec) 
 	if _, err := d.do(ctx, http.MethodPost, "/1.0/instances", true, body, nil, ""); err == nil {
 		return nil
 	} else {
+		if isAsyncOpErr(err) {
+			d.cleanupPartial(name)
+		}
 		if fp := d.findCachedVMImage(ctx, imgRef); fp != "" {
 			body["source"] = map[string]any{"type": "image", "fingerprint": fp}
 			if _, cerr := d.do(ctx, http.MethodPost, "/1.0/instances", true, body, nil, ""); cerr == nil {
 				return nil
+			} else if isAsyncOpErr(cerr) {
+				d.cleanupPartial(name)
 			}
 		}
-		d.cleanupPartial(name)
 		return fmt.Errorf("creating base VM %s from %s failed: %w", name, imgRef.Alias, err)
 	}
 }
@@ -725,7 +744,9 @@ func (d *Driver) Clone(ctx context.Context, from, to string, spec vm.CloneSpec) 
 		"config": cfg, "devices": src.Devices, "source": srcSpec,
 	}
 	if _, err := d.do(ctx, http.MethodPost, "/1.0/instances", true, copyBody, nil, ""); err != nil {
-		d.cleanupPartial(to)
+		if isAsyncOpErr(err) {
+			d.cleanupPartial(to)
+		}
 		return fmt.Errorf("cloning %s to %s failed: %w", from, to, err)
 	}
 	if err := d.configureClone(ctx, to, baseSpec, spec); err != nil {
@@ -882,10 +903,28 @@ func (d *Driver) readGuestFile(ctx context.Context, name, guestPath string) (str
 	return strings.TrimSpace(string(b)), true
 }
 
+func (d *Driver) bootFailureDetail(ctx context.Context, name, failedText string) string {
+	pctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	out, _ := d.Shell(pctx, name, nil, "sh", "-c", "journalctl -u packmule-boot.service -n 25 --no-pager 2>/dev/null || true")
+	journal := strings.TrimSpace(string(out))
+	detail := strings.TrimSpace(failedText)
+	if detail != "" && journal != "" {
+		return detail + "\n" + journal
+	}
+	if detail != "" {
+		return detail
+	}
+	if journal != "" {
+		return journal
+	}
+	return "provisioning failed"
+}
+
 func (d *Driver) waitReady(ctx context.Context, name string) error {
 	ticker := time.NewTicker(readyPollInterval)
 	defer ticker.Stop()
-	stoppedCount, restarts := 0, 0
+	stoppedCount, restarts, polls := 0, 0, 0
 	for {
 		if st, err := d.getState(ctx, name); err == nil {
 			if st.StatusCode != statusRunning {
@@ -905,6 +944,7 @@ func (d *Driver) waitReady(ctx context.Context, name string) error {
 			}
 		}
 		if stoppedCount == 0 {
+			polls++
 			pctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 			_, ok := d.readGuestFile(pctx, name, "/run/packmule/ready")
 			if ok {
@@ -913,10 +953,24 @@ func (d *Driver) waitReady(ctx context.Context, name string) error {
 			}
 			if detail, failed := d.readGuestFile(pctx, name, "/run/packmule/failed"); failed {
 				cancel()
-				if detail == "" {
-					detail = "provisioning failed"
+				return fmt.Errorf("starting Incus VM %s failed: %s", name, d.bootFailureDetail(ctx, name, detail))
+			}
+			// Periodically check systemd unit state so an OOM-killed or SIGKILLed
+			// packmule-boot.service fails fast with its journal tail instead of
+			// waiting for start_timeout.
+			if polls%4 == 0 {
+				out, serr := d.Shell(pctx, name, nil, "sh", "-c",
+					`if systemctl is-failed --quiet packmule-boot.service 2>/dev/null; then echo FAILED; cat /run/packmule/failed 2>/dev/null || true; journalctl -u packmule-boot.service -n 25 --no-pager 2>/dev/null || true; fi`)
+				if serr == nil {
+					if rest, isFailed := strings.CutPrefix(strings.TrimSpace(string(out)), "FAILED"); isFailed {
+						cancel()
+						detail := strings.TrimSpace(rest)
+						if detail == "" {
+							detail = "provisioning failed"
+						}
+						return fmt.Errorf("starting Incus VM %s failed: %s", name, detail)
+					}
 				}
-				return fmt.Errorf("starting Incus VM %s failed: %s", name, detail)
 			}
 			cancel()
 		}
