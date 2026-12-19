@@ -9,7 +9,7 @@ test:
 lint:
 	go vet ./...
 	command -v shellcheck
-	shellcheck scripts/smoke.sh
+	shellcheck scripts/smoke.sh scripts/bench.sh
 	go test -count=1 -run TestShellcheck ./internal/guest
 	command -v vale
 	vale --minAlertLevel=error README.md AGENTS.md docs/pages
