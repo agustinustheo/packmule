@@ -81,8 +81,8 @@ cmd_status() {
   while read -r puser pargs; do
     case $puser in
       runner[0-9]*)
-        [[ $pargs == *Runner.Listener* ]] && listeners[$puser]=1
-        [[ $pargs == *Runner.Worker* ]] && workers[$puser]=1
+        if [[ $pargs == *Runner.Listener* ]]; then listeners[$puser]=1; fi
+        if [[ $pargs == *Runner.Worker* ]]; then workers[$puser]=1; fi
         ;;
     esac
   done < <(ps -eo user:32=,args= 2>/dev/null || true)
@@ -128,7 +128,7 @@ mount_opts() {
   local _dev mnt _fs opts _rest found=''
   [[ -r $mounts_file ]] || return 0
   while read -r _dev mnt _fs opts _rest; do
-    [[ $mnt == "$1" ]] && found=$opts
+    if [[ $mnt == "$1" ]]; then found=$opts; fi
   done < "$mounts_file"
   printf '%s\n' "$found"
 }
@@ -490,7 +490,7 @@ cmd_slot_warm() {
     PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin PACKMULE_WARM=1)
   local env_line
   while IFS= read -r env_line; do
-    [[ -n $env_line ]] && cmd+=("$env_line")
+    if [[ -n $env_line ]]; then cmd+=("$env_line"); fi
   done < <(runner_env "$home")
   command -v timeout >/dev/null 2>&1 && cmd+=(timeout -k 30 1800)
   local entered=$dir/.packmule-entered unit="packmule-warm-${slot}-$$.scope" unit_file=$lib/slot-$slot.warm.unit
@@ -695,7 +695,7 @@ cmd_configure() {
           printf '%s\n' "${clean_reason:0:120}" > "$etc/paused"
         fi
         ;;
-      keep_cache) [[ $decoded == 1 ]] && keep_cache=1 ;;
+      keep_cache) if [[ $decoded == 1 ]]; then keep_cache=1; fi ;;
       job_memory)
         [[ $decoded =~ ^[0-9]{1,15}$ ]] || die "job_memory '$decoded' is not valid"
         job_memory=$decoded
@@ -726,8 +726,8 @@ cmd_configure() {
   elif [[ $kind_val == runner ]]; then
     tune_cache_mount
   fi
-  ((restart_ssh)) && systemctl restart ssh.service
-  ((cgroup_rc != 10)) && printf '%s\n' "$hash" > "$etc/settings"
+  if ((restart_ssh)); then systemctl restart ssh.service; fi
+  if ((cgroup_rc != 10)); then printf '%s\n' "$hash" > "$etc/settings"; fi
   printf 'configured\n'
 }
 

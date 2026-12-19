@@ -214,7 +214,7 @@ prune() {
   local keep=$((slots + 1)) dir name t pfd count=0
   ((keep >= 6)) || keep=6
   for dir in "$worktrees"/*; do
-    [[ -d $dir ]] && count=$((count + 1))
+    if [[ -d $dir ]]; then count=$((count + 1)); fi
   done
   ((count > keep)) || return 0
   for dir in "$worktrees"/*; do
@@ -353,10 +353,10 @@ if [[ -s $HOME/.nvm/nvm.sh ]]; then
       nvm_ver=${nvm_want#[vV]}
       nvm_match=$(
         for cand in "$HOME/.nvm/versions/node/v${nvm_ver}" "$HOME/.nvm/versions/node/v${nvm_ver}."*; do
-          [[ -x $cand/bin/node ]] && printf '%s\n' "$cand"
+          if [[ -x $cand/bin/node ]]; then printf '%s\n' "$cand"; fi
         done | sort -V | tail -n 1
       )
-      [[ -n $nvm_match ]] && nvm_bin=$nvm_match/bin
+      if [[ -n $nvm_match ]]; then nvm_bin=$nvm_match/bin; fi
     fi
     if [[ -n $nvm_bin ]]; then
       node_setup="export PATH=\"$nvm_bin:\$PATH\" && { corepack enable > /dev/null 2>&1 || true; } && "
@@ -428,7 +428,7 @@ cfg_mem=0
 if [[ -r /etc/packmule/job_memory ]]; then
   raw_mem=$(<"/etc/packmule/job_memory")
   raw_mem=${raw_mem//[^0-9]/}
-  [[ $raw_mem =~ ^[0-9]{1,15}$ ]] && cfg_mem=$raw_mem
+  if [[ $raw_mem =~ ^[0-9]{1,15}$ ]]; then cfg_mem=$raw_mem; fi
 fi
 mem_limit=$cfg_mem
 if ((mem_set)); then
@@ -448,7 +448,7 @@ use_scope=0 mem_delegated=0
 if command -v systemd-run >/dev/null 2>&1 && [[ -S $runtime_dir/bus ]]; then
   use_scope=1
   user_cg=/sys/fs/cgroup/user.slice/user-${uid}.slice/user@${uid}.service
-  [[ -w $user_cg/cgroup.subtree_control ]] && grep -qw memory "$user_cg/cgroup.controllers" 2>/dev/null && mem_delegated=1
+  if [[ -w $user_cg/cgroup.subtree_control ]] && grep -qw memory "$user_cg/cgroup.controllers" 2>/dev/null; then mem_delegated=1; fi
 fi
 
 mem_enforced=0
