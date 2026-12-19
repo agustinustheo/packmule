@@ -16,8 +16,8 @@ func TestSystemReusesRecentSnapshotOnLinux(t *testing.T) {
 		t.Fatal(err)
 	}
 	firstDur := time.Since(t0)
-	if firstDur < 900*time.Millisecond {
-		t.Fatalf("first Sample took %s, expected ~1s measurement", firstDur)
+	if firstDur < sampleWindow*4/5 {
+		t.Fatalf("first Sample took %s, expected ~%s measurement", firstDur, sampleWindow)
 	}
 	// Simulate next agent pass 15s later: should reuse the cached snapshot with no 1s sleep.
 	s.mu.Lock()
@@ -29,7 +29,7 @@ func TestSystemReusesRecentSnapshotOnLinux(t *testing.T) {
 		t.Fatal(err)
 	}
 	secondDur := time.Since(t1)
-	if secondDur >= 500*time.Millisecond {
+	if secondDur >= sampleWindow/2 {
 		t.Fatalf("cached Sample took %s, expected immediate delta without sleeping", secondDur)
 	}
 	if l.MemAvailable <= 0 {
@@ -44,7 +44,7 @@ func TestSystemReusesRecentSnapshotOnLinux(t *testing.T) {
 	if _, err := s.Sample(context.Background(), []int{os.Getpid()}); err != nil {
 		t.Fatal(err)
 	}
-	if d := time.Since(t2); d < 900*time.Millisecond {
-		t.Fatalf("Sample with a new VM took %s, expected a fresh ~1s measurement", d)
+	if d := time.Since(t2); d < sampleWindow*4/5 {
+		t.Fatalf("Sample with a new VM took %s, expected a fresh ~%s measurement", d, sampleWindow)
 	}
 }

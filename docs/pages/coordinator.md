@@ -94,7 +94,7 @@ With `policy: packmule-only`, there is no external fallback. Keep `runs-on: ${{ 
 
 Agents report free slots to the coordinator. A routed job goes through three steps:
 
-1. `route` reserves one matching slot. It prefers slots whose caches are warm for the pool's current `runner.warm` files, then other idle slots of running VMs, then VMs that must start. Calls with the same `(repo, run, attempt, job_key)` reuse one reservation. Request one reservation per job; for a matrix, wrap `route` and the build in a reusable workflow with a unique `job_key` per leg.
+1. `route` reserves one matching slot. The coordinator ranks hosts by `host.preference` first (higher wins; default `0`). Within the same preference, it prefers slots with warm caches for the current `runner.warm` files, then other idle slots of running VMs, then VMs that must start. Calls with the same `(repo, run, attempt, job_key)` reuse one reservation. Request one reservation per job; for a matrix, wrap `route` and the build in a reusable workflow with a unique `job_key` per leg.
 2. The agent registers a JIT runner with that unique label.
 3. Once the runner is online on GitHub, the lease restarts and `route` outputs the label.
 

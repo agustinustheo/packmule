@@ -25,16 +25,13 @@ import (
 	"github.com/agustinustheo/packmule/internal/vm"
 )
 
-// version is set at build time with -ldflags "-X main.version=...".
-// Without it, a binary from `go install ...@vX.Y.Z` reports its module version.
 var version = "dev"
 
 func init() {
-	if version != "dev" {
-		return
-	}
-	if info, ok := debug.ReadBuildInfo(); ok && info.Main.Version != "" && info.Main.Version != "(devel)" {
-		version = info.Main.Version
+	if version == "dev" {
+		if info, ok := debug.ReadBuildInfo(); ok && info.Main.Version != "" && info.Main.Version != "(devel)" {
+			version = info.Main.Version
+		}
 	}
 }
 
@@ -94,11 +91,9 @@ func run(args []string, stdout, stderr io.Writer) (int, error) {
 			if len(args) < 2 {
 				return 2, errors.New("--config needs a file")
 			}
-			a.configPath = args[1]
-			args = args[2:]
+			a.configPath, args = args[1], args[2:]
 		case strings.HasPrefix(args[0], "--config="):
-			a.configPath = strings.TrimPrefix(args[0], "--config=")
-			args = args[1:]
+			a.configPath, args = strings.TrimPrefix(args[0], "--config="), args[1:]
 		case args[0] == "-h" || args[0] == "--help":
 			fmt.Fprint(stdout, usage)
 			return 0, nil
@@ -115,54 +110,34 @@ func run(args []string, stdout, stderr io.Writer) (int, error) {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	cmd, rest := args[0], args[1:]
-	switch cmd {
-	case "help":
-		fmt.Fprint(stdout, usage)
-		return 0, nil
-	case "version":
-		fmt.Fprintln(stdout, version)
-		return 0, nil
-	case "init":
-		return a.cmdInit(rest)
-	case "disable-sharing":
-		return a.cmdDisableSharing(ctx, rest)
-	case "doctor":
-		return a.cmdDoctor(ctx, rest)
-	case "up":
-		return a.cmdUp(ctx, rest)
-	case "agent":
-		return a.cmdAgent(ctx, rest)
-	case "coordinator":
-		return a.cmdCoordinator(ctx, rest)
-	case "status":
-		return a.cmdStatus(ctx, rest)
-	case "scale":
-		return a.cmdScale(ctx, rest)
-	case "down":
-		return a.cmdDown(ctx, rest)
-	case "destroy":
-		return a.cmdDestroy(ctx, rest)
-	case "run":
-		return a.cmdRun(ctx, rest)
-	case "targets":
-		return a.cmdTargets(ctx, rest)
-	case "key":
-		return a.cmdKey(rest)
-	case "shell":
-		return a.cmdShell(ctx, rest)
-	case "logs":
-		return a.cmdLogs(ctx, rest)
-	case "service":
-		return a.cmdService(ctx, rest)
-	default:
-		return 2, fmt.Errorf("unknown command %q. See `packmule --help`", cmd)
+	dispatch := map[string]func(context.Context, []string) (int, error){
+		"help":            func(context.Context, []string) (int, error) { fmt.Fprint(stdout, usage); return 0, nil },
+		"version":         func(context.Context, []string) (int, error) { fmt.Fprintln(stdout, version); return 0, nil },
+		"init":            func(_ context.Context, r []string) (int, error) { return a.cmdInit(r) },
+		"disable-sharing": a.cmdDisableSharing,
+		"doctor":          a.cmdDoctor,
+		"up":              a.cmdUp,
+		"agent":           a.cmdAgent,
+		"coordinator":     a.cmdCoordinator,
+		"status":          a.cmdStatus,
+		"scale":           a.cmdScale,
+		"down":            a.cmdDown,
+		"destroy":         a.cmdDestroy,
+		"run":             a.cmdRun,
+		"targets":         a.cmdTargets,
+		"key":             func(_ context.Context, r []string) (int, error) { return a.cmdKey(r) },
+		"shell":           a.cmdShell,
+		"logs":            a.cmdLogs,
+		"service":         a.cmdService,
 	}
+	fn := dispatch[args[0]]
+	if fn == nil {
+		return 2, fmt.Errorf("unknown command %q. See `packmule --help`", args[0])
+	}
+	return fn(ctx, args[1:])
 }
 
-func (a *app) load() (*config.Config, error) {
-	return config.Load(a.configPath)
-}
+func (a *app) load() (*config.Config, error) { return config.Load(a.configPath) }
 
 func (a *app) loadWithState() (*config.Config, *state.Store, error) {
 	cfg, err := a.load()
@@ -170,10 +145,7 @@ func (a *app) loadWithState() (*config.Config, *state.Store, error) {
 		return nil, nil, err
 	}
 	st, err := state.Open(cfg.Host.StateDir)
-	if err != nil {
-		return nil, nil, err
-	}
-	return cfg, st, nil
+	return cfg, st, err
 }
 
 func newFlags(name, synopsis string) *flag.FlagSet {
@@ -185,8 +157,7 @@ func newFlags(name, synopsis string) *flag.FlagSet {
 	return fs
 }
 
-// parseFlags parses subcommand flags. When ok is false, the caller returns code.
-func parseFlags(fs *flag.FlagSet, args []string) (ok bool, code int) {
+func parseFlags(fs *flag.FlagSet, args []string) (bool, int) {
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return false, 0
@@ -196,7 +167,6 @@ func parseFlags(fs *flag.FlagSet, args []string) (ok bool, code int) {
 	return true, 0
 }
 
-// vmDriverFor returns the configured VM driver.
 func vmDriverFor(cfg *config.Config, logw io.Writer) vm.Driver {
 	if cfg.IsIncus() {
 		return incusFor(cfg, logw)
@@ -204,29 +174,18 @@ func vmDriverFor(cfg *config.Config, logw io.Writer) vm.Driver {
 	return limactlFor(cfg, logw)
 }
 
-// incusFor returns the Incus driver for a config.
 func incusFor(cfg *config.Config, logw io.Writer) *incus.Driver {
 	return &incus.Driver{
-		Socket:       cfg.Incus.Socket,
-		Project:      cfg.Incus.Project,
-		StoragePool:  cfg.Incus.StoragePool,
-		Network:      cfg.Incus.Network,
-		StateDir:     cfg.Host.StateDir,
-		Owner:        cfg.FleetOwner(),
-		StartTimeout: cfg.Incus.StartTimeout.D(),
-		Log:          logw,
+		Socket: cfg.Incus.Socket, Project: cfg.Incus.Project, StoragePool: cfg.Incus.StoragePool,
+		Network: cfg.Incus.Network, StateDir: cfg.Host.StateDir, Owner: cfg.FleetOwner(),
+		StartTimeout: cfg.Incus.StartTimeout.D(), Log: logw,
 	}
 }
 
-// limactlFor returns the Lima driver for a config.
 func limactlFor(cfg *config.Config, logw io.Writer) *lima.Limactl {
 	return &lima.Limactl{
-		Path:         cfg.Lima.Limactl,
-		Home:         cfg.Lima.Home,
-		StateDir:     cfg.Host.StateDir,
-		Owner:        cfg.FleetOwner(),
-		StartTimeout: cfg.Lima.StartTimeout.D().String(),
-		Log:          logw,
+		Path: cfg.Lima.Limactl, Home: cfg.Lima.Home, StateDir: cfg.Host.StateDir,
+		Owner: cfg.FleetOwner(), StartTimeout: cfg.Lima.StartTimeout.D().String(), Log: logw,
 	}
 }
 
@@ -238,13 +197,7 @@ func githubFor(cfg *config.Config) *github.Client {
 }
 
 func (a *app) manager(cfg *config.Config, st *state.Store, logger *log.Logger, vmLog io.Writer) *fleet.Manager {
-	m := &fleet.Manager{
-		Cfg:     cfg,
-		VM:      vmDriverFor(cfg, vmLog),
-		Store:   st,
-		Sampler: &hostload.System{},
-		Log:     logger,
-	}
+	m := &fleet.Manager{Cfg: cfg, VM: vmDriverFor(cfg, vmLog), Store: st, Sampler: &hostload.System{}, Log: logger}
 	if cfg.HasRunnerPools() {
 		m.GH = githubFor(cfg)
 	}

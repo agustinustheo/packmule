@@ -3,7 +3,6 @@
 package hostload
 
 import (
-	"bufio"
 	"context"
 	"fmt"
 	"os"
@@ -11,14 +10,26 @@ import (
 	"time"
 )
 
-// System samples the real host. Reusing one System across passes lets Linux
-// compute CPU from the previous snapshot when it is 1-30 s old and the same VMs
-// run, avoiding a 1 s sleep on every pass.
+var sampleWindow = time.Second
+
+// System samples the real Linux host, reusing the prior CPU snapshot when 1-30s
+// old with the same VM PIDs so agent passes avoid sleeping.
 type System struct {
 	mu     sync.Mutex
 	prevAt time.Time
 	prev   cpuTimes
 	prevVM map[int]uint64
+}
+
+// Start seeds the initial CPU snapshot at agent startup.
+func (s *System) Start(context.Context, time.Duration) {
+	if c, err := readCPU(); err == nil {
+		s.mu.Lock()
+		if s.prevAt.IsZero() {
+			s.prev, s.prevAt = c, time.Now()
+		}
+		s.mu.Unlock()
+	}
 }
 
 func readCPU() (cpuTimes, error) {
@@ -29,47 +40,44 @@ func readCPU() (cpuTimes, error) {
 	return parseProcStat(string(data))
 }
 
-func procTicks(pid int) uint64 {
-	data, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
-	if err != nil {
-		return 0
-	}
-	return parsePIDStat(string(data))
-}
-
 func readVMTicks(pids []int) map[int]uint64 {
 	if len(pids) == 0 {
 		return nil
 	}
 	m := make(map[int]uint64, len(pids))
 	for _, p := range pids {
-		m[p] = procTicks(p)
+		if data, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", p)); err == nil {
+			m[p] = parsePIDStat(string(data))
+		}
 	}
 	return m
 }
 
-func memAvailable() (int64, error) {
-	f, err := os.Open("/proc/meminfo")
+func readMeminfo() (avail, total int64, err error) {
+	b, err := os.ReadFile("/proc/meminfo")
 	if err != nil {
-		return 0, err
+		return 0, 0, err
 	}
-	defer f.Close()
-	return parseMeminfo(bufio.NewScanner(f))
+	return parseMeminfoBytes(string(b))
 }
 
-// Sample measures CPU and available memory. When called again within 1-30 s on
-// the same System with the same VMs, it computes CPU from the previous snapshot
-// without sleeping.
+func readMemoryPSI() (float64, string) {
+	b, err := os.ReadFile("/proc/pressure/memory")
+	if err != nil {
+		return -1, ""
+	}
+	s := string(b)
+	v := psiValue(s)
+	return v, psiLevel(v)
+}
+
 func (s *System) Sample(ctx context.Context, vmPIDs []int) (Load, error) {
 	now := time.Now()
 	s.mu.Lock()
 	age := now.Sub(s.prevAt)
-	havePrev := !s.prevAt.IsZero() && age >= time.Second && age <= 30*time.Second
-	a := s.prev
-	prevVM := s.prevVM
+	havePrev := !s.prevAt.IsZero() && age >= sampleWindow && age <= 30*time.Second
+	a, prevVM := s.prev, s.prevVM
 	s.mu.Unlock()
-	// A VM that started or stopped since the snapshot used CPU that the
-	// snapshot cannot count, which would look like CPU outside the VMs.
 	if len(prevVM) != len(vmPIDs) {
 		havePrev = false
 	}
@@ -78,15 +86,13 @@ func (s *System) Sample(ctx context.Context, vmPIDs []int) (Load, error) {
 			havePrev = false
 		}
 	}
-
 	if !havePrev {
 		var err error
-		a, err = readCPU()
-		if err != nil {
+		if a, err = readCPU(); err != nil {
 			return Load{}, err
 		}
 		prevVM = readVMTicks(vmPIDs)
-		timer := time.NewTimer(time.Second)
+		timer := time.NewTimer(sampleWindow)
 		select {
 		case <-ctx.Done():
 			timer.Stop()
@@ -95,17 +101,13 @@ func (s *System) Sample(ctx context.Context, vmPIDs []int) (Load, error) {
 		}
 		now = time.Now()
 	}
-
 	b, err := readCPU()
 	if err != nil {
 		return Load{}, err
 	}
 	curVM := readVMTicks(vmPIDs)
-
 	s.mu.Lock()
-	s.prevAt = now
-	s.prev = b
-	s.prevVM = curVM
+	s.prevAt, s.prev, s.prevVM = now, b, curVM
 	s.mu.Unlock()
 
 	var l Load
@@ -124,32 +126,19 @@ func (s *System) Sample(ctx context.Context, vmPIDs []int) (Load, error) {
 			l.VMCPUPercent = min(100*float64(vmDelta)/total, l.CPUPercent)
 		}
 	}
-	if l.MemAvailable, err = memAvailable(); err != nil {
+	if l.MemAvailable, l.MemTotal, err = readMeminfo(); err != nil {
 		return Load{}, err
 	}
-	if f, err := os.Open("/proc/meminfo"); err == nil {
-		l.MemTotal, _ = meminfoField(bufio.NewScanner(f), "MemTotal:")
-		f.Close()
-	}
-	// Kernels without PSI have no such file; reserve_memory still applies.
-	l.MemPSI = -1
-	if psi, err := os.ReadFile("/proc/pressure/memory"); err == nil {
-		l.MemPressure = parsePSI(string(psi))
-		l.MemPSI = psiValue(string(psi))
-	}
+	l.MemPSI, l.MemPressure = readMemoryPSI()
 	return l, nil
 }
 
-// SampleMemory reads only available memory and Linux memory PSI without sleeping.
+// SampleMemory reads available memory and Linux memory PSI without sleeping.
 func (*System) SampleMemory(_ context.Context) (Load, error) {
-	avail, err := memAvailable()
+	avail, total, err := readMeminfo()
 	if err != nil {
 		return Load{}, err
 	}
-	l := Load{MemAvailable: avail, MemPSI: -1}
-	if psi, err := os.ReadFile("/proc/pressure/memory"); err == nil {
-		l.MemPressure = parsePSI(string(psi))
-		l.MemPSI = psiValue(string(psi))
-	}
-	return l, nil
+	psi, press := readMemoryPSI()
+	return Load{MemAvailable: avail, MemTotal: total, MemPSI: psi, MemPressure: press}, nil
 }

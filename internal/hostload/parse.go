@@ -3,7 +3,6 @@ package hostload
 import (
 	"bufio"
 	"fmt"
-	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -11,40 +10,90 @@ import (
 
 type cpuTimes struct{ busy, total uint64 }
 
-var (
-	topCPU  = regexp.MustCompile(`CPU usage:\s*([0-9.]+)% user,\s*([0-9.]+)% sys`)
-	hidIdle = regexp.MustCompile(`"HIDIdleTime"\s*=\s*([0-9]+)`)
-	psiSome = regexp.MustCompile(`(?m)^some\s.*\bavg10=([0-9.]+)`)
-	// The system-wide count in `pmset -g assertions`.
-	displayAssert = regexp.MustCompile(`(?m)^\s*PreventUserIdleDisplaySleep\s+([0-9]+)\s*$`)
-	pageSize      = regexp.MustCompile(`page size of ([0-9]+) bytes`)
-	vmLine        = regexp.MustCompile(`^(Pages free|Pages inactive|Pages speculative|Pages purgeable):\s+([0-9]+)`)
-)
-
 func parseTop(out string) (float64, error) {
-	m := topCPU.FindAllStringSubmatch(out, -1)
-	if len(m) == 0 {
+	var user, sys float64
+	found := false
+	for _, line := range strings.Split(out, "\n") {
+		idx := strings.Index(line, "CPU usage:")
+		if idx < 0 {
+			continue
+		}
+		fields := strings.Fields(line[idx+len("CPU usage:"):])
+		if len(fields) >= 4 {
+			u, err1 := strconv.ParseFloat(strings.TrimSuffix(fields[0], "%"), 64)
+			s, err2 := strconv.ParseFloat(strings.TrimSuffix(fields[2], "%"), 64)
+			if err1 == nil && err2 == nil {
+				user, sys, found = u, s, true
+			}
+		}
+	}
+	if !found {
 		return 0, fmt.Errorf("top printed no CPU usage line")
 	}
-	last := m[len(m)-1]
-	u, _ := strconv.ParseFloat(last[1], 64)
-	s, _ := strconv.ParseFloat(last[2], 64)
-	return u + s, nil
+	return user + sys, nil
+}
+
+// parseIOStatCPU parses the final 1-second sample row of `iostat -C -n 0 -c 2 -w 1`
+// on macOS, returning host-wide user + sys CPU percentage.
+func parseIOStatCPU(out string) (float64, error) {
+	usIdx, syIdx := -1, -1
+	var pct float64
+	rows := 0
+	for _, line := range strings.Split(out, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 2 {
+			continue
+		}
+		if usIdx < 0 {
+			for i, f := range fields {
+				if f == "us" {
+					usIdx = i
+				} else if f == "sy" {
+					syIdx = i
+				}
+			}
+			continue
+		}
+		if len(fields) <= max(usIdx, syIdx) {
+			continue
+		}
+		u, err1 := strconv.ParseFloat(fields[usIdx], 64)
+		s, err2 := strconv.ParseFloat(fields[syIdx], 64)
+		if err1 == nil && err2 == nil {
+			pct = min(100, max(0, u+s))
+			rows++
+		}
+	}
+	if rows < 2 {
+		return 0, fmt.Errorf("iostat printed fewer than 2 CPU samples")
+	}
+	return pct, nil
 }
 
 func parseVMStat(out string) (int64, error) {
 	ps := int64(16384)
-	if m := pageSize.FindStringSubmatch(out); m != nil {
-		ps, _ = strconv.ParseInt(m[1], 10, 64)
+	if i := strings.Index(out, "page size of "); i >= 0 {
+		rest := out[i+len("page size of "):]
+		if f := strings.Fields(rest); len(f) > 0 {
+			if n, err := strconv.ParseInt(f[0], 10, 64); err == nil && n > 0 {
+				ps = n
+			}
+		}
 	}
 	var pages int64
 	found := false
 	for _, line := range strings.Split(out, "\n") {
-		if m := vmLine.FindStringSubmatch(strings.TrimSpace(line)); m != nil {
-			n, _ := strconv.ParseInt(m[2], 10, 64)
-			if m[1] != "Pages purgeable" {
+		k, v, ok := strings.Cut(strings.TrimSpace(line), ":")
+		if !ok {
+			continue
+		}
+		switch k {
+		case "Pages free", "Pages inactive", "Pages speculative":
+			if n, err := strconv.ParseInt(strings.TrimSuffix(strings.TrimSpace(v), "."), 10, 64); err == nil {
 				pages += n
+				found = true
 			}
+		case "Pages purgeable":
 			found = true
 		}
 	}
@@ -55,42 +104,53 @@ func parseVMStat(out string) (int64, error) {
 }
 
 func parseIdle(out string) (time.Duration, bool) {
-	m := hidIdle.FindStringSubmatch(out)
-	if m == nil {
-		return 0, false
+	for _, line := range strings.Split(out, "\n") {
+		if i := strings.Index(line, `"HIDIdleTime"`); i >= 0 {
+			if _, rhs, ok := strings.Cut(line[i:], "="); ok {
+				if ns, err := strconv.ParseInt(strings.TrimSpace(rhs), 10, 64); err == nil {
+					return time.Duration(ns), true
+				}
+			}
+		}
 	}
-	ns, err := strconv.ParseInt(m[1], 10, 64)
-	if err != nil {
-		return 0, false
-	}
-	return time.Duration(ns), true
+	return 0, false
 }
 
-func parseVMCPU(out string, ncpu int) float64 {
-	var sum float64
+func parsePSCPU(out string, ncpu int) (total, vm float64) {
+	if ncpu < 1 {
+		ncpu = 1
+	}
 	for _, line := range strings.Split(out, "\n") {
 		f := strings.Fields(line)
 		if len(f) < 2 {
 			continue
 		}
+		v, err := strconv.ParseFloat(f[0], 64)
+		if err != nil {
+			continue
+		}
+		total += v
 		if strings.Contains(line, "com.apple.Virtualization.VirtualMachine") || strings.Contains(line, "qemu-system") {
-			v, _ := strconv.ParseFloat(f[0], 64)
-			sum += v
+			vm += v
 		}
 	}
-	return sum / float64(ncpu)
+	return min(100, total/float64(ncpu)), min(100, vm/float64(ncpu))
+}
+
+func parseVMCPU(out string, ncpu int) float64 {
+	_, vm := parsePSCPU(out, ncpu)
+	return vm
 }
 
 func pressureLevel(v string) string {
 	switch strings.TrimSpace(v) {
-	case "1":
-		return "normal"
 	case "2":
 		return "warning"
 	case "4":
 		return "critical"
+	default:
+		return "normal"
 	}
-	return "normal"
 }
 
 func parseProcStat(data string) (cpuTimes, error) {
@@ -105,7 +165,6 @@ func parseProcStat(data string) (cpuTimes, error) {
 		if err != nil {
 			return cpuTimes{}, fmt.Errorf("/proc/stat value %q is not a number", s)
 		}
-		// guest and guest_nice are already part of user and nice.
 		if i >= 8 {
 			continue
 		}
@@ -131,51 +190,87 @@ func parsePIDStat(data string) uint64 {
 	return u + s
 }
 
-func parseMeminfo(sc *bufio.Scanner) (int64, error) {
-	return meminfoField(sc, "MemAvailable:")
-}
-
-// meminfoField returns a field of /proc/meminfo, such as MemTotal:, in bytes.
-func meminfoField(sc *bufio.Scanner, field string) (int64, error) {
+func meminfoField(sc *bufio.Scanner, key string) (int64, error) {
 	for sc.Scan() {
 		f := strings.Fields(sc.Text())
-		if len(f) >= 2 && f[0] == field {
+		if len(f) >= 2 && f[0] == key {
 			kb, err := strconv.ParseInt(f[1], 10, 64)
-			if err != nil {
-				return 0, err
-			}
-			return kb * 1024, nil
+			return kb * 1024, err
 		}
 	}
-	return 0, fmt.Errorf("/proc/meminfo has no %s line", field)
+	return 0, fmt.Errorf("/proc/meminfo has no %s line", key)
 }
 
-// parseDisplayAwake reads `pmset -g assertions`: true when an app holds
-// PreventUserIdleDisplaySleep.
+func parseMeminfo(sc *bufio.Scanner) (int64, error) { return meminfoField(sc, "MemAvailable:") }
+
+func parseMeminfoBytes(data string) (avail, total int64, err error) {
+	haveAvail := false
+	for _, line := range strings.Split(data, "\n") {
+		f := strings.Fields(line)
+		if len(f) < 2 {
+			continue
+		}
+		switch f[0] {
+		case "MemAvailable:":
+			if kb, perr := strconv.ParseInt(f[1], 10, 64); perr == nil {
+				avail, haveAvail = kb*1024, true
+			}
+		case "MemTotal:":
+			if kb, perr := strconv.ParseInt(f[1], 10, 64); perr == nil {
+				total = kb * 1024
+			}
+		}
+		if haveAvail && total > 0 {
+			break
+		}
+	}
+	if !haveAvail {
+		return 0, total, fmt.Errorf("/proc/meminfo has no MemAvailable: line")
+	}
+	return avail, total, nil
+}
+
 func parseDisplayAwake(out string) bool {
-	m := displayAssert.FindStringSubmatch(out)
-	return m != nil && m[1] != "0"
+	for _, line := range strings.Split(out, "\n") {
+		f := strings.Fields(line)
+		if len(f) == 2 && f[0] == "PreventUserIdleDisplaySleep" {
+			return f[1] != "0"
+		}
+	}
+	return false
 }
 
-// psiValue returns the "some avg10" value of a PSI file, or -1.
+// ParsePSIAvg10 extracts the some/full avg10 percentages from a Linux PSI file.
+func ParsePSIAvg10(out string) (some, full float64, ok bool) {
+	some = -1
+	for _, line := range strings.Split(out, "\n") {
+		f := strings.Fields(line)
+		if len(f) < 2 {
+			continue
+		}
+		for _, tok := range f[1:] {
+			if raw, found := strings.CutPrefix(tok, "avg10="); found {
+				if v, err := strconv.ParseFloat(raw, 64); err == nil {
+					switch f[0] {
+					case "some":
+						some, ok = v, true
+					case "full":
+						full = v
+					}
+				}
+				break
+			}
+		}
+	}
+	return some, full, ok
+}
+
 func psiValue(out string) float64 {
-	m := psiSome.FindStringSubmatch(out)
-	if m == nil {
-		return -1
-	}
-	v, err := strconv.ParseFloat(m[1], 64)
-	if err != nil {
-		return -1
-	}
-	return v
+	some, _, _ := ParsePSIAvg10(out)
+	return some
 }
 
-// parsePSI reads /proc/pressure/memory. The "some avg10" value is the share of
-// the last 10 seconds in which a task waited for memory. Above 10% is a
-// warning and above 30% is critical, as on macOS. It returns "" when the line
-// is missing.
-func parsePSI(out string) string {
-	v := psiValue(out)
+func psiLevel(v float64) string {
 	switch {
 	case v < 0:
 		return ""
@@ -183,6 +278,9 @@ func parsePSI(out string) string {
 		return "critical"
 	case v > 10:
 		return "warning"
+	default:
+		return "normal"
 	}
-	return "normal"
 }
+
+func parsePSI(out string) string { return psiLevel(psiValue(out)) }

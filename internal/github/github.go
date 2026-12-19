@@ -19,22 +19,39 @@ import (
 	"time"
 )
 
+// PooledTransport returns an HTTP transport tuned for parallel API calls.
+func PooledTransport() *http.Transport {
+	t := http.DefaultTransport.(*http.Transport).Clone()
+	t.MaxIdleConns = 64
+	t.MaxIdleConnsPerHost = 16
+	t.IdleConnTimeout = 90 * time.Second
+	return t
+}
+
+var defaultHTTPClient = &http.Client{Timeout: 30 * time.Second, Transport: PooledTransport()}
+
+type etagEntry struct {
+	etag string
+	body []byte
+}
+
 // Client calls the GitHub REST API.
 type Client struct {
 	BaseURL string
 	HTTP    *http.Client
-	// Token returns the API token. It is called before each request so a
-	// rotated token is picked up.
-	Token func(ctx context.Context) (string, error)
+	Token   func(ctx context.Context) (string, error)
+
+	etagMu sync.Mutex
+	etags  map[string]etagEntry
 }
 
-// CachedTokenSource reads a bearer token from env or by running command,
-// caching the command output for five minutes. When quiet is true, command
-// stderr and arguments are omitted from errors.
+// CachedTokenSource reads a bearer token from env or command, caching command output for 5m.
 func CachedTokenSource(label, configField, env string, command []string, quiet bool, failHint string) func(ctx context.Context) (string, error) {
-	var mu sync.Mutex
-	var cached string
-	var at time.Time
+	var (
+		mu     sync.Mutex
+		cached string
+		at     time.Time
+	)
 	return func(ctx context.Context) (string, error) {
 		if env != "" {
 			if v := strings.TrimSpace(os.Getenv(env)); v != "" {
@@ -77,14 +94,10 @@ func CachedTokenSource(label, configField, env string, command []string, quiet b
 	}
 }
 
-// TokenSource finds a token in an environment variable, or else by running a
-// command such as `gh auth token`. It caches the token for five minutes.
 func TokenSource(env string, command []string) func(ctx context.Context) (string, error) {
 	return CachedTokenSource("GitHub", "github.token_command", env, command, false,
 		fmt.Sprintf(" Set %s or log in with `gh auth login`", env))
 }
-
-var defaultHTTPClient = &http.Client{Timeout: 30 * time.Second}
 
 // APIError is a GitHub response with an error status.
 type APIError struct {
@@ -98,6 +111,10 @@ func (e *APIError) Error() string {
 }
 
 func (c *Client) do(ctx context.Context, method, path string, body, out any) error {
+	return c.doOpts(ctx, method, path, body, out, false)
+}
+
+func (c *Client) doOpts(ctx context.Context, method, path string, body, out any, useETag bool) error {
 	tok, err := c.Token(ctx)
 	if err != nil {
 		return err
@@ -121,6 +138,15 @@ func (c *Client) do(ctx context.Context, method, path string, body, out any) err
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
+	var cached etagEntry
+	if useETag && method == http.MethodGet {
+		c.etagMu.Lock()
+		cached = c.etags[path]
+		c.etagMu.Unlock()
+		if cached.etag != "" {
+			req.Header.Set("If-None-Match", cached.etag)
+		}
+	}
 	hc := c.HTTP
 	if hc == nil {
 		hc = defaultHTTPClient
@@ -130,19 +156,33 @@ func (c *Client) do(ctx context.Context, method, path string, body, out any) err
 		return fmt.Errorf("GitHub %s %s: %w", method, path, err)
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotModified && len(cached.body) > 0 {
+		if out != nil {
+			return json.Unmarshal(cached.body, out)
+		}
+		return nil
+	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, 32<<20))
 	if err != nil {
 		return err
 	}
 	if resp.StatusCode >= 300 {
-		var e struct {
-			Message string `json:"message"`
-		}
+		var e struct{ Message string `json:"message"` }
 		_ = json.Unmarshal(data, &e)
 		if e.Message == "" {
 			e.Message = http.StatusText(resp.StatusCode)
 		}
 		return &APIError{Method: method, Path: path, Status: resp.StatusCode, Message: e.Message}
+	}
+	if useETag && method == http.MethodGet {
+		if et := resp.Header.Get("ETag"); et != "" {
+			c.etagMu.Lock()
+			if c.etags == nil || len(c.etags) >= 256 {
+				c.etags = map[string]etagEntry{}
+			}
+			c.etags[path] = etagEntry{etag: et, body: data}
+			c.etagMu.Unlock()
+		}
 	}
 	if out != nil && len(data) > 0 {
 		if err := json.Unmarshal(data, out); err != nil {
@@ -152,7 +192,6 @@ func (c *Client) do(ctx context.Context, method, path string, body, out any) err
 	return nil
 }
 
-// Runner is a registered self-hosted runner.
 type Runner struct {
 	ID     int64  `json:"id"`
 	Name   string `json:"name"`
@@ -160,20 +199,13 @@ type Runner struct {
 	Busy   bool   `json:"busy"`
 }
 
-// JITConfig is a just-in-time runner registration.
 type JITConfig struct {
 	Runner           Runner `json:"runner"`
 	EncodedJITConfig string `json:"encoded_jit_config"`
 }
 
-// GenerateJITConfig registers a single-use runner. Scope is "repos/o/r" or "orgs/o".
 func (c *Client) GenerateJITConfig(ctx context.Context, scope, name string, labels []string, group int, workFolder string) (*JITConfig, error) {
-	body := map[string]any{
-		"name":            name,
-		"runner_group_id": group,
-		"labels":          labels,
-		"work_folder":     workFolder,
-	}
+	body := map[string]any{"name": name, "runner_group_id": group, "labels": labels, "work_folder": workFolder}
 	var out JITConfig
 	if err := c.do(ctx, http.MethodPost, scope+"/actions/runners/generate-jitconfig", body, &out); err != nil {
 		return nil, err
@@ -184,83 +216,130 @@ func (c *Client) GenerateJITConfig(ctx context.Context, scope, name string, labe
 	return &out, nil
 }
 
-// GetRunner checks a known registration without enumerating the whole fleet.
 func (c *Client) GetRunner(ctx context.Context, scope string, id int64) (Runner, error) {
 	var r Runner
-	err := c.do(ctx, http.MethodGet, fmt.Sprintf("%s/actions/runners/%d", scope, id), nil, &r)
-	return r, err
+	return r, c.do(ctx, http.MethodGet, fmt.Sprintf("%s/actions/runners/%d", scope, id), nil, &r)
 }
 
-// ListRunners returns all self-hosted runners of a scope.
 func (c *Client) ListRunners(ctx context.Context, scope string) ([]Runner, error) {
-	var all []Runner
-	for page := 1; page <= 20; page++ {
-		var out struct {
-			TotalCount int      `json:"total_count"`
-			Runners    []Runner `json:"runners"`
+	type pageResp struct {
+		TotalCount int      `json:"total_count"`
+		Runners    []Runner `json:"runners"`
+	}
+	var first pageResp
+	if err := c.do(ctx, http.MethodGet, scope+"/actions/runners?per_page=100&page=1", nil, &first); err != nil {
+		return nil, err
+	}
+	if len(first.Runners) < 100 || len(first.Runners) >= first.TotalCount {
+		return first.Runners, nil
+	}
+	pages := min(20, (first.TotalCount+99)/100)
+	rest := make([][]Runner, pages-1)
+	errs := make([]error, pages-1)
+	var wg sync.WaitGroup
+	for p := 2; p <= pages; p++ {
+		wg.Add(1)
+		go func(page int) {
+			defer wg.Done()
+			var out pageResp
+			errs[page-2] = c.do(ctx, http.MethodGet, fmt.Sprintf("%s/actions/runners?per_page=100&page=%d", scope, page), nil, &out)
+			rest[page-2] = out.Runners
+		}(p)
+	}
+	wg.Wait()
+	all := first.Runners
+	for i := range rest {
+		if errs[i] != nil {
+			return nil, errs[i]
 		}
-		if err := c.do(ctx, http.MethodGet, fmt.Sprintf("%s/actions/runners?per_page=100&page=%d", scope, page), nil, &out); err != nil {
-			return nil, err
-		}
-		all = append(all, out.Runners...)
-		if len(out.Runners) < 100 || len(all) >= out.TotalCount {
-			break
-		}
+		all = append(all, rest[i]...)
 	}
 	return all, nil
 }
 
-// DeleteRunner removes a runner. GitHub refuses while the runner runs a job.
 func (c *Client) DeleteRunner(ctx context.Context, scope string, id int64) error {
 	return c.do(ctx, http.MethodDelete, fmt.Sprintf("%s/actions/runners/%d", scope, id), nil, nil)
 }
 
-// Job is a workflow job.
 type Job struct {
 	ID     int64    `json:"id"`
 	Status string   `json:"status"`
 	Labels []string `json:"labels"`
 }
 
-// QueuedJobs returns the jobs that wait for a runner in a repository. It looks
-// at up to maxRuns queued and maxRuns in-progress runs, because a run with one
-// finished job is in progress while its next job waits.
+// QueuedJobs returns jobs waiting for a runner in repo using parallel ETag-cached requests.
 func (c *Client) QueuedJobs(ctx context.Context, repo string, maxRuns int) ([]Job, error) {
-	var jobs []Job
-	for _, status := range []string{"queued", "in_progress"} {
-		var runs struct {
-			WorkflowRuns []struct {
-				ID int64 `json:"id"`
-			} `json:"workflow_runs"`
-		}
-		q := url.Values{"status": {status}, "per_page": {fmt.Sprint(maxRuns)}}
-		if err := c.do(ctx, http.MethodGet, "repos/"+repo+"/actions/runs?"+q.Encode(), nil, &runs); err != nil {
-			return nil, err
-		}
-		for _, r := range runs.WorkflowRuns {
-			var out struct {
-				Jobs []Job `json:"jobs"`
+	statuses := []string{"queued", "in_progress"}
+	runLists := make([][]int64, len(statuses))
+	listErrs := make([]error, len(statuses))
+	var wg sync.WaitGroup
+	for i, st := range statuses {
+		wg.Add(1)
+		go func(idx int, status string) {
+			defer wg.Done()
+			var runs struct {
+				WorkflowRuns []struct{ ID int64 `json:"id"` } `json:"workflow_runs"`
 			}
-			path := fmt.Sprintf("repos/%s/actions/runs/%d/jobs?filter=latest&per_page=100", repo, r.ID)
-			if err := c.do(ctx, http.MethodGet, path, nil, &out); err != nil {
-				return nil, err
+			q := url.Values{"status": {status}, "per_page": {fmt.Sprint(maxRuns)}}
+			if err := c.doOpts(ctx, http.MethodGet, "repos/"+repo+"/actions/runs?"+q.Encode(), nil, &runs, true); err != nil {
+				listErrs[idx] = err
+				return
+			}
+			ids := make([]int64, len(runs.WorkflowRuns))
+			for j, r := range runs.WorkflowRuns {
+				ids[j] = r.ID
+			}
+			runLists[idx] = ids
+		}(i, st)
+	}
+	wg.Wait()
+	var runIDs []int64
+	for i, ids := range runLists {
+		if listErrs[i] != nil {
+			return nil, listErrs[i]
+		}
+		runIDs = append(runIDs, ids...)
+	}
+	if len(runIDs) == 0 {
+		return nil, nil
+	}
+	perRun := make([][]Job, len(runIDs))
+	jobErrs := make([]error, len(runIDs))
+	sem := make(chan struct{}, 8)
+	for i, id := range runIDs {
+		wg.Add(1)
+		sem <- struct{}{}
+		go func(idx int, runID int64) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			var out struct{ Jobs []Job `json:"jobs"` }
+			path := fmt.Sprintf("repos/%s/actions/runs/%d/jobs?filter=latest&per_page=100", repo, runID)
+			if err := c.doOpts(ctx, http.MethodGet, path, nil, &out, true); err != nil {
+				jobErrs[idx] = err
+				return
 			}
 			for _, j := range out.Jobs {
 				if j.Status == "queued" || j.Status == "waiting" || j.Status == "pending" {
-					jobs = append(jobs, j)
+					perRun[idx] = append(perRun[idx], j)
 				}
 			}
+		}(i, id)
+	}
+	wg.Wait()
+	var jobs []Job
+	for i, js := range perRun {
+		if jobErrs[i] != nil {
+			return nil, jobErrs[i]
 		}
+		jobs = append(jobs, js...)
 	}
 	return jobs, nil
 }
 
-// Repository is the part of a repository packmule checks.
 type Repository struct {
 	Private bool `json:"private"`
 }
 
-// Repo returns a repository.
 func (c *Client) Repo(ctx context.Context, repo string) (*Repository, error) {
 	var out Repository
 	if err := c.do(ctx, http.MethodGet, "repos/"+repo, nil, &out); err != nil {
@@ -269,39 +348,28 @@ func (c *Client) Repo(ctx context.Context, repo string) (*Repository, error) {
 	return &out, nil
 }
 
-// LatestRunnerVersion returns the newest actions/runner release, such as "2.330.0".
 func (c *Client) LatestRunnerVersion(ctx context.Context) (string, error) {
-	var out struct {
-		TagName string `json:"tag_name"`
-	}
+	var out struct{ TagName string `json:"tag_name"` }
 	if err := c.do(ctx, http.MethodGet, "repos/actions/runner/releases/latest", nil, &out); err != nil {
 		return "", err
 	}
 	return strings.TrimPrefix(out.TagName, "v"), nil
 }
 
-// MatchesLabels reports whether a runner with these labels can take the job:
-// every label the job asks for must be on the runner. GitHub compares labels
-// without regard to case.
+// MatchesLabels reports whether runnerLabels satisfies every label in jobLabels (case-insensitive).
 func MatchesLabels(jobLabels, runnerLabels []string) bool {
 	if len(jobLabels) == 0 {
 		return false
 	}
-	have := map[string]bool{}
-	for _, l := range runnerLabels {
-		have[strings.ToLower(l)] = true
-	}
-	for _, l := range jobLabels {
-		if !have[strings.ToLower(l)] {
+	for _, want := range jobLabels {
+		if !slices.ContainsFunc(runnerLabels, func(have string) bool { return strings.EqualFold(have, want) }) {
 			return false
 		}
 	}
 	return true
 }
 
-// FileSHAs returns the blob SHA of each of paths on the default branch of
-// repo. A path that is not a file there is missing from the map. It reads one
-// folder listing per folder, not the files.
+// FileSHAs returns the blob SHA of each path on the default branch of repo.
 func (c *Client) FileSHAs(ctx context.Context, repo string, paths []string) (map[string]string, error) {
 	dirs := map[string][]string{}
 	for _, p := range paths {
@@ -327,13 +395,11 @@ func (c *Client) FileSHAs(ctx context.Context, repo string, paths []string) (map
 			Type string `json:"type"`
 			SHA  string `json:"sha"`
 		}
-		if err := c.do(ctx, http.MethodGet, path, nil, &entries); err != nil {
+		if err := c.doOpts(ctx, http.MethodGet, path, nil, &entries, true); err != nil {
 			var apiErr *APIError
 			if !errors.As(err, &apiErr) || apiErr.Status != http.StatusNotFound {
 				return nil, err
 			}
-			// A folder the branch does not have, or a repository that
-			// does not exist or that the token cannot read.
 			if dir == "" || !repoChecked {
 				if err := c.do(ctx, http.MethodGet, "repos/"+repo, nil, &struct{}{}); err != nil {
 					return nil, fmt.Errorf("cannot read the repository %s: %w", repo, err)
@@ -354,8 +420,6 @@ func (c *Client) FileSHAs(ctx context.Context, repo string, paths []string) (map
 			}
 		}
 		if len(entries) >= 1000 && found < len(names) {
-			// The contents API lists at most 1,000 entries of a folder: a
-			// file past them is not missing.
 			where := dir
 			if where == "" {
 				where = "the root folder"

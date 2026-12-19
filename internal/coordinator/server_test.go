@@ -585,3 +585,107 @@ func TestFullReplyNamesWhyMatchingPoolsHaveNoRoom(t *testing.T) {
 		t.Fatalf("warm-only reply = %v; want 409 without the pool that has cold room", err)
 	}
 }
+
+func TestHostPreferenceRouting(t *testing.T) {
+	_, agent, router, _, _ := newTestCoordinator(t, nil)
+	ctx := t.Context()
+	intPtr := func(v int) *int { return &v }
+	warm := 1
+
+	// Mini has a warm cached slot, but negative preference (-10).
+	// Fast host has only a cold slot, with default preference (omitted = 0).
+	hbResp, err := agent.Heartbeat(ctx, HeartbeatRequest{
+		Host: "mini", Preference: intPtr(-10),
+		Pools: []PoolReport{{
+			Pool: "ci", Repos: []string{"acme/app"}, Labels: []string{"packmule"},
+			AcceptingWork: true, MaxVMs: 1, SlotsPerVM: 1, WarmIdleSlots: 1, WarmCacheSlots: &warm,
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	hasPref, hasLP := false, false
+	for _, f := range hbResp.Features {
+		if f == FeatureHostPreference {
+			hasPref = true
+		}
+		if f == FeatureLongPoll {
+			hasLP = true
+		}
+	}
+	if !hasPref || !hasLP {
+		t.Fatalf("expected features %q and %q, got %v", FeatureHostPreference, FeatureLongPoll, hbResp.Features)
+	}
+	if _, err := agent.Heartbeat(ctx, HeartbeatRequest{
+		Host: "fast", // nil Preference -> 0
+		Pools: []PoolReport{{
+			Pool: "ci", Repos: []string{"acme/app"}, Labels: []string{"packmule"},
+			AcceptingWork: true, MaxVMs: 1, SlotsPerVM: 1,
+		}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// First job must land on fast (preference 0 > -10) despite mini being warm.
+	r1, code, err := router.Reserve(ctx, ReserveRequest{IdempotencyKey: "p1", Repo: "acme/app", Labels: []string{"packmule"}})
+	if err != nil || code != http.StatusCreated || r1.Host != "fast" {
+		t.Fatalf("r1 = %+v code=%d err=%v; want host fast", r1, code, err)
+	}
+	// Second job spills over to mini now that fast has no room.
+	r2, code, err := router.Reserve(ctx, ReserveRequest{IdempotencyKey: "p2", Repo: "acme/app", Labels: []string{"packmule"}})
+	if err != nil || code != http.StatusCreated || r2.Host != "mini" {
+		t.Fatalf("r2 = %+v code=%d err=%v; want host mini", r2, code, err)
+	}
+	// Status exposes Preference.
+	st, err := agent.Status(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, h := range st.Hosts {
+		if h.Host == "mini" && h.Preference != -10 {
+			t.Fatalf("mini preference = %d, want -10", h.Preference)
+		}
+		if h.Host == "fast" && h.Preference != 0 {
+			t.Fatalf("fast preference = %d, want 0", h.Preference)
+		}
+	}
+}
+
+func TestHeartbeatLongPollWakesOnReserve(t *testing.T) {
+	_, agent, router, _, _ := newTestCoordinator(t, nil)
+	ctx := t.Context()
+	hb := HeartbeatRequest{
+		Host: "h1",
+		Pools: []PoolReport{{
+			Pool: "ci", Repos: []string{"acme/app"}, Labels: []string{"packmule"},
+			AcceptingWork: true, MaxVMs: 1, SlotsPerVM: 1, WarmIdleSlots: 1,
+		}},
+	}
+	if _, err := agent.Heartbeat(ctx, hb); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan *HeartbeatResponse, 1)
+	start := time.Now()
+	go func() {
+		resp, err := agent.HeartbeatWait(ctx, hb, 5*time.Second)
+		if err != nil {
+			t.Errorf("HeartbeatWait: %v", err)
+			done <- nil
+			return
+		}
+		done <- resp
+	}()
+	time.Sleep(40 * time.Millisecond)
+	res, code, err := router.Reserve(ctx, ReserveRequest{IdempotencyKey: "lp1", Repo: "acme/app", Labels: []string{"packmule"}})
+	if err != nil || code != http.StatusCreated {
+		t.Fatalf("Reserve: %d %v", code, err)
+	}
+	resp := <-done
+	elapsed := time.Since(start)
+	if resp == nil || len(resp.Reservations) != 1 || resp.Reservations[0].ID != res.ID {
+		t.Fatalf("long poll returned %+v, want reservation %s", resp, res.ID)
+	}
+	if elapsed > time.Second {
+		t.Fatalf("long poll took %s; expected immediate wakeup", elapsed)
+	}
+}

@@ -7,13 +7,52 @@ import (
 	"fmt"
 	"os/exec"
 	"runtime"
-	"strconv"
-	"strings"
 	"sync"
+	"time"
+
+	"golang.org/x/sys/unix"
 )
 
-// System samples the real host.
-type System struct{}
+// System samples the real macOS host. When Start is called (in the agent), a
+// background goroutine refreshes 1-second host-wide CPU usage asynchronously so
+// Sample never blocks on the measurement window.
+type System struct {
+	mu       sync.Mutex
+	started  bool
+	interval time.Duration
+	cpuAt    time.Time
+	cpuPct   float64
+	vmPct    float64
+}
+
+var (
+	memTotalOnce sync.Once
+	memTotalVal  int64
+)
+
+func hostMemTotal() int64 {
+	memTotalOnce.Do(func() {
+		if v, err := unix.SysctlUint64("hw.memsize"); err == nil {
+			memTotalVal = int64(v)
+		}
+	})
+	return memTotalVal
+}
+
+func macMemoryPressure() string {
+	v, err := unix.SysctlUint32("kern.memorystatus_vm_pressure_level")
+	if err != nil {
+		return ""
+	}
+	switch v {
+	case 2:
+		return "warning"
+	case 4:
+		return "critical"
+	default:
+		return "normal"
+	}
+}
 
 func output(ctx context.Context, name string, args ...string) (string, error) {
 	out, err := exec.CommandContext(ctx, name, args...).Output()
@@ -23,51 +62,133 @@ func output(ctx context.Context, name string, args ...string) (string, error) {
 	return string(out), nil
 }
 
-// Sample measures CPU over one second, memory and user idle time.
-func (*System) Sample(ctx context.Context, _ []int) (Load, error) {
+func sampleMacHostCPU(ctx context.Context) (float64, error) {
+	if out, err := output(ctx, "iostat", "-C", "-n", "0", "-c", "2", "-w", "1"); err == nil {
+		if pct, perr := parseIOStatCPU(out); perr == nil {
+			return pct, nil
+		}
+	}
+	out, err := output(ctx, "top", "-l", "2", "-n", "0", "-s", "1")
+	if err != nil {
+		return 0, err
+	}
+	return parseTop(out)
+}
+
+func sampleMacCPUAndVM(ctx context.Context) (cpuPct, vmPct float64, err error) {
 	var (
-		topOut, psOut, vmOut, sysctlOut, ioregOut, pmsetOut, memOut string
-		topErr, psErr, vmErr, sysctlErr, ioregErr, pmsetErr, memErr error
-		wg                                                          sync.WaitGroup
+		psOut string
+		psErr error
+		wg    sync.WaitGroup
+	)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		psOut, psErr = output(ctx, "ps", "-Ax", "-o", "%cpu=,comm=")
+	}()
+	cpuPct, err = sampleMacHostCPU(ctx)
+	wg.Wait()
+	if err != nil {
+		return 0, 0, err
+	}
+	if psErr == nil {
+		_, vmPct = parsePSCPU(psOut, runtime.NumCPU())
+		vmPct = min(vmPct, cpuPct)
+	}
+	return cpuPct, vmPct, nil
+}
+
+// Start runs a background goroutine that refreshes 1-second host-wide CPU%
+// every interval so agent passes do not block on the CPU window.
+func (s *System) Start(ctx context.Context, interval time.Duration) {
+	if interval < 2*time.Second {
+		interval = 2 * time.Second
+	}
+	s.mu.Lock()
+	if s.started {
+		s.mu.Unlock()
+		return
+	}
+	s.started = true
+	s.interval = interval
+	s.mu.Unlock()
+
+	go func() {
+		refresh := func() {
+			rctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			cpuPct, vmPct, err := sampleMacCPUAndVM(rctx)
+			cancel()
+			if err == nil {
+				s.mu.Lock()
+				s.cpuPct, s.vmPct, s.cpuAt = cpuPct, vmPct, time.Now()
+				s.mu.Unlock()
+			}
+		}
+		refresh()
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				refresh()
+			}
+		}
+	}()
+}
+
+func (s *System) cachedCPU() (cpuPct, vmPct float64, ok bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.cpuAt.IsZero() {
+		return 0, 0, false
+	}
+	maxAge := max(2*s.interval, 20*time.Second)
+	if time.Since(s.cpuAt) > maxAge {
+		return 0, 0, false
+	}
+	return s.cpuPct, s.vmPct, true
+}
+
+func (s *System) Sample(ctx context.Context, _ []int) (Load, error) {
+	var (
+		vmOut, ioregOut, pmsetOut string
+		vmErr, ioregErr, pmsetErr error
+		cpuPct, vmPct             float64
+		cpuErr                    error
+		wg                        sync.WaitGroup
 	)
 	run := func(out *string, err *error, name string, args ...string) {
 		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			*out, *err = output(ctx, name, args...)
-		}()
+		go func() { defer wg.Done(); *out, *err = output(ctx, name, args...) }()
 	}
-	run(&topOut, &topErr, "top", "-l", "2", "-n", "0", "-s", "1")
-	run(&psOut, &psErr, "ps", "-A", "-o", "%cpu=,comm=")
 	run(&vmOut, &vmErr, "vm_stat")
-	run(&sysctlOut, &sysctlErr, "sysctl", "-n", "kern.memorystatus_vm_pressure_level")
 	run(&ioregOut, &ioregErr, "ioreg", "-c", "IOHIDSystem", "-d", "4")
 	run(&pmsetOut, &pmsetErr, "pmset", "-g", "assertions")
-	run(&memOut, &memErr, "sysctl", "-n", "hw.memsize")
+	cachedCPUPct, cachedVMPct, haveCPU := s.cachedCPU()
+	if !haveCPU {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			cpuPct, vmPct, cpuErr = sampleMacCPUAndVM(ctx)
+		}()
+	} else {
+		cpuPct, vmPct = cachedCPUPct, cachedVMPct
+	}
 	wg.Wait()
 
-	l := Load{MemPSI: -1}
-	if memErr == nil {
-		l.MemTotal, _ = strconv.ParseInt(strings.TrimSpace(memOut), 10, 64)
+	l := Load{MemTotal: hostMemTotal(), MemPSI: -1, MemPressure: macMemoryPressure()}
+	if cpuErr != nil {
+		return l, cpuErr
 	}
-	if topErr != nil {
-		return l, topErr
-	}
-	var err error
-	if l.CPUPercent, err = parseTop(topOut); err != nil {
-		return l, err
-	}
-	if psErr == nil {
-		l.VMCPUPercent = min(parseVMCPU(psOut, runtime.NumCPU()), l.CPUPercent)
-	}
+	l.CPUPercent, l.VMCPUPercent = cpuPct, vmPct
 	if vmErr != nil {
 		return l, vmErr
 	}
+	var err error
 	if l.MemAvailable, err = parseVMStat(vmOut); err != nil {
 		return l, err
-	}
-	if sysctlErr == nil {
-		l.MemPressure = pressureLevel(sysctlOut)
 	}
 	if ioregErr == nil {
 		l.UserIdle, l.IdleKnown = parseIdle(ioregOut)
@@ -78,33 +199,14 @@ func (*System) Sample(ctx context.Context, _ []int) (Load, error) {
 	return l, nil
 }
 
-// SampleMemory reads available memory and macOS memory pressure without sleeping.
 func (*System) SampleMemory(ctx context.Context) (Load, error) {
-	var (
-		vmOut, sysctlOut string
-		vmErr, sysctlErr error
-		wg               sync.WaitGroup
-	)
-	wg.Add(2)
-	go func() {
-		defer wg.Done()
-		vmOut, vmErr = output(ctx, "vm_stat")
-	}()
-	go func() {
-		defer wg.Done()
-		sysctlOut, sysctlErr = output(ctx, "sysctl", "-n", "kern.memorystatus_vm_pressure_level")
-	}()
-	wg.Wait()
-	if vmErr != nil {
-		return Load{}, vmErr
+	vmOut, err := output(ctx, "vm_stat")
+	if err != nil {
+		return Load{}, err
 	}
 	avail, err := parseVMStat(vmOut)
 	if err != nil {
 		return Load{}, err
 	}
-	l := Load{MemAvailable: avail, MemPSI: -1}
-	if sysctlErr == nil {
-		l.MemPressure = pressureLevel(sysctlOut)
-	}
-	return l, nil
+	return Load{MemAvailable: avail, MemTotal: hostMemTotal(), MemPSI: -1, MemPressure: macMemoryPressure()}, nil
 }

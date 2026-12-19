@@ -11,72 +11,53 @@ import (
 	"github.com/agustinustheo/packmule/internal/vmspec"
 )
 
-// memBudget is the memory that new VMs may still take in this pass. A VM
-// takes its whole configured memory over time, so a start counts it at once.
+// memBudget tracks how much memory new VMs may still claim in one pass.
 type memBudget struct {
-	limited bool
-	// left is the memory new VMs may still take, in bytes.
-	left int64
-	// why names the limit that left comes from, for the planner's note.
-	why string
-	// The numbers of this pass, for the coordinator's reason: maxVM is
-	// host.max_vm_memory when it is the limit, else 0; avail is what is
-	// available; taken is what packmule VMs have (maxVM) or will still take
-	// (reserve), new starts and creates of this pass included.
+	limited            bool
+	left               int64
+	why                string
 	maxVM, avail, taken int64
-	// bases says which base image VMs hold memory: one per pool whose
-	// base VM is built or still runs.
-	bases []string
+	bases              []string
 }
 
-// vmMemory returns the memory of the packmule VMs whose QEMU or VM process
-// runs, of those whose start or create runs but that do not run yet, and the
-// part of the running VMs' memory that they do not use yet but will (unused).
-// A start that ended after the VMs were listed still counts: the list shows
-// it as stopped. unused is known only for QEMU VMs, whose process holds the
-// VM's memory.
-func (m *Manager) vmMemory(insts []vm.Instance) (running, starting, unused int64) {
-	m.mu.Lock()
-	inflight := make(map[string]string, len(m.inflight)+len(m.listedInflight))
+func (m *Manager) allInflightLocked() map[string]string {
+	out := make(map[string]string, len(m.inflight)+len(m.listedInflight))
 	for k, v := range m.listedInflight {
-		inflight[k] = v
+		out[k] = v
 	}
 	for k, v := range m.inflight {
-		inflight[k] = v
+		out[k] = v
 	}
+	return out
+}
+
+func isStartingAction(a string) bool {
+	return a == "start" || a == "restart" || a == "create" || a == "recycle"
+}
+
+func (m *Manager) vmMemory(insts []vm.Instance) (running, starting, unused int64) {
+	m.mu.Lock()
+	inflight := m.allInflightLocked()
 	m.mu.Unlock()
-	rss := m.RSS
-	if rss == nil {
-		rss = hostload.ProcessRSS
-	}
-	listed := map[string]bool{}
-	baseRuns := map[string]bool{}
-	baseUnknown := map[string]int64{}
+	listed, baseRuns, baseUnknown := map[string]bool{}, map[string]bool{}, map[string]int64{}
 	for _, in := range insts {
 		listed[in.Name] = true
-		switch a := inflight[in.Name]; {
-		case in.Status != vm.StatusRunning && !in.TracksRSS && (a == "start" || a == "restart" || a == "create" || a == "recycle"):
-			// A vz VM that boots has a process but its memory is unknown:
-			// count it as starting until it runs.
+		a := inflight[in.Name]
+		switch {
+		case in.Status != vm.StatusRunning && !in.TracksRSS && isStartingAction(a):
 			starting += m.poolMemory(in.Name)
 		case in.Status == vm.StatusRunning || in.DriverPID > 0:
-			// Also a Broken VM whose process still lives.
 			var used int64
 			if in.TracksRSS && in.DriverPID > 0 {
-				used = rss(in.DriverPID)
+				used = m.processRSS(in.DriverPID)
 			}
 			if pool, ok := baseNamePool(in.Name); ok {
 				if used <= 0 && a == "create" {
-					// A base built in the background while old VMs serve
-					// (vz): its memory is unknown, so it counts as starting,
-					// and a VM create that waits for it counts no more.
 					baseRuns[pool] = true
 					starting += in.Memory
 					continue
 				}
 				if used <= 0 {
-					// What a base VM still takes is unknown (vz): the create
-					// it builds for counts as starting instead, below.
 					baseUnknown[pool] = in.Memory
 					continue
 				}
@@ -86,7 +67,7 @@ func (m *Manager) vmMemory(insts []vm.Instance) (running, starting, unused int64
 			if used > 0 {
 				unused += max(0, in.Memory-used)
 			}
-		case a == "start" || a == "restart" || a == "create" || a == "recycle":
+		case isStartingAction(a):
 			starting += m.poolMemory(in.Name)
 		}
 	}
@@ -94,20 +75,15 @@ func (m *Manager) vmMemory(insts []vm.Instance) (running, starting, unused int64
 		if listed[name] || (a != "create" && a != "recycle") {
 			continue
 		}
-		// A create first builds the pool's base image: while that runs, one
-		// create's memory is the base VM's, counted above.
-		pool, _, ok := vmspec.ParseVMName(name)
-		if ok && baseRuns[pool] {
-			baseRuns[pool] = false
-			continue
-		}
-		if ok {
+		if pool, _, ok := vmspec.ParseVMName(name); ok {
+			if baseRuns[pool] {
+				baseRuns[pool] = false
+				continue
+			}
 			delete(baseUnknown, pool)
 		}
 		starting += m.poolMemory(name)
 	}
-	// A base VM with no create left, if cleanup could not stop it or while
-	// inspected before cleanup runs, still holds its memory in RAM.
 	for _, mem := range baseUnknown {
 		running += mem
 	}
@@ -125,46 +101,43 @@ func baseNamePool(name string) (string, bool) {
 
 func hasInflightPoolCreate(inflight map[string]string, pool string) bool {
 	for name, act := range inflight {
-		if act != "create" && act != "recycle" {
-			continue
-		}
-		if p, _, ok := vmspec.ParseVMName(name); ok && p == pool {
-			return true
+		if act == "create" || act == "recycle" {
+			if p, _, ok := vmspec.ParseVMName(name); ok && p == pool {
+				return true
+			}
 		}
 	}
 	return false
 }
 
-// poolMemory is the configured memory of a VM's pool, its base VM included.
-func (m *Manager) poolMemory(vm string) int64 {
+func (m *Manager) poolMemory(vmName string) int64 {
 	for i := range m.Cfg.Pools {
 		p := &m.Cfg.Pools[i]
-		if name, _, ok := vmspec.ParseVMName(vm); (ok && name == p.Name) || vm == vmspec.BaseName(p.Name) {
+		if name, _, ok := vmspec.ParseVMName(vmName); (ok && name == p.Name) || vmName == vmspec.BaseName(p.Name) {
 			return int64(p.Memory)
 		}
 	}
 	return 0
 }
 
-// newMemBudget works out how much memory new VMs may take: what is available
-// above host.reserve_memory, and what host.max_vm_memory still allows.
 func (m *Manager) newMemBudget(load hostload.Load, loadOK bool, insts []vm.Instance) memBudget {
 	running, starting, unused := m.vmMemory(insts)
 	var b memBudget
-	// The notes name the limit but no live numbers, so the planner logs
-	// them once, not on every pass; packmule status shows the numbers.
 	if loadOK {
-		b = memBudget{limited: true,
-			left:  load.MemAvailable - unused - starting - int64(m.Cfg.Host.ReserveMemory),
-			why:   fmt.Sprintf("host.reserve_memory (%s) would not stay available once the VMs use their memory", m.Cfg.Host.ReserveMemory),
-			avail: load.MemAvailable, taken: unused + starting}
+		b = memBudget{
+			limited: true,
+			left:    load.MemAvailable - unused - starting - int64(m.Cfg.Host.ReserveMemory),
+			why:     fmt.Sprintf("host.reserve_memory (%s) would not stay available once the VMs use their memory", m.Cfg.Host.ReserveMemory),
+			avail:   load.MemAvailable, taken: unused + starting,
+		}
 	}
-	if max := int64(m.Cfg.Host.MaxVMMemory); max > 0 {
-		left := max - running - starting
-		if !b.limited || left < b.left {
-			b = memBudget{limited: true, left: left,
-				why:   fmt.Sprintf("packmule VMs would have more than host.max_vm_memory (%s)", config.Size(max)),
-				maxVM: max, taken: running + starting}
+	if maxVM := int64(m.Cfg.Host.MaxVMMemory); maxVM > 0 {
+		if left := maxVM - running - starting; !b.limited || left < b.left {
+			b = memBudget{
+				limited: true, left: left,
+				why:   fmt.Sprintf("packmule VMs would have more than host.max_vm_memory (%s)", config.Size(maxVM)),
+				maxVM: maxVM, taken: running + starting,
+			}
 		}
 	}
 	if b.limited {
@@ -173,10 +146,9 @@ func (m *Manager) newMemBudget(load hostload.Load, loadOK bool, insts []vm.Insta
 			if !ok {
 				continue
 			}
-			switch {
-			case m.baseBuilding(&in):
+			if m.baseBuilding(&in) {
 				b.bases = append(b.bases, fmt.Sprintf("the base image of pool %s is being built", pool))
-			case in.Status == vm.StatusRunning || in.DriverPID > 0:
+			} else if in.Status == vm.StatusRunning || in.DriverPID > 0 {
 				b.bases = append(b.bases, fmt.Sprintf("the base image VM of pool %s runs", pool))
 			}
 		}
@@ -184,13 +156,9 @@ func (m *Manager) newMemBudget(load hostload.Load, loadOK bool, insts []vm.Insta
 	return b
 }
 
-// baseBuilding says whether a base image VM is being built: ensureBase holds
-// BaseBuildLock for the full build, and Start also holds StartLock.
-func (m *Manager) baseBuilding(base *vm.Instance) bool {
-	return BaseBuilding(m.Store, base)
-}
+func (m *Manager) baseBuilding(base *vm.Instance) bool { return BaseBuilding(m.Store, base) }
 
-// BaseBuilding reports whether a base image VM currently holds a build or start lock.
+// BaseBuilding reports whether a base image VM holds a build or start lock.
 func BaseBuilding(st *state.Store, base *vm.Instance) bool {
 	if st == nil || st.Dir == "" || base == nil {
 		return false
@@ -204,8 +172,6 @@ func BaseBuilding(st *state.Store, base *vm.Instance) bool {
 	return locked
 }
 
-// memRoom returns how many more VMs of the pool fit in memory now, whether
-// memory limits them at all, and why.
 func (m *Manager) memRoom(pool *config.Pool) (room int, limited bool, why string) {
 	m.mu.Lock()
 	b := m.mem
@@ -217,9 +183,6 @@ func (m *Manager) memRoom(pool *config.Pool) (room int, limited bool, why string
 		fmt.Sprintf("not enough memory for another %s VM: %s", pool.Memory, b.why)
 }
 
-// memReason is memRoom's why with the numbers of this pass, for the
-// coordinator, which shows it once per heartbeat instead of logging it. room
-// of the want more VMs of the pool fit.
 func (m *Manager) memReason(pool *config.Pool, room, want int) string {
 	m.mu.Lock()
 	b := m.mem
@@ -242,10 +205,10 @@ func (m *Manager) memReason(pool *config.Pool, room, want int) string {
 	return fmt.Sprintf("not enough memory for another %s VM: %s", pool.Memory, live)
 }
 
-// takeMem counts the memory of VMs the planner just started.
 func (m *Manager) takeMem(n int, pool *config.Pool) {
+	delta := int64(n) * int64(pool.Memory)
 	m.mu.Lock()
-	m.mem.left -= int64(n) * int64(pool.Memory)
-	m.mem.taken += int64(n) * int64(pool.Memory)
+	m.mem.left -= delta
+	m.mem.taken += delta
 	m.mu.Unlock()
 }

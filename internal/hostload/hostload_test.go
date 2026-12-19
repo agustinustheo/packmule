@@ -206,3 +206,23 @@ func TestDecideMemoryWithHysteresis(t *testing.T) {
 		t.Fatalf("past both hysteresis margins should reopen: %+v", v)
 	}
 }
+
+func TestParseIOStatCPU(t *testing.T) {
+	sample := `      cpu    load average
+ us sy id   1m   5m   15m
+ 13  6 81  3.71 5.68 5.52
+ 42 18 40  3.71 5.68 5.52
+`
+	got, err := parseIOStatCPU(sample)
+	if err != nil || got != 60 {
+		t.Fatalf("parseIOStatCPU = (%v, %v), want (60, nil)", got, err)
+	}
+	// Single-row output (only boot average) must be rejected.
+	onlyOne := `      cpu    load average
+ us sy id   1m   5m   15m
+ 13  6 81  3.71 5.68 5.52
+`
+	if _, err := parseIOStatCPU(onlyOne); err == nil {
+		t.Fatal("expected error when iostat prints fewer than 2 samples")
+	}
+}
