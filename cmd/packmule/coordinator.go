@@ -36,7 +36,6 @@ func (a *app) cmdCoordinator(ctx context.Context, args []string) (int, error) {
 	if (*tlsCert == "") != (*tlsKey == "") {
 		return 2, errors.New("--tls-cert and --tls-key must be set together")
 	}
-
 	if *hostTTL <= 0 || *reservationTTL < 30*time.Second || *reservationTTL > *maxReservationTTL {
 		return 2, errors.New("host TTL must be positive and reservation TTL must be between 30s and the maximum reservation TTL")
 	}
@@ -50,29 +49,21 @@ func (a *app) cmdCoordinator(ctx context.Context, args []string) (int, error) {
 	}
 
 	var repos []string
-	if strings.TrimSpace(*allowRepos) != "" {
-		for _, r := range strings.Split(*allowRepos, ",") {
-			r = strings.TrimSpace(r)
-			if r != "" {
-				repos = append(repos, r)
-			}
+	for _, r := range strings.Split(*allowRepos, ",") {
+		if r = strings.TrimSpace(r); r != "" {
+			repos = append(repos, r)
 		}
 	}
 
 	logger := a.logger()
 	handler, err := coordinator.NewServer(coordinator.ServerConfig{
-		AgentToken:            agentTok,
-		RouterToken:           routerTok,
-		HostTTL:               *hostTTL,
-		DefaultReservationTTL: *reservationTTL,
-		MaxReservationTTL:     *maxReservationTTL,
-		AllowedRepos:          repos,
-		Log:                   logger,
+		AgentToken: agentTok, RouterToken: routerTok, HostTTL: *hostTTL,
+		DefaultReservationTTL: *reservationTTL, MaxReservationTTL: *maxReservationTTL,
+		AllowedRepos: repos, Log: logger,
 	})
 	if err != nil {
 		return 2, err
 	}
-
 	ln, err := net.Listen("tcp", *listen)
 	if err != nil {
 		return 1, fmt.Errorf("cannot listen on %s: %w", *listen, err)
@@ -82,10 +73,9 @@ func (a *app) cmdCoordinator(ctx context.Context, args []string) (int, error) {
 		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       15 * time.Second,
-		WriteTimeout:      15 * time.Second,
+		WriteTimeout:      45 * time.Second, // exceeds max long-poll wait (25s)
 		IdleTimeout:       60 * time.Second,
 	}
-
 	if !isLoopbackAddr(ln.Addr().String()) && *tlsCert == "" {
 		logger.Printf("coordinator: warning: listening on non-loopback %s without TLS; deploy only on a private network (Tailscale/WireGuard/LAN) or enable --tls-cert/--tls-key", ln.Addr())
 	}
@@ -125,17 +115,15 @@ func readToken(filePath, envName, role string) (string, error) {
 		if err != nil {
 			return "", fmt.Errorf("cannot read %s token file %s: %w", role, filePath, err)
 		}
-		tok := strings.TrimSpace(string(b))
-		if tok == "" {
-			return "", fmt.Errorf("%s token file %s is empty", role, filePath)
+		if tok := strings.TrimSpace(string(b)); tok != "" {
+			return tok, nil
 		}
+		return "", fmt.Errorf("%s token file %s is empty", role, filePath)
+	}
+	if tok := strings.TrimSpace(os.Getenv(envName)); tok != "" {
 		return tok, nil
 	}
-	tok := strings.TrimSpace(os.Getenv(envName))
-	if tok == "" {
-		return "", fmt.Errorf("missing %s token: set %s or pass --%s-token-file", role, envName, role)
-	}
-	return tok, nil
+	return "", fmt.Errorf("missing %s token: set %s or pass --%s-token-file", role, envName, role)
 }
 
 func isLoopbackAddr(addr string) bool {

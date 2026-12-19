@@ -15,11 +15,8 @@ import (
 
 // APIError is an error HTTP response returned by the coordinator.
 type APIError struct {
-	Method     string
-	Path       string
-	StatusCode int
-	Code       string
-	Message    string
+	Method, Path, Code, Message string
+	StatusCode                  int
 }
 
 func (e *APIError) Error() string {
@@ -36,8 +33,6 @@ type Client struct {
 	Token   func(ctx context.Context) (string, error)
 }
 
-// TokenSource reads a coordinator bearer token from an environment variable or
-// an optional command. The token itself is never included in errors.
 func TokenSource(env string, command []string) func(ctx context.Context) (string, error) {
 	return github.CachedTokenSource("coordinator", "coordinator.token_command", env, command, true, "")
 }
@@ -46,10 +41,11 @@ func noRedirect(*http.Request, []*http.Request) error { return http.ErrUseLastRe
 
 var defaultHTTPClient = &http.Client{
 	Timeout:       10 * time.Second,
+	Transport:     github.PooledTransport(),
 	CheckRedirect: noRedirect,
 }
 
-func (c *Client) do(ctx context.Context, method, path string, auth bool, body, out any) (int, error) {
+func (c *Client) do(ctx context.Context, method, path string, auth bool, timeout time.Duration, body, out any) (int, error) {
 	var rd io.Reader
 	if body != nil {
 		b, err := json.Marshal(body)
@@ -77,14 +73,16 @@ func (c *Client) do(ctx context.Context, method, path string, auth bool, body, o
 		}
 		req.Header.Set("Authorization", "Bearer "+tok)
 	}
-	hc := defaultHTTPClient
+	base := defaultHTTPClient
 	if c.HTTP != nil {
-		// Redirects could forward credentials or fleet data to another endpoint.
-		cp := *c.HTTP
-		cp.CheckRedirect = noRedirect
-		hc = &cp
+		base = c.HTTP
 	}
-	resp, err := hc.Do(req)
+	cp := *base
+	cp.CheckRedirect = noRedirect
+	if timeout > 0 && (cp.Timeout == 0 || cp.Timeout < timeout) {
+		cp.Timeout = timeout
+	}
+	resp, err := cp.Do(req)
 	if err != nil {
 		return 0, fmt.Errorf("coordinator %s %s: %w", method, path, err)
 	}
@@ -99,13 +97,7 @@ func (c *Client) do(ctx context.Context, method, path string, auth bool, body, o
 		if er.Error == "" {
 			er.Error = http.StatusText(resp.StatusCode)
 		}
-		return resp.StatusCode, &APIError{
-			Method:     method,
-			Path:       path,
-			StatusCode: resp.StatusCode,
-			Code:       er.Status,
-			Message:    er.Error,
-		}
+		return resp.StatusCode, &APIError{Method: method, Path: path, StatusCode: resp.StatusCode, Code: er.Status, Message: er.Error}
 	}
 	if out != nil && len(data) > 0 {
 		if err := json.Unmarshal(data, out); err != nil {
@@ -115,54 +107,59 @@ func (c *Client) do(ctx context.Context, method, path string, auth bool, body, o
 	return resp.StatusCode, nil
 }
 
-// Healthz checks whether the coordinator is alive.
 func (c *Client) Healthz(ctx context.Context) error {
-	_, err := c.do(ctx, http.MethodGet, "/healthz", false, nil, nil)
+	_, err := c.do(ctx, http.MethodGet, "/healthz", false, 0, nil, nil)
 	return err
 }
 
-// Heartbeat posts host pool capacity and reservation updates and returns
-// reservations assigned to this host.
 func (c *Client) Heartbeat(ctx context.Context, req HeartbeatRequest) (*HeartbeatResponse, error) {
+	return c.HeartbeatWait(ctx, req, 0)
+}
+
+// HeartbeatWait posts a heartbeat and, when wait > 0, asks the coordinator to
+// hold the response until work arrives or wait elapses.
+func (c *Client) HeartbeatWait(ctx context.Context, req HeartbeatRequest, wait time.Duration) (*HeartbeatResponse, error) {
+	path := "/v1/agents/heartbeat"
+	timeout := time.Duration(0)
+	if wait > 0 {
+		path += "?wait=" + wait.Round(time.Millisecond).String()
+		timeout = wait + 10*time.Second
+	}
 	var out HeartbeatResponse
-	if _, err := c.do(ctx, http.MethodPost, "/v1/agents/heartbeat", true, req, &out); err != nil {
+	if _, err := c.do(ctx, http.MethodPost, path, true, timeout, req, &out); err != nil {
 		return nil, err
 	}
 	return &out, nil
 }
 
-// Status returns the coordinator's host and reservation status (agent auth).
 func (c *Client) Status(ctx context.Context) (*StatusResponse, error) {
 	var out StatusResponse
-	if _, err := c.do(ctx, http.MethodGet, "/v1/status", true, nil, &out); err != nil {
+	if _, err := c.do(ctx, http.MethodGet, "/v1/status", true, 0, nil, &out); err != nil {
 		return nil, err
 	}
 	return &out, nil
 }
 
-// Reserve atomically requests a runner slot reservation (router auth).
 func (c *Client) Reserve(ctx context.Context, req ReserveRequest) (*ReservationResponse, int, error) {
 	var out ReservationResponse
-	code, err := c.do(ctx, http.MethodPost, "/v1/reservations", true, req, &out)
+	code, err := c.do(ctx, http.MethodPost, "/v1/reservations", true, 0, req, &out)
 	if err != nil {
 		return nil, code, err
 	}
 	return &out, code, nil
 }
 
-// GetReservation fetches a reservation by ID (router auth).
 func (c *Client) GetReservation(ctx context.Context, id string) (*ReservationResponse, error) {
 	var out ReservationResponse
-	if _, err := c.do(ctx, http.MethodGet, "/v1/reservations/"+id, true, nil, &out); err != nil {
+	if _, err := c.do(ctx, http.MethodGet, "/v1/reservations/"+id, true, 0, nil, &out); err != nil {
 		return nil, err
 	}
 	return &out, nil
 }
 
-// CancelReservation cancels a non-running reservation (router auth).
 func (c *Client) CancelReservation(ctx context.Context, id string) (*ReservationResponse, int, error) {
 	var out ReservationResponse
-	code, err := c.do(ctx, http.MethodPost, "/v1/reservations/"+id+"/cancel", true, nil, &out)
+	code, err := c.do(ctx, http.MethodPost, "/v1/reservations/"+id+"/cancel", true, 0, nil, &out)
 	if err != nil {
 		return nil, code, err
 	}

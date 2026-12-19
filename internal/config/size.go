@@ -28,13 +28,12 @@ func ParseSize(s string) (Size, error) {
 	for i < len(raw) && (raw[i] == '.' || (raw[i] >= '0' && raw[i] <= '9')) {
 		i++
 	}
-	number, unit := raw[:i], strings.ToLower(strings.TrimSpace(raw[i:]))
-	value, err := strconv.ParseFloat(number, 64)
+	value, err := strconv.ParseFloat(raw[:i], 64)
 	if err != nil || value < 0 {
 		return 0, fmt.Errorf("size %q is not a number followed by a unit such as GiB", s)
 	}
 	var mult Size
-	switch unit {
+	switch strings.ToLower(strings.TrimSpace(raw[i:])) {
 	case "", "b":
 		mult = 1
 	case "k", "kb", "kib":
@@ -46,16 +45,43 @@ func ParseSize(s string) (Size, error) {
 	case "t", "tb", "tib":
 		mult = GiB * 1024
 	default:
-		return 0, fmt.Errorf("size %q has an unknown unit %q", s, unit)
+		return 0, fmt.Errorf("size %q has an unknown unit %q", s, strings.TrimSpace(raw[i:]))
 	}
 	return Size(value * float64(mult)), nil
 }
 
-// GiBFloat returns the size in GiB, for limactl flags.
-func (s Size) GiBFloat() float64 { return float64(s) / float64(GiB) }
+// ParseBytesSI parses byte sizes honoring both IEC (KiB/MiB/GiB/TiB) and SI
+// (kB/KB/MB/GB/TB) units, as returned by Incus APIs.
+func ParseBytesSI(s string) int64 {
+	raw := strings.TrimSpace(s)
+	if raw == "" {
+		return 0
+	}
+	if n, err := strconv.ParseInt(raw, 10, 64); err == nil {
+		return n
+	}
+	for _, u := range []struct {
+		sfx string
+		m   int64
+	}{
+		{"TiB", 1 << 40}, {"GiB", 1 << 30}, {"MiB", 1 << 20}, {"KiB", 1 << 10},
+		{"TB", 1e12}, {"GB", 1e9}, {"MB", 1e6}, {"KB", 1e3}, {"kB", 1e3}, {"B", 1},
+	} {
+		if num, ok := strings.CutSuffix(raw, u.sfx); ok {
+			num = strings.TrimSpace(num)
+			if n, err := strconv.ParseInt(num, 10, 64); err == nil {
+				return n * u.m
+			}
+			if f, err := strconv.ParseFloat(num, 64); err == nil {
+				return int64(f * float64(u.m))
+			}
+		}
+	}
+	return 0
+}
 
-// MiB returns the size in whole MiB.
-func (s Size) MiB() int64 { return int64(s / MiB) }
+func (s Size) GiBFloat() float64 { return float64(s) / float64(GiB) }
+func (s Size) MiB() int64        { return int64(s / MiB) }
 
 func (s Size) String() string {
 	switch {
@@ -67,6 +93,18 @@ func (s Size) String() string {
 		return fmt.Sprintf("%dMiB", s/MiB)
 	default:
 		return fmt.Sprintf("%.1fGiB", s.GiBFloat())
+	}
+}
+
+// HumanBytes formats bytes in GiB (whole or 1 decimal) or whole MiB below 1 GiB.
+func HumanBytes(v int64) string {
+	switch {
+	case v%int64(GiB) == 0:
+		return strconv.FormatInt(v/int64(GiB), 10) + "GiB"
+	case v >= int64(GiB):
+		return strconv.FormatFloat(float64(v)/float64(GiB), 'f', 1, 64) + "GiB"
+	default:
+		return strconv.FormatInt(v/int64(MiB), 10) + "MiB"
 	}
 }
 

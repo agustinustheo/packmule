@@ -23,10 +23,16 @@ if [ ! -f "$stamp" ]; then
   apt_install ca-certificates curl git jq nftables openssh-server sudo tar gzip procps util-linux{{range .Packages}} {{.}}{{end}}
 {{- if .Docker}}
   apt_install docker.io
+  extras=()
   for extra in docker-buildx docker-compose-v2; do
-    if apt-cache show "$extra" >/dev/null 2>&1; then apt_install "$extra"; fi
+    if apt-cache show "$extra" >/dev/null 2>&1; then extras+=("$extra"); fi
   done
+  if ((${#extras[@]})); then apt_install "${extras[@]}"; fi
+{{- if .CacheDisk}}
+  systemctl disable --now docker.service docker.socket >/dev/null 2>&1 || true
+{{- else}}
   systemctl enable --now docker.service
+{{- end}}
 {{- end}}
 {{- if .Runner}}
   case $(uname -m) in
@@ -126,7 +132,9 @@ EOF
 fi
 
 {{- if .Buildbox}}
-systemctl restart ssh.service
+if ! ss -tln 2>/dev/null | grep -q ':2222 '; then
+  systemctl restart ssh.service
+fi
 {{- end}}
 {{- if and .Runner (not .Docker)}}
 mount -o remount,hidepid=invisible,gid=0 /proc || true

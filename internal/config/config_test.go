@@ -629,3 +629,18 @@ pools:
 		}
 	}
 }
+
+func TestHostPreference(t *testing.T) {
+	cfg, err := Parse([]byte("host: {name: a}\n"))
+	if err != nil || cfg.Host.Preference != 0 {
+		t.Fatalf("default preference = %d, err=%v; want 0", cfg.Host.Preference, err)
+	}
+	cfg, err = Parse([]byte("host: {name: mini, preference: -10}\n"))
+	if err != nil || cfg.Host.Preference != -10 {
+		t.Fatalf("negative preference = %d, err=%v; want -10", cfg.Host.Preference, err)
+	}
+	cfg, err = Parse([]byte("host: {name: fast, preference: 10}\n"))
+	if err != nil || cfg.Host.Preference != 10 {
+		t.Fatalf("positive preference = %d, err=%v; want 10", cfg.Host.Preference, err)
+	}
+}

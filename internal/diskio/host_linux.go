@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -18,30 +19,14 @@ func (h Host) ReadPressure() (Pressure, bool) {
 	if err != nil {
 		return Pressure{}, false
 	}
-	var p Pressure
-	for _, line := range strings.Split(string(b), "\n") {
-		f := strings.Fields(line)
-		if len(f) < 2 {
-			continue
-		}
-		v, ok := strings.CutPrefix(f[1], "avg10=")
-		if !ok {
-			continue
-		}
-		x, _ := strconv.ParseFloat(v, 64)
-		switch f[0] {
-		case "some":
-			p.Some = x
-		case "full":
-			p.Full = x
-		}
+	some, full, ok := hostload.ParsePSIAvg10(string(b))
+	if !ok {
+		return Pressure{}, false
 	}
-	return p, true
+	return Pressure{Some: some, Full: full}, true
 }
 
-// Disk returns the whole disk, such as sda or nvme0n1, that holds path. A
-// path that does not exist yet, such as the Lima home before the first VM,
-// is on the disk of its nearest existing parent.
+// Disk returns the whole disk (e.g. sda or nvme0n1) that holds path.
 func (h Host) Disk(path string) (string, error) {
 	var st syscall.Stat_t
 	for {
@@ -63,16 +48,14 @@ func (h Host) Disk(path string) (string, error) {
 	return h.diskOfDev(fmt.Sprintf("%d:%d", major, minor))
 }
 
-func (h Host) diskOfDev(dev string) (string, error) {
-	link, err := filepath.EvalSymlinks(filepath.Join(h.sys(), "dev", "block", dev))
+func (h Host) diskOfDev(majMin string) (string, error) {
+	link, err := filepath.EvalSymlinks(filepath.Join(h.sys(), "dev", "block", majMin))
 	if err != nil {
 		return "", err
 	}
 	return h.wholeDisk(link), nil
 }
 
-// wholeDisk follows a partition to its disk and a device-mapper or md device
-// to the first disk under it.
 func (h Host) wholeDisk(dir string) string {
 	for range 8 {
 		if _, err := os.Stat(filepath.Join(dir, "partition")); err == nil {
@@ -92,8 +75,7 @@ func (h Host) wholeDisk(dir string) string {
 	return filepath.Base(dir)
 }
 
-// Scheduler returns the active I/O scheduler of the disk and the ones it
-// offers.
+// Scheduler returns the active I/O scheduler of disk and all available schedulers.
 func (h Host) Scheduler(disk string) (string, []string) {
 	b, err := os.ReadFile(filepath.Join(h.sys(), "block", disk, "queue", "scheduler"))
 	if err != nil {
@@ -111,13 +93,11 @@ func (h Host) Scheduler(disk string) (string, []string) {
 	return active, all
 }
 
-// Check looks for host settings that let VMs make the disk unusable for the
-// owner.
+// Check looks for host settings that let VMs make the disk unusable for the owner.
 func (h Host) Check() []Finding {
 	var out []Finding
 	if path := h.storagePath(); path != "" {
 		if disk, err := h.Disk(path); err != nil {
-			// btrfs, ZFS and overlay have no block device behind the number.
 			out = append(out, Finding{
 				Message: fmt.Sprintf("cannot find the disk that holds the VMs (%s): %v. The scheduler and swap checks are skipped", path, err),
 				Fix:     "check the I/O scheduler (/sys/block/DISK/queue/scheduler) and the swap devices (swapon --show) of that disk yourself",
@@ -128,8 +108,7 @@ func (h Host) Check() []Finding {
 		}
 	}
 	out = append(out, h.checkDirty()...)
-	out = append(out, h.checkOtherVMs()...)
-	return out
+	return append(out, h.checkOtherVMs()...)
 }
 
 func (h Host) checkScheduler(disk string) []Finding {
@@ -137,17 +116,12 @@ func (h Host) checkScheduler(disk string) []Finding {
 		return nil
 	}
 	active, all := h.Scheduler(disk)
-	// mq-deadline honors the idle class since Linux 5.14.
 	if active == "" || active == "bfq" || (h.Priority == "idle" && active == "mq-deadline" && h.kernelAtLeast(5, 14)) {
 		return nil
 	}
 	fix := fmt.Sprintf("echo bfq | sudo tee /sys/block/%[1]s/queue/scheduler\n"+
 		"echo 'ACTION==\"add|change\", KERNEL==\"%[1]s\", ATTR{queue/scheduler}=\"bfq\"' | sudo tee /etc/udev/rules.d/60-packmule-bfq.rules", disk)
-	hasBFQ := false
-	for _, s := range all {
-		hasBFQ = hasBFQ || s == "bfq"
-	}
-	if !hasBFQ {
+	if !slices.Contains(all, "bfq") {
 		fix = "sudo modprobe bfq && echo bfq | sudo tee /etc/modules-load.d/bfq.conf\n" + fix
 	}
 	return []Finding{{
@@ -163,9 +137,6 @@ func (h Host) kernelAtLeast(major, minor int) bool {
 	return ma > major || (ma == major && mi >= minor)
 }
 
-// checkSwap warns about swap on the VM disk that the host uses before zram:
-// zram with a higher priority in front of it is the recommended setup, and
-// the disk swap is then used only when zram is full.
 func (h Host) checkSwap(disk string) []Finding {
 	f, err := os.Open(filepath.Join(h.proc(), "swaps"))
 	if err != nil {
@@ -179,7 +150,7 @@ func (h Host) checkSwap(disk string) []Finding {
 	var swaps []swap
 	zramPrio, hasZram := 0, false
 	sc := bufio.NewScanner(f)
-	sc.Scan() // the header
+	sc.Scan()
 	for sc.Scan() {
 		fields := strings.Fields(sc.Text())
 		if len(fields) < 5 {
@@ -196,34 +167,28 @@ func (h Host) checkSwap(disk string) []Finding {
 	}
 	var out []Finding
 	for _, s := range swaps {
-		fields := s.fields
 		if hasZram && zramPrio > s.prio {
 			continue
 		}
-		var err error
 		var on string
-		if fields[1] == "partition" {
-			link, err := filepath.EvalSymlinks(filepath.Join(h.sys(), "class", "block", filepath.Base(fields[0])))
+		if s.fields[1] == "partition" {
+			link, err := filepath.EvalSymlinks(filepath.Join(h.sys(), "class", "block", filepath.Base(s.fields[0])))
 			if err != nil {
 				continue
 			}
 			on = h.wholeDisk(link)
-		} else {
-			on, err = h.Disk(fields[0])
-			if err != nil {
-				continue
-			}
-		}
-		if on != disk {
+		} else if on, err = h.Disk(s.fields[0]); err != nil {
 			continue
 		}
-		out = append(out, Finding{
-			Message: fmt.Sprintf("swap %s is on %s, the disk the VMs use, with no zram swap in front of it: when memory runs low, swapping and the VMs fight for the disk", fields[0], disk),
-			Fix: "sudo apt install systemd-zram-generator   # Ubuntu 24.04+, Debian 12+; on Ubuntu 22.04 use zram-tools\n" +
-				"printf '[zram0]\\nzram-size = ram / 4\\ncompression-algorithm = zstd\\nswap-priority = 100\\n' | sudo tee /etc/systemd/zram-generator.conf\n" +
-				"sudo systemctl daemon-reload && sudo systemctl start dev-zram0.swap\n" +
-				"swapon --show   # /dev/zram0 must be listed with priority 100; " + fields[0] + " stays as a fallback",
-		})
+		if on == disk {
+			out = append(out, Finding{
+				Message: fmt.Sprintf("swap %s is on %s, the disk the VMs use, with no zram swap in front of it: when memory runs low, swapping and the VMs fight for the disk", s.fields[0], disk),
+				Fix: "sudo apt install systemd-zram-generator   # Ubuntu 24.04+, Debian 12+; on Ubuntu 22.04 use zram-tools\n" +
+					"printf '[zram0]\\nzram-size = ram / 4\\ncompression-algorithm = zstd\\nswap-priority = 100\\n' | sudo tee /etc/systemd/zram-generator.conf\n" +
+					"sudo systemctl daemon-reload && sudo systemctl start dev-zram0.swap\n" +
+					"swapon --show   # /dev/zram0 must be listed with priority 100; " + s.fields[0] + " stays as a fallback",
+			})
+		}
 	}
 	return out
 }
@@ -238,13 +203,12 @@ func (h Host) checkDirty() []Finding {
 	if limit == 0 {
 		limit = read("dirty_ratio") * memTotal(h.proc()) / 100
 	}
-	const most = 512 << 20
-	if limit <= most {
+	if limit <= 512<<20 {
 		return nil
 	}
 	return []Finding{{
 		Message: fmt.Sprintf("up to %d MiB of unwritten data may pile up before writers wait: flushing it stalls every program that touches the disk", limit>>20),
-		Fix: "printf 'vm.dirty_bytes = 268435456\\nvm.dirty_background_bytes = 67108864\\n' | sudo tee /etc/sysctl.d/60-packmule-writeback.conf\n" +
+		Fix: "printf 'vm.dirty_bytes = 268435456\\nvm.dirty_background_bytes = 67108864\\n' | sudo tee /etc/systemd/sysctl.d/60-packmule-writeback.conf\n" +
 			"sudo sysctl --system",
 	}}
 }
@@ -260,22 +224,20 @@ func memTotal(proc string) int64 {
 	return 0
 }
 
-// checkOtherVMs finds QEMU processes that are not packmule's VMs, such as an
-// unmanaged Incus VM. packmule cannot see or set their caps.
 func (h Host) checkOtherVMs() []Finding {
 	var out []Finding
-	for _, vm := range hostload.OtherVMs(h.proc(), h.LimaHome, h.OwnedPIDs) {
-		f := Finding{
-			Message: fmt.Sprintf("QEMU process %d (VM %s) is not a VM of this packmule config: packmule does not limit its disk use", vm.PID, vm.Name),
-			Fix:     "cap it in the tool that runs it",
-		}
-		switch vm.Manager {
+	for _, v := range hostload.OtherVMs(h.proc(), h.LimaHome, h.OwnedPIDs) {
+		fix := "cap it in the tool that runs it"
+		switch v.Manager {
 		case "incus":
-			f.Fix = fmt.Sprintf("incus config device override %s root limits.read=60MB limits.write=30MB   # if it has no caps yet", vm.Name)
+			fix = fmt.Sprintf("incus config device override %s root limits.read=60MB limits.write=30MB   # if it has no caps yet", v.Name)
 		case "lxd":
-			f.Fix = fmt.Sprintf("lxc config device override %s root limits.read=60MB limits.write=30MB   # if it has no caps yet", vm.Name)
+			fix = fmt.Sprintf("lxc config device override %s root limits.read=60MB limits.write=30MB   # if it has no caps yet", v.Name)
 		}
-		out = append(out, f)
+		out = append(out, Finding{
+			Message: fmt.Sprintf("QEMU process %d (VM %s) is not a VM of this packmule config: packmule does not limit its disk use", v.PID, v.Name),
+			Fix:     fix,
+		})
 	}
 	return out
 }

@@ -1051,3 +1051,57 @@ exit 0
 		t.Fatalf("all-older fleet must fail immediately with exit 2: code=%d err=%v", code, err)
 	}
 }
+
+func TestRunSkipsGitPushWhenWorkerReportsHave(t *testing.T) {
+	dir := t.TempDir()
+	sshLog := filepath.Join(dir, "ssh.log")
+	sshPath := filepath.Join(dir, "ssh")
+	script := `#!/bin/bash
+while [ $# -gt 0 ]; do
+  case $1 in
+    -O) exit 0 ;;
+    -F|-i|-o|-p) shift 2 ;;
+    -*) shift ;;
+    *) break ;;
+  esac
+done
+shift
+cmd="$*"
+printf '%s\n' "$cmd" >> "$SSH_LOG"
+case $cmd in
+  *" check "*)
+    printf 'HAVE\n'
+    exit 0 ;;
+  git-receive-pack*)
+    echo "unexpected git push after HAVE" >&2
+    exit 1 ;;
+  *" run "*)
+    tok=$(printf '%s\n' "$cmd" | sed -n 's/.*--token \([0-9a-f]*\).*/\1/p')
+    printf '__PACKMULE_STARTED_%s__\n' "$tok" >&2
+    printf 'have-ok\n'
+    exit 0 ;;
+esac
+exit 0
+`
+	write(t, sshPath, script)
+	os.Chmod(sshPath, 0o755)
+	t.Setenv("SSH_LOG", sshLog)
+	repo := newRepo(t)
+	head, err := gitOut(context.Background(), repo, nil, "rev-parse", "HEAD")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Clean tree snapshot must return HEAD directly without writing a tree/commit.
+	snap, base, kept, err := snapshot(context.Background(), repo, defaultKeepLocal, "")
+	if err != nil || snap != head || base != head || len(kept) != 0 {
+		t.Fatalf("clean snapshot = (%q, %q, %v, %v), want (%q, %q, nil, nil)", snap, base, kept, err, head, head)
+	}
+	code, out, errOut, err := runOn(t, sshPath, repo, "true")
+	if err != nil || code != 0 || out != "have-ok\n" {
+		t.Fatalf("HAVE run failed: code=%d out=%q err=%v\n%s", code, out, err, errOut)
+	}
+	logged, _ := os.ReadFile(sshLog)
+	if strings.Contains(string(logged), "git-receive-pack") {
+		t.Fatalf("git push should have been skipped after HAVE:\n%s", logged)
+	}
+}

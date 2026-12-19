@@ -27,9 +27,11 @@ const (
 	defaultMinReservationTTL = 30 * time.Second
 	defaultMaxReservationTTL = 15 * time.Minute
 	defaultRetention         = time.Hour
+	maxLongPollWait          = 25 * time.Second
 	maxRequestBodyBytes      = 1 << 20
 	maxErrorMessageLen       = 256
 	maxRequestedLabels       = 50
+	maxFullReasons           = 5
 )
 
 var (
@@ -39,27 +41,16 @@ var (
 
 // ServerConfig configures a Coordinator HTTP server.
 type ServerConfig struct {
-	// AgentToken authenticates packmule agent heartbeats and status reads.
-	AgentToken string
-	// RouterToken authenticates routing action reservation requests.
-	// Must be distinct from AgentToken.
-	RouterToken string
-	// HostTTL is how long a host remains fresh without a heartbeat.
-	HostTTL time.Duration
-	// DefaultReservationTTL is used when a ReserveRequest omits ttl_seconds.
+	AgentToken            string
+	RouterToken           string
+	HostTTL               time.Duration
 	DefaultReservationTTL time.Duration
-	// MinReservationTTL is the lower bound for requested ttl_seconds.
-	MinReservationTTL time.Duration
-	// MaxReservationTTL is the upper bound for requested ttl_seconds.
-	MaxReservationTTL time.Duration
-	// Retention is how long terminal reservations remain queryable.
-	Retention time.Duration
-	// AllowedRepos optionally restricts which owner/name repos may reserve slots.
-	AllowedRepos []string
-	// Log receives operational logs. Secrets are never logged.
-	Log *log.Logger
-	// Now overrides the clock in tests.
-	Now func() time.Time
+	MinReservationTTL     time.Duration
+	MaxReservationTTL     time.Duration
+	Retention             time.Duration
+	AllowedRepos          []string
+	Log                   *log.Logger
+	Now                   func() time.Time
 }
 
 // Server is the Packmule coordinator HTTP handler and in-memory state engine.
@@ -79,12 +70,16 @@ type Server struct {
 	mu            sync.Mutex
 	hosts         map[string]*hostEntry
 	reservations  map[string]*reservation
+	active        map[string]*reservation // non-terminal or cleanupPending
 	byIdempotency map[string]string
 	usedLabels    map[string]bool
+	hostNotify    map[string]chan struct{}
+	resNotify     map[string]chan struct{}
 }
 
 type hostEntry struct {
 	host          string
+	preference    int
 	lastHeartbeat time.Time
 	pools         map[string]*poolEntry
 }
@@ -95,77 +90,44 @@ type poolEntry struct {
 }
 
 type reservation struct {
-	id             string
-	idempotencyKey string
-	state          string
-	host           string
-	pool           string
-	repo           string
-	labels         []string
-	normLabels     string
-	warmOnly       bool
-	label          string
+	id, idempotencyKey, state, host, pool, repo string
+	labels                                      []string
+	normLabels, label, vm, runnerName, errMsg   string
+	warmOnly, delivered, cleanupPending         bool
+	slot                                        int
+	runnerID                                    int64
+	createdAt, updatedAt, expiresAt             time.Time
+}
 
-	vm             string
-	slot           int
-	runnerID       int64
-	runnerName     string
-	errMsg         string
-	createdAt      time.Time
-	updatedAt      time.Time
-	expiresAt      time.Time
-	delivered      bool
-	cleanupPending bool
+func defDur(v, d time.Duration) time.Duration {
+	if v <= 0 {
+		return d
+	}
+	return v
 }
 
 // NewServer validates cfg and constructs a coordinator Server.
 func NewServer(cfg ServerConfig) (*Server, error) {
-	agentTok := strings.TrimSpace(cfg.AgentToken)
-	routerTok := strings.TrimSpace(cfg.RouterToken)
+	agentTok, routerTok := strings.TrimSpace(cfg.AgentToken), strings.TrimSpace(cfg.RouterToken)
 	if agentTok == "" {
 		return nil, errors.New("coordinator requires a non-empty agent token")
 	}
 	if routerTok == "" {
 		return nil, errors.New("coordinator requires a non-empty router token")
 	}
-	agentHash := sha256.Sum256([]byte(agentTok))
-	routerHash := sha256.Sum256([]byte(routerTok))
+	agentHash, routerHash := sha256.Sum256([]byte(agentTok)), sha256.Sum256([]byte(routerTok))
 	if subtle.ConstantTimeCompare(agentHash[:], routerHash[:]) == 1 {
 		return nil, errors.New("coordinator agent token and router token must be distinct")
 	}
-	hostTTL := cfg.HostTTL
-	if hostTTL <= 0 {
-		hostTTL = defaultHostTTL
-	}
-	minTTL := cfg.MinReservationTTL
-	if minTTL <= 0 {
-		minTTL = defaultMinReservationTTL
-	}
-	maxTTL := cfg.MaxReservationTTL
-	if maxTTL <= 0 {
-		maxTTL = defaultMaxReservationTTL
-	}
+	minTTL := defDur(cfg.MinReservationTTL, defaultMinReservationTTL)
+	maxTTL := defDur(cfg.MaxReservationTTL, defaultMaxReservationTTL)
 	if maxTTL < minTTL {
 		return nil, fmt.Errorf("max reservation TTL (%s) must be >= min reservation TTL (%s)", maxTTL, minTTL)
 	}
-	defTTL := cfg.DefaultReservationTTL
-	if defTTL <= 0 {
-		defTTL = defaultReservationTTL
-	}
-	if defTTL < minTTL {
-		defTTL = minTTL
-	}
-	if defTTL > maxTTL {
-		defTTL = maxTTL
-	}
-	ret := cfg.Retention
-	if ret <= 0 {
-		ret = defaultRetention
-	}
+	defTTL := max(minTTL, min(maxTTL, defDur(cfg.DefaultReservationTTL, defaultReservationTTL)))
 	allowRepos := map[string]bool{}
 	for _, r := range cfg.AllowedRepos {
-		r = strings.TrimSpace(r)
-		if r == "" {
+		if r = strings.TrimSpace(r); r == "" {
 			continue
 		}
 		if !config.ValidRepoName(r) {
@@ -173,11 +135,10 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		}
 		allowRepos[strings.ToLower(r)] = true
 	}
-	logger := cfg.Log
+	logger, nowFn := cfg.Log, cfg.Now
 	if logger == nil {
 		logger = log.New(io.Discard, "", 0)
 	}
-	nowFn := cfg.Now
 	if nowFn == nil {
 		nowFn = time.Now
 	}
@@ -185,21 +146,24 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	s := &Server{
 		agentHash:     agentHash,
 		routerHash:    routerHash,
-		hostTTL:       hostTTL,
+		hostTTL:       defDur(cfg.HostTTL, defaultHostTTL),
 		defaultTTL:    defTTL,
 		minTTL:        minTTL,
 		maxTTL:        maxTTL,
-		retention:     ret,
+		retention:     defDur(cfg.Retention, defaultRetention),
 		allowRepos:    allowRepos,
 		log:           logger,
 		now:           nowFn,
 		hosts:         map[string]*hostEntry{},
 		reservations:  map[string]*reservation{},
+		active:        map[string]*reservation{},
 		byIdempotency: map[string]string{},
 		usedLabels:    map[string]bool{},
+		hostNotify:    map[string]chan struct{}{},
+		resNotify:     map[string]chan struct{}{},
 	}
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /healthz", s.handleHealthz)
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { writeJSON(w, http.StatusOK, map[string]bool{"ok": true}) })
 	mux.HandleFunc("POST /v1/agents/heartbeat", s.requireAuth(s.agentHash, s.handleHeartbeat))
 	mux.HandleFunc("GET /v1/status", s.requireAuth(s.agentHash, s.handleStatus))
 	mux.HandleFunc("POST /v1/reservations", s.requireAuth(s.routerHash, s.handleReserve))
@@ -210,21 +174,17 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	return s, nil
 }
 
-// ServeHTTP implements http.Handler.
-func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	s.mux.ServeHTTP(w, r)
-}
+func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) { s.mux.ServeHTTP(w, r) }
 
 func (s *Server) requireAuth(wantHash [32]byte, next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		auth := r.Header.Get("Authorization")
-		const prefix = "Bearer "
-		if len(auth) <= len(prefix) || !strings.EqualFold(auth[:len(prefix)], prefix) {
+		if len(auth) <= 7 || !strings.EqualFold(auth[:7], "Bearer ") {
 			writeError(w, http.StatusUnauthorized, "unauthorized", "missing bearer token")
 			return
 		}
-		gotHash := sha256.Sum256([]byte(strings.TrimSpace(auth[len(prefix):])))
-		if subtle.ConstantTimeCompare(gotHash[:], wantHash[:]) != 1 {
+		got := sha256.Sum256([]byte(strings.TrimSpace(auth[7:])))
+		if subtle.ConstantTimeCompare(got[:], wantHash[:]) != 1 {
 			writeError(w, http.StatusUnauthorized, "unauthorized", "invalid token")
 			return
 		}
@@ -232,8 +192,84 @@ func (s *Server) requireAuth(wantHash [32]byte, next http.HandlerFunc) http.Hand
 	}
 }
 
-func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+func parseWait(r *http.Request) time.Duration {
+	raw := strings.TrimSpace(r.URL.Query().Get("wait"))
+	if raw == "" {
+		return 0
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil || d <= 0 {
+		return 0
+	}
+	return min(d, maxLongPollWait)
+}
+
+func (s *Server) hostChanLocked(host string) chan struct{} {
+	ch := s.hostNotify[host]
+	if ch == nil {
+		ch = make(chan struct{})
+		s.hostNotify[host] = ch
+	}
+	return ch
+}
+
+func (s *Server) notifyHostLocked(host string) {
+	if ch := s.hostNotify[host]; ch != nil {
+		close(ch)
+		delete(s.hostNotify, host)
+	}
+}
+
+func (s *Server) resChanLocked(id string) chan struct{} {
+	ch := s.resNotify[id]
+	if ch == nil {
+		ch = make(chan struct{})
+		s.resNotify[id] = ch
+	}
+	return ch
+}
+
+func (s *Server) notifyResLocked(id string) {
+	if ch := s.resNotify[id]; ch != nil {
+		close(ch)
+		delete(s.resNotify, id)
+	}
+}
+
+func (s *Server) syncActiveLocked(res *reservation) {
+	if !res.isTerminal() || res.cleanupPending {
+		s.active[res.id] = res
+	} else {
+		delete(s.active, res.id)
+	}
+}
+
+func (s *Server) hostReservationsLocked(host string) ([]AgentReservation, bool) {
+	var out []AgentReservation
+	urgent := false
+	for _, res := range s.active {
+		if res.host != host {
+			continue
+		}
+		needsCancel := (res.state == StateCancelled || res.state == StateExpired) && res.cleanupPending
+		if res.isTerminal() && !needsCancel {
+			continue
+		}
+		if res.state == StatePending {
+			res.delivered = true
+			urgent = true
+		}
+		if needsCancel {
+			urgent = true
+		}
+		out = append(out, AgentReservation{
+			ID: res.id, Pool: res.pool, Repo: res.repo, Labels: append([]string(nil), res.labels...),
+			Label: res.label, State: res.state, RunnerID: res.runnerID, RunnerName: res.runnerName,
+			VM: res.vm, Slot: res.slot, ExpiresAt: res.expiresAt, Cancel: needsCancel,
+		})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	return out, urgent
 }
 
 func (s *Server) handleHeartbeat(w http.ResponseWriter, r *http.Request) {
@@ -288,6 +324,11 @@ func (s *Server) handleHeartbeat(w http.ResponseWriter, r *http.Request) {
 		s.log.Printf("coordinator: host %s recovered", req.Host)
 	}
 	h.lastHeartbeat = now
+	if req.Preference != nil {
+		h.preference = *req.Preference
+	} else {
+		h.preference = 0
+	}
 
 	newPools := map[string]*poolEntry{}
 	for _, p := range req.Pools {
@@ -296,37 +337,25 @@ func (s *Server) handleHeartbeat(w http.ResponseWriter, r *http.Request) {
 			repoSet[strings.ToLower(rp)] = true
 		}
 		cp := p
-		cp.Reservations = nil // not stored on pool snapshot
+		cp.Reservations = nil
 		newPools[p.Pool] = &poolEntry{report: cp, repoSet: repoSet}
 	}
 	h.pools = newPools
 
-	// Fail pending/provisioning reservations belonging to pools this host no longer reports.
-	for _, res := range s.reservations {
-		if res.host != req.Host {
-			continue
-		}
-		if _, ok := newPools[res.pool]; !ok && res.isUnstarted() {
-			res.state = StateFailed
-			res.errMsg = "pool is no longer reported by host"
-			res.cleanupPending = false
-			res.updatedAt = now
+	for _, res := range s.active {
+		if res.host == req.Host && newPools[res.pool] == nil && res.isUnstarted() {
+			res.state, res.errMsg, res.cleanupPending, res.updatedAt = StateFailed, "pool is no longer reported by host", false, now
+			s.syncActiveLocked(res)
+			s.notifyResLocked(res.id)
 		}
 	}
-
-	// Apply reservation updates reported by this host.
 	for _, p := range req.Pools {
 		for _, u := range p.Reservations {
-			res, ok := s.reservations[u.ID]
-			if !ok || res.host != req.Host || res.pool != p.Pool {
-				continue
+			if res := s.reservations[u.ID]; res != nil && res.host == req.Host && res.pool == p.Pool {
+				s.applyAgentUpdateLocked(res, u, now)
 			}
-			s.applyAgentUpdateLocked(res, u, now)
 		}
 	}
-
-	// After a restart or stale heartbeat a local listener may still be
-	// bound to a forgotten lease. Hold its slot until the agent cleans it.
 	for _, p := range newPools {
 		for _, id := range p.report.BoundIDs {
 			r := s.reservations[id]
@@ -337,43 +366,38 @@ func (s *Server) handleHeartbeat(w http.ResponseWriter, r *http.Request) {
 		p.report.BoundIDs = nil
 	}
 
-	// Build response with active and cleanup-pending reservations for this host.
-	var out []AgentReservation
-	for _, res := range s.reservations {
-		if res.host != req.Host {
-			continue
-		}
-		active := !res.isTerminal()
-		needsCancel := (res.state == StateCancelled || res.state == StateExpired) && res.cleanupPending
-		if !active && !needsCancel {
-			continue
-		}
-		if res.state == StatePending {
-			res.delivered = true
-		}
-		out = append(out, AgentReservation{
-			ID:         res.id,
-			Pool:       res.pool,
-			Repo:       res.repo,
-			Labels:     append([]string(nil), res.labels...),
-			Label:      res.label,
-			State:      res.state,
-			RunnerID:   res.runnerID,
-			RunnerName: res.runnerName,
-			VM:         res.vm,
-			Slot:       res.slot,
-			ExpiresAt:  res.expiresAt,
-			Cancel:     needsCancel,
-		})
+	out, urgent := s.hostReservationsLocked(req.Host)
+	wait := parseWait(r)
+	if s.hostTTL > 0 {
+		wait = min(wait, max(time.Second, s.hostTTL/2))
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	if wait > 0 && !urgent {
+		ch := s.hostChanLocked(req.Host)
+		s.mu.Unlock()
+		timer := time.NewTimer(wait)
+		select {
+		case <-ch:
+		case <-timer.C:
+		case <-r.Context().Done():
+			timer.Stop()
+			return
+		}
+		timer.Stop()
+		now = s.now().UTC()
+		s.mu.Lock()
+		if cur := s.hosts[req.Host]; cur != nil {
+			cur.lastHeartbeat = now
+		}
+		s.sweepActiveLocked(now)
+		out, _ = s.hostReservationsLocked(req.Host)
+	}
 	s.mu.Unlock()
 
 	writeJSON(w, http.StatusOK, HeartbeatResponse{
 		ServerTime:   now,
 		HostTTLSec:   int(s.hostTTL.Seconds()),
 		Reservations: out,
-		Features:     []string{FeatureWarmCacheSlots},
+		Features:     []string{FeatureWarmCacheSlots, FeatureLongPoll, FeatureHostPreference},
 	})
 }
 
@@ -390,52 +414,39 @@ func (s *Server) applyAgentUpdateLocked(res *reservation, u ReservationUpdate, n
 	if u.RunnerName != "" {
 		res.runnerName = u.RunnerName
 	}
-
+	prevState := res.state
 	if res.state == StateCancelled || res.state == StateExpired {
-		// Terminal to router; only allow clearing cleanupPending when agent
-		// cleaned up or confirmed a job started (which BusySlots now accounts for).
 		if u.State == UpdateCleaned || u.State == StateRunning || u.State == StateCompleted || (u.State == StateFailed && res.runnerID == 0) {
-			res.cleanupPending = false
-			res.updatedAt = now
+			res.cleanupPending, res.updatedAt = false, now
+			s.syncActiveLocked(res)
 		}
 		return
 	}
 	if res.state == StateCompleted || res.state == StateFailed {
 		return
 	}
-
 	switch u.State {
 	case StateProvisioning:
 		if res.state == StatePending || res.state == StateProvisioning {
-			res.state = StateProvisioning
-			res.delivered = true
-			res.updatedAt = now
+			res.state, res.delivered, res.updatedAt = StateProvisioning, true, now
 		}
 	case StateReady:
 		if res.isUnstarted() && res.runnerID > 0 {
 			if res.state != StateReady {
-				// Leave a dispatch window even when the VM boot consumed the lease.
 				res.expiresAt = now.Add(res.expiresAt.Sub(res.createdAt))
 				s.log.Printf("coordinator: reservation %s ready on %s/%s (runner %s)", res.id, res.host, res.pool, res.runnerName)
 			}
-			res.state = StateReady
-			res.delivered = true
-			res.updatedAt = now
+			res.state, res.delivered, res.updatedAt = StateReady, true, now
 		}
 	case StateRunning:
 		if res.state != StateRunning {
 			s.log.Printf("coordinator: reservation %s running on %s/%s", res.id, res.host, res.pool)
 		}
-		res.state = StateRunning
-		res.delivered = true
-		res.cleanupPending = false
-		res.updatedAt = now
+		res.state, res.delivered, res.cleanupPending, res.updatedAt = StateRunning, true, false, now
 	case StateCompleted:
 		if res.state == StateProvisioning || res.state == StateReady || res.state == StateRunning {
 			s.log.Printf("coordinator: reservation %s completed on %s/%s", res.id, res.host, res.pool)
-			res.state = StateCompleted
-			res.cleanupPending = false
-			res.updatedAt = now
+			res.state, res.cleanupPending, res.updatedAt = StateCompleted, false, now
 		}
 	case StateFailed:
 		if res.isUnstarted() {
@@ -444,16 +455,45 @@ func (s *Server) applyAgentUpdateLocked(res *reservation, u ReservationUpdate, n
 				msg = "provisioning failed"
 			}
 			s.log.Printf("coordinator: reservation %s failed on %s/%s: %s", res.id, res.host, res.pool, msg)
-			res.state = StateFailed
-			res.errMsg = msg
-			res.cleanupPending = false
-			res.updatedAt = now
+			res.state, res.errMsg, res.cleanupPending, res.updatedAt = StateFailed, msg, false, now
 		}
+	}
+	s.syncActiveLocked(res)
+	if res.state != prevState {
+		s.notifyResLocked(res.id)
 	}
 }
 
-// maxFullReasons bounds the reasons in a "full" reply, which routers may log.
-const maxFullReasons = 5
+type poolCandidate struct {
+	host, pool                                                string
+	preference, available, warmAvailable, cachedAvail, flight int
+}
+
+func betterCandidate(a, b poolCandidate) bool {
+	if a.preference != b.preference {
+		return a.preference > b.preference
+	}
+	if (a.cachedAvail > 0) != (b.cachedAvail > 0) {
+		return a.cachedAvail > 0
+	}
+	aWarm, bWarm := a.warmAvailable > 0, b.warmAvailable > 0
+	if aWarm != bWarm {
+		return aWarm
+	}
+	if aWarm && a.warmAvailable != b.warmAvailable {
+		return a.warmAvailable > b.warmAvailable
+	}
+	if a.available != b.available {
+		return a.available > b.available
+	}
+	if a.flight != b.flight {
+		return a.flight < b.flight
+	}
+	if a.host != b.host {
+		return a.host < b.host
+	}
+	return a.pool < b.pool
+}
 
 func (s *Server) handleReserve(w http.ResponseWriter, r *http.Request) {
 	var req ReserveRequest
@@ -487,91 +527,59 @@ func (s *Server) handleReserve(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	ttl := s.defaultTTL
-	if req.TTLSeconds > 0 {
-		ttl = time.Duration(req.TTLSeconds) * time.Second
-		if ttl < s.minTTL {
-			ttl = s.minTTL
-		}
-		if ttl > s.maxTTL {
-			ttl = s.maxTTL
-		}
-	} else if req.TTLSeconds < 0 {
+	if req.TTLSeconds < 0 {
 		writeError(w, http.StatusBadRequest, "bad_request", "ttl_seconds must not be negative")
 		return
 	}
+	ttl := s.defaultTTL
+	if req.TTLSeconds > 0 {
+		ttl = max(s.minTTL, min(s.maxTTL, time.Duration(req.TTLSeconds)*time.Second))
+	}
 
-	normLabels := canonicalLabels(req.Labels)
-	repoLower := strings.ToLower(req.Repo)
-
-	now := s.now().UTC()
+	normLabels, repoLower, now := canonicalLabels(req.Labels), strings.ToLower(req.Repo), s.now().UTC()
 	s.mu.Lock()
 	s.sweepLocked(now)
 
-	// Atomic idempotency check.
-	if existingID, ok := s.byIdempotency[req.IdempotencyKey]; ok {
-		if existing, exists := s.reservations[existingID]; exists {
-			if strings.ToLower(existing.repo) != repoLower || existing.normLabels != normLabels || existing.warmOnly != req.WarmOnly {
-				s.mu.Unlock()
-				writeError(w, http.StatusConflict, "conflict", "idempotency_key already used for a different routing requirements")
-				return
-			}
-			resp := existing.toResponse()
+	if existing := s.reservations[s.byIdempotency[req.IdempotencyKey]]; existing != nil {
+		if strings.ToLower(existing.repo) != repoLower || existing.normLabels != normLabels || existing.warmOnly != req.WarmOnly {
 			s.mu.Unlock()
-			writeJSON(w, http.StatusOK, resp)
+			writeError(w, http.StatusConflict, "conflict", "idempotency_key already used for a different routing requirements")
 			return
 		}
+		resp := existing.toResponse()
+		s.mu.Unlock()
+		writeJSON(w, http.StatusOK, resp)
+		return
 	}
 
-	// Score eligible fresh pools with available capacity.
-	type candidate struct {
-		host          string
-		pool          string
-		available     int
-		warmAvailable int
-		// cachedAvailable are the warm slots whose caches are warm for the
-		// pool's current warm files.
-		cachedAvailable int
-		inFlight        int
-	}
-	var cands []candidate
-	// reasons say why pools that serve the repo and labels and take work
-	// have no room, such as memory. Routers see them, so the reasons of
-	// pools that do not take work, which can quote a failed token command,
-	// stay in /v1/status, behind the agent token.
-	var reasons []string
+	var (
+		chosen    poolCandidate
+		hasChosen bool
+		reasons   []string
+	)
 	counts := s.slotCountsLocked()
 	for _, h := range s.hosts {
 		if s.isStaleLocked(h, now) {
 			continue
 		}
 		for _, pe := range h.pools {
-			if !pe.repoSet[repoLower] {
-				continue
-			}
-			if !github.MatchesLabels(req.Labels, pe.report.Labels) {
+			if !pe.repoSet[repoLower] || !github.MatchesLabels(req.Labels, pe.report.Labels) {
 				continue
 			}
 			avail, warmAvail, cached, inFlight := counts[pe].capacity(pe.report)
 			if !pe.report.AcceptingWork || avail <= 0 || (req.WarmOnly && warmAvail == 0) {
-				// A pool with cold room that a warm-only request skips has
-				// no reason to give.
 				if pe.report.Reason != "" && pe.report.AcceptingWork && avail <= 0 {
 					reasons = append(reasons, h.host+"/"+pe.report.Pool+": "+pe.report.Reason)
 				}
 				continue
 			}
-			cands = append(cands, candidate{
-				host:            h.host,
-				pool:            pe.report.Pool,
-				available:       avail,
-				warmAvailable:   warmAvail,
-				cachedAvailable: cached,
-				inFlight:        inFlight,
-			})
+			cand := poolCandidate{h.host, pe.report.Pool, h.preference, avail, warmAvail, cached, inFlight}
+			if !hasChosen || betterCandidate(cand, chosen) {
+				chosen, hasChosen = cand, true
+			}
 		}
 	}
-	if len(cands) == 0 {
+	if !hasChosen {
 		s.mu.Unlock()
 		msg := "no available runner capacity for requested repository and labels"
 		if len(reasons) > 0 {
@@ -586,33 +594,6 @@ func (s *Server) handleReserve(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusConflict, "full", msg)
 		return
 	}
-	sort.Slice(cands, func(i, j int) bool {
-		a, b := cands[i], cands[j]
-		// A slot whose caches are warm for the current warm files first,
-		// then one that runs but was warmed for older ones.
-		aCached, bCached := a.cachedAvailable > 0, b.cachedAvailable > 0
-		if aCached != bCached {
-			return aCached
-		}
-		aWarm, bWarm := a.warmAvailable > 0, b.warmAvailable > 0
-		if aWarm != bWarm {
-			return aWarm
-		}
-		if aWarm && a.warmAvailable != b.warmAvailable {
-			return a.warmAvailable > b.warmAvailable
-		}
-		if a.available != b.available {
-			return a.available > b.available
-		}
-		if a.inFlight != b.inFlight {
-			return a.inFlight < b.inFlight
-		}
-		if a.host != b.host {
-			return a.host < b.host
-		}
-		return a.pool < b.pool
-	})
-	chosen := cands[0]
 
 	id, label, err := s.nextReservationIDLocked()
 	if err != nil {
@@ -621,24 +602,17 @@ func (s *Server) handleReserve(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	res := &reservation{
-		id:             id,
-		idempotencyKey: req.IdempotencyKey,
-		state:          StatePending,
-		host:           chosen.host,
-		pool:           chosen.pool,
-		repo:           req.Repo,
-		labels:         append([]string(nil), req.Labels...),
-		normLabels:     normLabels,
-		warmOnly:       req.WarmOnly,
-		label:          label,
-
-		createdAt: now,
-		updatedAt: now,
-		expiresAt: now.Add(ttl),
+		id: id, idempotencyKey: req.IdempotencyKey, state: StatePending,
+		host: chosen.host, pool: chosen.pool, repo: req.Repo,
+		labels: append([]string(nil), req.Labels...), normLabels: normLabels,
+		warmOnly: req.WarmOnly, label: label,
+		createdAt: now, updatedAt: now, expiresAt: now.Add(ttl),
 	}
 	s.reservations[res.id] = res
+	s.active[res.id] = res
 	s.byIdempotency[res.idempotencyKey] = res.id
 	s.usedLabels[res.label] = true
+	s.notifyHostLocked(res.host)
 	s.log.Printf("coordinator: reserved %s on %s/%s for %s (label %s, ttl %s)", res.id, res.host, res.pool, res.repo, res.label, ttl)
 	resp := res.toResponse()
 	s.mu.Unlock()
@@ -646,22 +620,44 @@ func (s *Server) handleReserve(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusCreated, resp)
 }
 
-func (s *Server) handleGetReservation(w http.ResponseWriter, r *http.Request) {
-	id := r.PathValue("id")
+func (s *Server) lookupReservationLocked(id string, now time.Time) *reservation {
 	if !reservationIDRe.MatchString(id) {
-		writeError(w, http.StatusNotFound, "not_found", "reservation not found")
-		return
+		return nil
 	}
-	now := s.now().UTC()
+	if res := s.reservations[id]; res != nil {
+		s.expireLocked(id, res, now)
+	}
+	return s.reservations[id]
+}
+
+func (s *Server) handleGetReservation(w http.ResponseWriter, r *http.Request) {
+	id, wait := r.PathValue("id"), parseWait(r)
 	s.mu.Lock()
-	if r := s.reservations[id]; r != nil {
-		s.expireLocked(id, r, now)
-	}
-	res, ok := s.reservations[id]
-	if !ok {
+	res := s.lookupReservationLocked(id, s.now().UTC())
+	if res == nil {
 		s.mu.Unlock()
 		writeError(w, http.StatusNotFound, "not_found", "reservation not found")
 		return
+	}
+	if wait > 0 && (res.state == StatePending || res.state == StateProvisioning) {
+		ch := s.resChanLocked(id)
+		s.mu.Unlock()
+		timer := time.NewTimer(wait)
+		select {
+		case <-ch:
+		case <-timer.C:
+		case <-r.Context().Done():
+			timer.Stop()
+			return
+		}
+		timer.Stop()
+		s.mu.Lock()
+		res = s.lookupReservationLocked(id, s.now().UTC())
+		if res == nil {
+			s.mu.Unlock()
+			writeError(w, http.StatusNotFound, "not_found", "reservation not found")
+			return
+		}
 	}
 	resp := res.toResponse()
 	s.mu.Unlock()
@@ -671,10 +667,7 @@ func (s *Server) handleGetReservation(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleCancelReservation(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	if id == "" {
-		// The initial POST may have succeeded even if its response was lost.
-		var req struct {
-			Key string `json:"idempotency_key"`
-		}
+		var req struct{ Key string `json:"idempotency_key"` }
 		if decodeJSON(w, r, &req) != nil || !idempotencyKeyRe.MatchString(req.Key) {
 			writeError(w, http.StatusBadRequest, "bad_request", "invalid cancellation key")
 			return
@@ -683,17 +676,10 @@ func (s *Server) handleCancelReservation(w http.ResponseWriter, r *http.Request)
 		id = s.byIdempotency[req.Key]
 		s.mu.Unlock()
 	}
-	if !reservationIDRe.MatchString(id) {
-		writeError(w, http.StatusNotFound, "not_found", "reservation not found")
-		return
-	}
 	now := s.now().UTC()
 	s.mu.Lock()
-	if r := s.reservations[id]; r != nil {
-		s.expireLocked(id, r, now)
-	}
-	res, ok := s.reservations[id]
-	if !ok {
+	res := s.lookupReservationLocked(id, now)
+	if res == nil {
 		s.mu.Unlock()
 		writeError(w, http.StatusNotFound, "not_found", "reservation not found")
 		return
@@ -701,13 +687,15 @@ func (s *Server) handleCancelReservation(w http.ResponseWriter, r *http.Request)
 	status := http.StatusOK
 	switch {
 	case res.state == StateRunning || res.state == StateCompleted:
-		// Protect running/completed jobs from cancellation.
 		status = http.StatusConflict
 	case res.isUnstarted():
 		needsCleanup := res.delivered || res.state != StatePending
-		res.state = StateCancelled
-		res.cleanupPending = needsCleanup
-		res.updatedAt = now
+		res.state, res.cleanupPending, res.updatedAt = StateCancelled, needsCleanup, now
+		s.syncActiveLocked(res)
+		if needsCleanup {
+			s.notifyHostLocked(res.host)
+		}
+		s.notifyResLocked(res.id)
 		s.log.Printf("coordinator: reservation %s cancelled on %s/%s (cleanup_pending=%v)", res.id, res.host, res.pool, needsCleanup)
 	}
 	resp := res.toResponse()
@@ -715,7 +703,7 @@ func (s *Server) handleCancelReservation(w http.ResponseWriter, r *http.Request)
 	writeJSON(w, status, resp)
 }
 
-func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleStatus(w http.ResponseWriter, _ *http.Request) {
 	now := s.now().UTC()
 	s.mu.Lock()
 	s.sweepLocked(now)
@@ -727,33 +715,20 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	}
 	for _, h := range s.hosts {
 		stale := s.isStaleLocked(h, now)
-		hs := HostStatus{
-			Host:          h.host,
-			LastHeartbeat: h.lastHeartbeat,
-			Stale:         stale,
-			Pools:         make([]PoolStatus, 0, len(h.pools)),
-		}
+		hs := HostStatus{Host: h.host, Preference: h.preference, LastHeartbeat: h.lastHeartbeat, Stale: stale, Pools: make([]PoolStatus, 0, len(h.pools))}
 		for _, pe := range h.pools {
 			avail, warmAvail, cached, inFlight := counts[pe].capacity(pe.report)
 			if stale || !pe.report.AcceptingWork {
 				avail, warmAvail, cached = 0, 0, 0
 			}
 			hs.Pools = append(hs.Pools, PoolStatus{
-				Pool:                 pe.report.Pool,
-				Scope:                pe.report.Scope,
-				Repos:                append([]string(nil), pe.report.Repos...),
-				Labels:               append([]string(nil), pe.report.Labels...),
-				AcceptingWork:        pe.report.AcceptingWork && !stale,
-				Reason:               pe.report.Reason,
-				MaxSlots:             pe.report.MaxVMs * pe.report.SlotsPerVM,
-				RunningVMs:           pe.report.RunningVMs,
-				InFlightVMs:          pe.report.InFlightVMs,
-				BusySlots:            pe.report.BusySlots,
-				UnavailableSlots:     pe.report.UnavailableSlots,
-				InFlightReservations: inFlight,
-				AvailableSlots:       avail,
-				WarmAvailableSlots:   warmAvail,
-				CacheWarmSlots:       cached,
+				Pool: pe.report.Pool, Scope: pe.report.Scope,
+				Repos: append([]string(nil), pe.report.Repos...), Labels: append([]string(nil), pe.report.Labels...),
+				AcceptingWork: pe.report.AcceptingWork && !stale, Reason: pe.report.Reason,
+				MaxSlots: pe.report.MaxVMs * pe.report.SlotsPerVM, RunningVMs: pe.report.RunningVMs,
+				InFlightVMs: pe.report.InFlightVMs, BusySlots: pe.report.BusySlots,
+				UnavailableSlots: pe.report.UnavailableSlots, InFlightReservations: inFlight,
+				AvailableSlots: avail, WarmAvailableSlots: warmAvail, CacheWarmSlots: cached,
 			})
 		}
 		sort.Slice(hs.Pools, func(i, j int) bool { return hs.Pools[i].Pool < hs.Pools[j].Pool })
@@ -780,20 +755,21 @@ func (r *reservation) isTerminal() bool {
 	return r.state == StateCompleted || r.state == StateExpired || r.state == StateCancelled || r.state == StateFailed
 }
 
-func (r *reservation) holdsSlot() bool {
-	return r.cleanupPending || r.isUnstarted()
-}
+func (r *reservation) holdsSlot() bool { return r.cleanupPending || r.isUnstarted() }
 
 type slotCounts struct{ pending, held int }
 
-// Aggregate once per scheduling decision, independent of the number of hosts.
 func (s *Server) slotCountsLocked() map[*poolEntry]slotCounts {
 	counts := make(map[*poolEntry]slotCounts)
-	for _, r := range s.reservations {
+	for _, r := range s.active {
 		if !r.holdsSlot() {
 			continue
 		}
-		pool := s.hosts[r.host].pools[r.pool]
+		h := s.hosts[r.host]
+		if h == nil {
+			continue
+		}
+		pool := h.pools[r.pool]
 		if pool == nil {
 			continue
 		}
@@ -807,9 +783,6 @@ func (s *Server) slotCountsLocked() map[*poolEntry]slotCounts {
 	return counts
 }
 
-// capacity returns the free slots of a pool, the warm ones among them (an idle
-// VM runs), those of these whose caches are warm for the pool's current warm
-// files, and the reservations that hold a slot.
 func (c slotCounts) capacity(p PoolReport) (available, warm, cached, inFlight int) {
 	available = max(0, p.MaxVMs*p.SlotsPerVM-p.BusySlots-p.UnavailableSlots-c.held)
 	warm = min(available, max(0, p.WarmIdleSlots-c.pending))
@@ -818,6 +791,12 @@ func (c slotCounts) capacity(p PoolReport) (available, warm, cached, inFlight in
 		cached = min(warm, max(0, *p.WarmCacheSlots-c.pending))
 	}
 	return available, warm, cached, c.held
+}
+
+func (s *Server) sweepActiveLocked(now time.Time) {
+	for id, res := range s.active {
+		s.expireLocked(id, res, now)
+	}
 }
 
 func (s *Server) sweepLocked(now time.Time) {
@@ -831,34 +810,29 @@ func (s *Server) sweepLocked(now time.Time) {
 	}
 }
 
-// Status polls only need to check the requested lease.
 func (s *Server) expireLocked(id string, res *reservation, now time.Time) {
 	h := s.hosts[res.host]
 	stale := s.isStaleLocked(h, now)
-	// Forget abandoned bookkeeping only after the recovery window. A
-	// returning agent still detects and protects workers in the guest.
+	prevState := res.state
 	if (res.state == StateRunning || res.cleanupPending) && (h == nil || now.Sub(h.lastHeartbeat) > s.hostTTL+s.retention || (h.pools[res.pool] == nil && now.Sub(res.updatedAt) > s.retention)) {
-		res.state, res.cleanupPending = StateFailed, false
-		res.errMsg = "host or pool disappeared"
-		res.updatedAt = now
+		res.state, res.cleanupPending, res.errMsg, res.updatedAt = StateFailed, false, "host or pool disappeared", now
 	}
-	// Fail pending/provisioning reservations whose host stopped heartbeating.
 	if stale && res.isUnstarted() {
 		s.log.Printf("coordinator: failing reservation %s because host %s is stale", res.id, res.host)
-		res.state = StateFailed
-		res.errMsg = "assigned host heartbeat expired"
-		res.cleanupPending = false
-		res.updatedAt = now
+		res.state, res.errMsg, res.cleanupPending, res.updatedAt = StateFailed, "assigned host heartbeat expired", false, now
 	}
-	// Expire non-running active reservations past TTL.
 	if res.isUnstarted() && !now.Before(res.expiresAt) {
 		needsCleanup := (res.delivered || res.state != StatePending) && !stale
 		s.log.Printf("coordinator: reservation %s expired on %s/%s (cleanup_pending=%v)", res.id, res.host, res.pool, needsCleanup)
-		res.state = StateExpired
-		res.cleanupPending = needsCleanup
-		res.updatedAt = now
+		res.state, res.cleanupPending, res.updatedAt = StateExpired, needsCleanup, now
+		if needsCleanup {
+			s.notifyHostLocked(res.host)
+		}
 	}
-	// Prune old terminal reservations after retention window once cleanup is complete.
+	s.syncActiveLocked(res)
+	if res.state != prevState {
+		s.notifyResLocked(res.id)
+	}
 	if res.isTerminal() && !res.cleanupPending && now.Sub(res.updatedAt) > s.retention {
 		delete(s.reservations, id)
 		if s.byIdempotency[res.idempotencyKey] == id {
@@ -869,15 +843,14 @@ func (s *Server) expireLocked(id string, res *reservation, now time.Time) {
 }
 
 func (s *Server) nextReservationIDLocked() (string, string, error) {
-	for i := 0; i < 10; i++ {
+	for range 10 {
 		var buf [12]byte
 		if _, err := rand.Read(buf[:]); err != nil {
 			return "", "", err
 		}
 		hexStr := hex.EncodeToString(buf[:])
-		id := "res_" + hexStr
-		label := ReservationLabelPrefix + hexStr[:16]
-		if _, exists := s.reservations[id]; !exists && !s.usedLabels[label] {
+		id, label := "res_"+hexStr, ReservationLabelPrefix+hexStr[:16]
+		if s.reservations[id] == nil && !s.usedLabels[label] {
 			return id, label, nil
 		}
 	}
@@ -886,20 +859,10 @@ func (s *Server) nextReservationIDLocked() (string, string, error) {
 
 func (r *reservation) toResponse() ReservationResponse {
 	return ReservationResponse{
-		ID:             r.id,
-		IdempotencyKey: r.idempotencyKey,
-		State:          r.state,
-		Host:           r.host,
-		Pool:           r.pool,
-		Repo:           r.repo,
-		Labels:         append([]string(nil), r.labels...),
-		Label:          r.label,
-		RunnerLabels:   []string{r.label},
-		RunnerName:     r.runnerName,
-		Error:          r.errMsg,
-		CreatedAt:      r.createdAt,
-		UpdatedAt:      r.updatedAt,
-		ExpiresAt:      r.expiresAt,
+		ID: r.id, IdempotencyKey: r.idempotencyKey, State: r.state, Host: r.host, Pool: r.pool,
+		Repo: r.repo, Labels: append([]string(nil), r.labels...), Label: r.label,
+		RunnerLabels: []string{r.label}, RunnerName: r.runnerName, Error: r.errMsg,
+		CreatedAt: r.createdAt, UpdatedAt: r.updatedAt, ExpiresAt: r.expiresAt,
 	}
 }
 
@@ -925,7 +888,7 @@ func sanitizeError(s string) string {
 		return r
 	}, strings.TrimSpace(s))
 	if len(s) > maxErrorMessageLen {
-		s = s[:maxErrorMessageLen]
+		return s[:maxErrorMessageLen]
 	}
 	return s
 }

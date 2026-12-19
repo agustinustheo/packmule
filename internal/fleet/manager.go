@@ -29,7 +29,7 @@ import (
 	"github.com/agustinustheo/packmule/internal/vmspec"
 )
 
-// GitHubAPI is what the manager needs from GitHub. Tests use a fake.
+// GitHubAPI is what the manager needs from GitHub.
 type GitHubAPI interface {
 	GenerateJITConfig(ctx context.Context, scope, name string, labels []string, group int, workFolder string) (*github.JITConfig, error)
 	GetRunner(ctx context.Context, scope string, id int64) (github.Runner, error)
@@ -38,6 +38,52 @@ type GitHubAPI interface {
 	QueuedJobs(ctx context.Context, repo string, maxRuns int) ([]github.Job, error)
 	Repo(ctx context.Context, repo string) (*github.Repository, error)
 	LatestRunnerVersion(ctx context.Context) (string, error)
+}
+
+type appliedDisk struct {
+	pid  int
+	lim  diskio.Limits
+	prio string
+}
+
+type vmState struct {
+	lastBusy        time.Time
+	createFail      time.Time
+	diskErr         string
+	diskSet         bool
+	diskSynced      bool
+	diskApplied     appliedDisk
+	updating        bool
+	stopPaused      time.Time
+	balloon         balloonInfo
+	balloonKnown    bool
+	lastReclaim     time.Time
+	reclaimDoneIdle bool
+	lastReclaimRSS  int64
+	busyReclaimRSS  int64
+	busy            bool
+	pinnedKey       bool
+	brokenAt        time.Time
+	brokenStopped   bool
+	unreadyAt       time.Time
+}
+
+type poolState struct {
+	baseLock      *sync.RWMutex
+	baseReadySpec string
+	lastNotes     string
+	lastPrune     time.Time
+	warmFetching  bool
+}
+
+type slotState struct {
+	backoff    time.Time
+	cleanRetry time.Time
+}
+
+type repoCheck struct {
+	block string
+	at    time.Time
 }
 
 // Manager runs passes that make the VMs match the config.
@@ -49,119 +95,60 @@ type Manager struct {
 	Store       *state.Store
 	Sampler     hostload.Sampler
 	Log         *log.Logger
-	// Foreground is set by packmule up and scale. No agent keeps state between
-	// their runs, so they act on a Broken VM at once.
-	Foreground bool
-	// Wait makes long actions such as creating a VM finish inside the pass.
-	// The agent leaves it off so one slow VM does not hold up the others.
-	Wait bool
-	// Now is the clock. Tests replace it.
-	Now func() time.Time
-	// RSS returns the memory a process uses. Tests replace it; nil is
-	// hostload.ProcessRSS.
-	RSS func(pid int) int64
-	// DialPort connects to the forwarded SSH port of a build box. Tests
-	// replace it.
-	DialPort func(ctx context.Context, addr string) error
+	Foreground  bool
+	Wait        bool
+	Now         func() time.Time
+	RSS         func(pid int) int64
+	DialPort    func(ctx context.Context, addr string) error
+	AWDL        func(ctx context.Context, up bool) error
 
-	mu       sync.Mutex
-	inflight map[string]string
-	// listedInflight is inflight as it was just before this pass listed the
-	// VMs: an action that ended since still shows in the list.
+	mu             sync.Mutex
+	inflight       map[string]string
 	listedInflight map[string]string
-	lastBusy       map[string]time.Time
-	backoff        map[string]time.Time
 	baseFail       map[string]time.Time
-	vmCreateFail   map[string]time.Time
-	baseLocks      map[string]*sync.Mutex
-	repoChecks     map[string]repoCheck
-	lastNotes      map[string]string
-	// diskErr is the last disk limit error logged per VM, so it is logged once.
-	diskErr map[string]string
-	// diskSet holds the VMs this agent gave disk limits, so it removes them
-	// when the config drops disk_io. diskSynced tracks VMs whose persisted
-	// disk limits have been verified clear after an agent restart on backends
-	// that store limits on the VM (such as Incus).
-	diskSet        map[string]bool
-	diskSynced     map[string]bool
-	nextStandalone time.Time
-	lastPrune      map[string]time.Time
-	versionAt      time.Time
-	latestVer      string
-	updating       map[string]bool
-	// cleaning holds the slot that slot-clean wipes now in each VM, cleanRetry
-	// when a slot whose clean failed may be cleaned again.
-	cleaning   map[string]int
-	cleanRetry map[string]time.Time
-	// warm holds the warm-up of each pool with runner.warm and warmFetching
-	// the pools whose warm files are read now. warmBusy is the slot that
-	// slot-warm warms now (one per host), warmSeed the slot whose caches it
-	// copies, and warmFail the failed warm-ups of each slot.
-	warm         map[string]*warmInput
-	warmFetching map[string]bool
-	warmBusy     string
-	warmSeed     string
-	warmFail     map[string]warmFailure
-	// coordWarmCache says whether the coordinator coordWarmOf reads
-	// warm_cache_slots in heartbeats.
-	coordWarmCache bool
-	coordWarmOf    *coordinator.Client
-	// warmCancel stops the warm-up that runs now; warmPoolName is its pool.
-	warmCancel   context.CancelFunc
-	warmPoolName string
-	// stopPaused holds when scale-down paused each idle build box that it
-	// pass before it stops them.
-	stopPaused  map[string]time.Time
-	wg          sync.WaitGroup
-	lastVerdict *hostload.Verdict
-	lastLoad    hostload.Load
-	lastLoadOK  bool
-	// Memory admission hysteresis state: once closed for low memory or pressure,
-	// stays closed until memory stays above the reopen margin for memReopenDwell.
+	cleaning       map[string]int
+	reclaiming     map[string]bool
+	portClosedAt   map[string]time.Time
+	warm           map[string]*warmInput
+	warmBusy       string
+	warmSeed       string
+	warmFail       map[string]warmFailure
+	warmCancel     context.CancelFunc
+	warmPoolName   string
+	reservations   map[string]*localReservation
+	lastReports    map[string]coordinator.PoolReport
+	lastViews      map[string][]VMView
+	lastInsts      []vm.Instance
+	lastOverrides  map[string]state.Override
+	lastDisks      []vm.Disk
+	lastDisksAt    time.Time
+
+	vms             map[string]*vmState
+	pools           map[string]*poolState
+	slots           map[string]*slotState
+	repoChecks      map[string]repoCheck
+	coordFeatures   map[string]bool
+	coordFeaturesOf *coordinator.Client
+
+	nextStandalone     time.Time
+	versionAt          time.Time
+	latestVer          string
+	wg                 sync.WaitGroup
+	lastVerdict        *hostload.Verdict
+	lastLoad           hostload.Load
+	lastLoadOK         bool
 	memBlocked         bool
 	memLastBadAt       time.Time
 	memLastCause       string
 	buildboxPauseDirty bool
-	// mem is the memory new VMs may still take in this pass.
-	mem memBudget
-	// Page-cache reclaim tracking for Linux QEMU VMs with virtio-balloon.
-	balloonState    map[string]balloonInfo
-	reclaiming      map[string]bool
-	lastReclaim     map[string]time.Time
-	reclaimDoneIdle map[string]bool
-	lastReclaimRSS  map[string]int64
-	busyReclaimRSS  map[string]int64
-	displayAwakeAt  time.Time
-	// While the host refuses work only because the owner uses it,
-	// ownerFirstAt and ownerLastAt are the first and the last owner activity
-	// seen. Both are zero when it does not.
-	ownerFirstAt, ownerLastAt time.Time
-	// lastJobAt is the last pass that saw a job run in a VM of this host.
-	lastJobAt  time.Time
-	vmBusy     map[string]bool
-	pinnedKeys map[string]bool
-	// brokenAt is when a VM was first seen Broken in a row; brokenStopped
-	// holds the VMs the agent stopped because they were Broken.
-	brokenAt      map[string]time.Time
-	brokenStopped map[string]bool
-	// portClosedAt is when the forwarded port of a running build box was
-	// first seen closed in a row.
-	portClosedAt map[string]time.Time
-	// unreadyAt is when a running non-InFlight VM was first seen with
-	// Guest.Ready == false in a row.
-	unreadyAt  map[string]time.Time
-	awdlDown   bool
-	awdlFailed bool
-	// AWDL turns the awdl0 interface off (up false) or on. Tests replace it.
-	AWDL         func(ctx context.Context, up bool) error
-	reservations map[string]*localReservation
-	lastReports  map[string]coordinator.PoolReport
-	wakeCh       chan struct{}
-}
-
-type repoCheck struct {
-	block string
-	at    time.Time
+	mem                memBudget
+	displayAwakeAt     time.Time
+	ownerFirstAt       time.Time
+	ownerLastAt        time.Time
+	lastJobAt          time.Time
+	awdlDown           bool
+	awdlFailed         bool
+	wakeCh             chan struct{}
 }
 
 func (m *Manager) init() {
@@ -171,38 +158,19 @@ func (m *Manager) init() {
 		return
 	}
 	m.inflight = map[string]string{}
-	m.lastBusy = map[string]time.Time{}
-	m.backoff = map[string]time.Time{}
 	m.baseFail = map[string]time.Time{}
-	m.vmCreateFail = map[string]time.Time{}
-	m.baseLocks = map[string]*sync.Mutex{}
-	m.repoChecks = map[string]repoCheck{}
-	m.lastNotes = map[string]string{}
-	m.diskErr = map[string]string{}
-	m.diskSet = map[string]bool{}
-	m.diskSynced = map[string]bool{}
-	m.lastPrune = map[string]time.Time{}
-	m.updating = map[string]bool{}
 	m.cleaning = map[string]int{}
-	m.cleanRetry = map[string]time.Time{}
-	m.warm = map[string]*warmInput{}
-	m.warmFetching = map[string]bool{}
-	m.stopPaused = map[string]time.Time{}
-	m.warmFail = map[string]warmFailure{}
-	m.vmBusy = map[string]bool{}
-	m.pinnedKeys = map[string]bool{}
-	m.brokenAt = map[string]time.Time{}
-	m.brokenStopped = map[string]bool{}
+	m.reclaiming = map[string]bool{}
 	m.portClosedAt = map[string]time.Time{}
-	m.unreadyAt = map[string]time.Time{}
+	m.warm = map[string]*warmInput{}
+	m.warmFail = map[string]warmFailure{}
 	m.reservations = map[string]*localReservation{}
 	m.lastReports = map[string]coordinator.PoolReport{}
-	m.balloonState = map[string]balloonInfo{}
-	m.reclaiming = map[string]bool{}
-	m.lastReclaim = map[string]time.Time{}
-	m.reclaimDoneIdle = map[string]bool{}
-	m.lastReclaimRSS = map[string]int64{}
-	m.busyReclaimRSS = map[string]int64{}
+	m.lastViews = map[string][]VMView{}
+	m.vms = map[string]*vmState{}
+	m.pools = map[string]*poolState{}
+	m.slots = map[string]*slotState{}
+	m.repoChecks = map[string]repoCheck{}
 	m.wakeCh = make(chan struct{}, 1)
 	if m.Now == nil {
 		m.Now = time.Now
@@ -215,22 +183,64 @@ func (m *Manager) init() {
 	}
 }
 
-// WaitIdle waits for long actions started by earlier passes.
+func (m *Manager) vmStateLocked(name string) *vmState {
+	s := m.vms[name]
+	if s == nil {
+		s = &vmState{}
+		m.vms[name] = s
+	}
+	return s
+}
+
+func (m *Manager) poolStateLocked(name string) *poolState {
+	s := m.pools[name]
+	if s == nil {
+		s = &poolState{baseLock: &sync.RWMutex{}}
+		m.pools[name] = s
+	}
+	return s
+}
+
+func (m *Manager) slotStateLocked(key string) *slotState {
+	s := m.slots[key]
+	if s == nil {
+		s = &slotState{}
+		m.slots[key] = s
+	}
+	return s
+}
+
+func (m *Manager) spawn(fn func()) {
+	if m.Wait {
+		fn()
+		return
+	}
+	m.wg.Add(1)
+	go func() {
+		defer m.wg.Done()
+		fn()
+	}()
+}
+
 func (m *Manager) WaitIdle() { m.wg.Wait() }
 
-// Busy reports whether long actions are still running.
 func (m *Manager) Busy() bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return len(m.inflight) > 0 || len(m.updating) > 0 || len(m.cleaning) > 0 || len(m.reclaiming) > 0
+	if len(m.inflight) > 0 || len(m.cleaning) > 0 || len(m.reclaiming) > 0 {
+		return true
+	}
+	for _, vs := range m.vms {
+		if vs.updating {
+			return true
+		}
+	}
+	return false
 }
 
-// EffectivePool applies a `packmule scale` override to a pool.
 func EffectivePool(p config.Pool, o state.Override) (config.Pool, bool) {
 	if o.Min != nil {
-		// A scale pin holds at all times, also while nobody uses the host.
-		p.VMs.Min = *o.Min
-		p.MinVMsWhenIdle = nil
+		p.VMs.Min, p.MinVMsWhenIdle = *o.Min, nil
 	}
 	if o.Max != nil {
 		p.VMs.Max = *o.Max
@@ -244,13 +254,11 @@ func EffectivePool(p config.Pool, o state.Override) (config.Pool, bool) {
 	return p, o.Pinned()
 }
 
-// PassResult summarizes one pass.
 type PassResult struct {
 	Verdict hostload.Verdict
 	Plans   map[string]Plan
 }
 
-// Pass observes all pools once and acts on the plan.
 func (m *Manager) Pass(ctx context.Context) (*PassResult, error) {
 	m.init()
 	overrides, err := m.Store.Overrides()
@@ -260,21 +268,41 @@ func (m *Manager) Pass(ctx context.Context) (*PassResult, error) {
 	m.mu.Lock()
 	m.listedInflight = maps.Clone(m.inflight)
 	m.mu.Unlock()
-	insts, err := m.VM.List(ctx)
-	if err != nil {
-		return nil, err
+	var (
+		insts    []vm.Instance
+		listErr  error
+		fgDisks  []vm.Disk
+		fgDiskOK bool
+	)
+	if m.Foreground {
+		var wgFetch sync.WaitGroup
+		wgFetch.Add(2)
+		go func() { defer wgFetch.Done(); insts, listErr = m.VM.List(ctx) }()
+		go func() {
+			defer wgFetch.Done()
+			if d, derr := m.VM.ListDisks(ctx); derr == nil {
+				fgDisks, fgDiskOK = d, true
+			}
+		}()
+		wgFetch.Wait()
+	} else {
+		insts, listErr = m.VM.List(ctx)
 	}
-	insts, err = m.cleanupLeftoverBases(ctx, insts)
-	if err != nil {
+	if listErr != nil {
+		return nil, listErr
+	}
+	if fgDiskOK {
+		m.mu.Lock()
+		m.lastDisks, m.lastDisksAt = fgDisks, m.Now()
+		m.mu.Unlock()
+	}
+	if insts, err = m.cleanupLeftoverBases(ctx, insts); err != nil {
 		return nil, err
 	}
 	verdict, verdictChanged := m.verdict(ctx, insts)
 	m.forgetGone(insts)
 	res := &PassResult{Verdict: verdict, Plans: map[string]Plan{}}
-	// Coordinated provisioning wakes the agent more often than host.interval.
-	// Keep standalone GitHub queue polling on the configured cadence, except
-	// when the host admission verdict just flipped so build boxes pause or
-	// resume immediately.
+
 	standalone := m.Wait || m.Coordinator == nil || !m.Now().Before(m.nextStandalone)
 	if standalone {
 		m.nextStandalone = m.Now().Add(m.Cfg.Host.Interval.D())
@@ -283,8 +311,10 @@ func (m *Manager) Pass(ctx context.Context) (*PassResult, error) {
 	retryBuildbox := m.buildboxPauseDirty
 	m.buildboxPauseDirty = false
 	m.mu.Unlock()
+
 	memClosed := !verdict.Allow && (verdict.Cause == "low memory" || verdict.Cause == "memory pressure")
 	var coordPools []coordPoolInput
+	observed := map[string][]VMView{}
 	for i := range m.Cfg.Pools {
 		pool, pinned := EffectivePool(m.Cfg.Pools[i], overrides[m.Cfg.Pools[i].Name])
 		if pool.IsCoordinatedRunner() {
@@ -293,12 +323,12 @@ func (m *Manager) Pass(ctx context.Context) (*PassResult, error) {
 		}
 		if !standalone {
 			runBuildbox := pool.Kind == config.KindBuildbox && (verdictChanged || retryBuildbox)
-			runStandaloneDrain := pool.Kind == config.KindRunner && verdictChanged && memClosed
-			if !runBuildbox && !runStandaloneDrain {
+			runDrain := pool.Kind == config.KindRunner && verdictChanged && memClosed
+			if !runBuildbox && !runDrain {
 				continue
 			}
 		}
-		plan, err := m.passPool(ctx, &pool, pinned, insts, verdict)
+		plan, views, err := m.passPool(ctx, &pool, pinned, insts, verdict)
 		if err != nil {
 			m.Log.Printf("pool %s: %v", pool.Name, err)
 			if !standalone && pool.Kind == config.KindBuildbox {
@@ -309,14 +339,22 @@ func (m *Manager) Pass(ctx context.Context) (*PassResult, error) {
 			continue
 		}
 		res.Plans[pool.Name] = plan
+		observed[pool.Name] = views
 	}
 	if len(coordPools) > 0 {
-		m.passCoordinatedPools(ctx, coordPools, insts, verdict, res)
+		m.passCoordinatedPools(ctx, coordPools, insts, verdict, res, observed)
 	}
 	m.syncAWDL(ctx)
 	if m.Wait {
 		m.wg.Wait()
 	}
+	m.mu.Lock()
+	m.lastInsts, m.lastOverrides = insts, overrides
+	for k, v := range observed {
+		m.lastViews[k] = v
+	}
+	m.mu.Unlock()
+	m.publishCache(ctx, insts, overrides, verdict, observed)
 	return res, nil
 }
 
@@ -330,67 +368,68 @@ func (m *Manager) sampleLoad(ctx context.Context, insts []vm.Instance) (hostload
 	return m.Sampler.Sample(ctx, pids)
 }
 
+var memReopenDwell = 15 * time.Second
+
+const stopIdleAfter = 5 * time.Minute
+
+func (m *Manager) memoryGateFlipped(load hostload.Load, now time.Time) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.lastVerdict == nil {
+		return false
+	}
+	if m.memBlocked {
+		mv := hostload.DecideMemoryWithHysteresis(load, m.Cfg.Host, true)
+		if !mv.Allow {
+			m.memLastBadAt, m.memLastCause = now, mv.Cause
+			return false
+		}
+		return now.Sub(m.memLastBadAt) >= memReopenDwell
+	}
+	return (m.lastVerdict.Allow || m.lastVerdict.UserActive) && !hostload.DecideMemory(load, m.Cfg.Host).Allow
+}
+
 func (m *Manager) verdict(ctx context.Context, insts []vm.Instance) (hostload.Verdict, bool) {
 	load, err := m.sampleLoad(ctx, insts)
 	mem := m.newMemBudget(load, err == nil, insts)
 	m.mu.Lock()
-	m.mem = mem
-	m.lastLoad = load
-	m.lastLoadOK = err == nil
+	m.mem, m.lastLoad, m.lastLoadOK = mem, load, err == nil
 	m.mu.Unlock()
+
 	var v hostload.Verdict
 	now := m.Now()
 	if err != nil {
 		v = hostload.Verdict{Reason: "cannot measure the host load: " + err.Error(), Cause: "load unknown"}
 	} else {
 		m.mu.Lock()
-		// The idle time starts again when an app stops keeping the display
-		// awake, as it does after keyboard or mouse input.
 		if load.DisplayAwake {
 			m.displayAwakeAt = now
 		} else if !m.displayAwakeAt.IsZero() && load.IdleKnown {
 			load.UserIdle = min(load.UserIdle, now.Sub(m.displayAwakeAt))
 		}
-		memBlocked := m.memBlocked
-		memLastBadAt := m.memLastBadAt
-		memLastCause := m.memLastCause
-		m.mu.Unlock()
-		if memBlocked {
+		if m.memBlocked {
 			mv := hostload.DecideMemoryWithHysteresis(load, m.Cfg.Host, true)
 			switch {
 			case !mv.Allow:
 				v = mv
-				m.mu.Lock()
-				m.memLastBadAt = now
-				m.memLastCause = mv.Cause
-				m.mu.Unlock()
-			case now.Sub(memLastBadAt) < memReopenDwell:
-				cause := memLastCause
+				m.memLastBadAt, m.memLastCause = now, mv.Cause
+			case now.Sub(m.memLastBadAt) < memReopenDwell:
+				cause := m.memLastCause
 				if cause == "" {
 					cause = "low memory"
 				}
-				v = hostload.Verdict{
-					Reason: fmt.Sprintf("waiting for host memory to stay steady before resuming (%s)", cause),
-					Cause:  cause,
-				}
+				v = hostload.Verdict{Reason: fmt.Sprintf("waiting for host memory to stay steady before resuming (%s)", cause), Cause: cause}
 			default:
-				m.mu.Lock()
-				m.memBlocked = false
-				m.memLastBadAt = time.Time{}
-				m.memLastCause = ""
-				m.mu.Unlock()
+				m.memBlocked, m.memLastBadAt, m.memLastCause = false, time.Time{}, ""
 				v = hostload.Decide(load, m.Cfg.Host)
 			}
 		} else {
 			v = hostload.Decide(load, m.Cfg.Host)
 			if !v.Allow && (v.Cause == "low memory" || v.Cause == "memory pressure") {
-				m.mu.Lock()
-				m.memBlocked = true
-				m.memLastBadAt = now
-				m.memLastCause = v.Cause
-				m.mu.Unlock()
+				m.memBlocked, m.memLastBadAt, m.memLastCause = true, now, v.Cause
 			}
 		}
+		m.mu.Unlock()
 	}
 	m.mu.Lock()
 	if !v.Allow && v.UserActive {
@@ -421,18 +460,6 @@ func (m *Manager) verdict(ctx context.Context, insts []vm.Instance) (hostload.Ve
 	return v, changed
 }
 
-// memReopenDwell is how long host memory and PSI must stay past the hysteresis
-// reopen margin before the memory admission gate reopens. Tests may adjust it.
-var memReopenDwell = 15 * time.Second
-
-// stopIdleAfter is how long the owner must use the host before
-// stop_vms_when_busy stops idle VMs, so a short visit does not stop them.
-const stopIdleAfter = 5 * time.Minute
-
-// stopWhenBusy says whether idle VMs stop now. Low memory or high CPU stop
-// them at once. Owner activity stops them only when the first and the last
-// activity seen while the host refuses work are stopIdleAfter apart: one key
-// press followed by the idle_seconds cooldown does not.
 func (m *Manager) stopWhenBusy(v hostload.Verdict) bool {
 	if !m.Cfg.Host.StopVMsWhenBusy {
 		return false
@@ -445,9 +472,6 @@ func (m *Manager) stopWhenBusy(v hostload.Verdict) bool {
 	return !m.ownerFirstAt.IsZero() && m.ownerLastAt.Sub(m.ownerFirstAt) >= stopIdleAfter
 }
 
-// poolVerdict lets a pool with slots_when_active keep taking jobs when the
-// only reason the host refuses work is that the owner uses it. The verdict
-// then allows work and keeps UserActive set, and activeSlots caps the slots.
 func poolVerdict(pool *config.Pool, v hostload.Verdict) hostload.Verdict {
 	if !v.Allow && v.UserActive && pool.SlotsWhenActive > 0 {
 		return hostload.Verdict{Allow: true, UserActive: true, Reason: v.Reason}
@@ -463,18 +487,15 @@ func (m *Manager) specHash(pool *config.Pool) (string, error) {
 }
 
 func (m *Manager) observeAndMaintain(ctx context.Context, pool *config.Pool, insts []vm.Instance, verdict hostload.Verdict) (spec string, views []VMView, block string, err error) {
-	spec, err = m.specHash(pool)
-	if err != nil {
+	if spec, err = m.specHash(pool); err != nil {
 		return "", nil, "", err
 	}
 	views = m.observe(ctx, pool, insts, spec, verdict, true)
-	// The warm files are read in the background; the pass does not wait.
 	m.refreshWarm(ctx, pool)
 	m.serveUntilNewBase(ctx, pool, insts, spec, views, verdict)
 	m.applyDiskIO(ctx, pool, views, insts)
 	if pool.Kind == config.KindRunner {
-		block = m.runnerBlock(ctx, pool)
-		if block == "" {
+		if block = m.runnerBlock(ctx, pool); block == "" {
 			m.pruneRunners(ctx, pool)
 			m.updateRunners(ctx, pool, views)
 		}
@@ -482,12 +503,6 @@ func (m *Manager) observeAndMaintain(ctx context.Context, pool *config.Pool, ins
 	return spec, views, block, nil
 }
 
-// serveUntilNewBase keeps the running VMs of an older config taking jobs
-// while the base image of the new config is built in the background: the
-// pool is replaced only once that base is ready, instead of having no VM for
-// the build, the clone and the start. With no memory for the build next to
-// the old VMs, they are replaced at once, as the build needs their memory.
-// Stopped old VMs are replaced as before: their memory is not the pool's.
 func (m *Manager) serveUntilNewBase(ctx context.Context, pool *config.Pool, insts []vm.Instance, spec string, views []VMView, verdict hostload.Verdict) {
 	_, base := poolInstances(pool.Name, insts)
 	serving := func(v VMView) bool { return v.Outdated && v.Status == vm.StatusRunning }
@@ -504,13 +519,11 @@ func (m *Manager) serveUntilNewBase(ctx context.Context, pool *config.Pool, inst
 			return
 		}
 		if !m.Wait {
-			// packmule up builds and stops the base before it plans.
 			m.takeMem(1, pool)
 		}
 		m.Log.Printf("pool %s: building the base image of the new config; the VMs of the old config take jobs until it is ready", pool.Name)
 		p := *pool
 		var err error
-		// "create" makes the memory budget count the build as a starting VM.
 		m.long(ctx, name, "create", func(ctx context.Context) error {
 			lock := m.baseLock(p.Name)
 			lock.Lock()
@@ -519,7 +532,6 @@ func (m *Manager) serveUntilNewBase(ctx context.Context, pool *config.Pool, inst
 			return err
 		})
 		if m.Wait && err == nil {
-			// The base is ready: packmule up replaces the old VMs now.
 			return
 		}
 	}
@@ -533,21 +545,12 @@ func (m *Manager) serveUntilNewBase(ctx context.Context, pool *config.Pool, inst
 func (m *Manager) planAndApply(ctx context.Context, pool *config.Pool, pinned bool, views []VMView, queued int, verdict hostload.Verdict, runnerBlock string) Plan {
 	room, limited, why := m.memRoom(pool)
 	plan := Decide(Input{
-		MemLimited:     limited,
-		MemRoom:        room,
-		MemNote:        why,
-		Pool:           *pool,
-		Pinned:         pinned,
-		VMs:            views,
-		Queued:         queued,
-		Verdict:        verdict,
-		StopWhenBusy:   m.stopWhenBusy(verdict),
-		RunnerBlock:    runnerBlock,
-		InBackoff:      m.slotUnavailable,
-		ProvisionGrace: m.provisionGrace(),
+		MemLimited: limited, MemRoom: room, MemNote: why,
+		Pool: *pool, Pinned: pinned, VMs: views, Queued: queued, Verdict: verdict,
+		StopWhenBusy: m.stopWhenBusy(verdict), RunnerBlock: runnerBlock,
+		InBackoff: m.slotUnavailable, ProvisionGrace: m.provisionGrace(),
 	})
 	m.logNotes(pool.Name, plan.Notes)
-	// A create or start that already runs is counted as starting.
 	m.mu.Lock()
 	n := 0
 	for _, name := range plan.Start {
@@ -566,11 +569,11 @@ func (m *Manager) planAndApply(ctx context.Context, pool *config.Pool, pinned bo
 	return plan
 }
 
-func (m *Manager) passPool(ctx context.Context, pool *config.Pool, pinned bool, insts []vm.Instance, verdict hostload.Verdict) (Plan, error) {
+func (m *Manager) passPool(ctx context.Context, pool *config.Pool, pinned bool, insts []vm.Instance, verdict hostload.Verdict) (Plan, []VMView, error) {
 	verdict = poolVerdict(pool, verdict)
 	_, views, block, err := m.observeAndMaintain(ctx, pool, insts, verdict)
 	if err != nil {
-		return Plan{}, err
+		return Plan{}, nil, err
 	}
 	queued := 0
 	if pool.Kind == config.KindRunner && block == "" {
@@ -587,9 +590,8 @@ func (m *Manager) passPool(ctx context.Context, pool *config.Pool, pinned bool, 
 			}
 		}
 	}
-	acted := planActed(plan)
-	m.reclaimPoolMemory(ctx, views, insts, acted)
-	return plan, nil
+	m.reclaimPoolMemory(ctx, views, insts, planActed(plan))
+	return plan, views, nil
 }
 
 func planActed(plan Plan) map[string]bool {
@@ -600,7 +602,6 @@ func planActed(plan Plan) map[string]bool {
 	return acted
 }
 
-// poolLimits returns the pool's disk limits and whether its config sets any.
 func (m *Manager) poolLimits(pool *config.Pool) (diskio.Limits, string, bool) {
 	d := m.Cfg.PoolDiskIO(pool)
 	lim := diskio.Limits{
@@ -610,16 +611,13 @@ func (m *Manager) poolLimits(pool *config.Pool) (diskio.Limits, string, bool) {
 	return lim, d.Priority, lim != (diskio.Limits{}) || d.Priority != "normal"
 }
 
-// applyDiskIO gives each running VM of the pool, its base image VM included,
-// the pool's disk caps and disk priority. QEMU forgets the caps when the VM
-// stops, so every pass applies them again; a VM that already has them is left
-// alone. This also covers VMs that ran before the caps were set: they need no
-// restart. A pool without disk_io leaves its VMs alone, unless this agent set
-// limits on them before.
 func (m *Manager) applyDiskIO(ctx context.Context, pool *config.Pool, views []VMView, insts []vm.Instance) {
+	byName := make(map[string]vm.Instance, len(insts))
+	for _, in := range insts {
+		byName[in.Name] = in
+	}
 	var names []string
 	for _, v := range views {
-		// A VM that boots or syncs its guest is in flight, and writes a lot.
 		if v.Status == vm.StatusRunning && !v.Leaving {
 			names = append(names, v.Name)
 		}
@@ -629,42 +627,49 @@ func (m *Manager) applyDiskIO(ctx context.Context, pool *config.Pool, views []VM
 	}
 	lim, prio, configured := m.poolLimits(pool)
 	poller, polls := m.VM.(vm.LiveDiskIOPoller)
-	persistedLimits := !polls || !poller.PollsDiskIODuringStart()
+	persisted := !polls || !poller.PollsDiskIODuringStart()
 	for _, name := range names {
+		pid := byName[name].DriverPID
 		m.mu.Lock()
-		set := m.diskSet[name]
-		synced := m.diskSynced[name]
+		vs := m.vmStateLocked(name)
+		set, synced := vs.diskSet, vs.diskSynced
+		cached := pid > 0 && vs.diskApplied == (appliedDisk{pid: pid, lim: lim, prio: prio})
 		m.mu.Unlock()
-		if configured || set || (persistedLimits && !synced) {
-			if err := m.setDiskIO(ctx, pool.Name, name, lim, prio, configured, true); err == nil && !configured && persistedLimits {
+		if cached && (configured || !set) {
+			continue
+		}
+		if configured || set || (persisted && !synced) {
+			if err := m.setDiskIO(ctx, pool.Name, name, pid, lim, prio, configured, true); err == nil && !configured && persisted {
 				m.mu.Lock()
-				m.diskSynced[name] = true
+				m.vmStateLocked(name).diskSynced = true
 				m.mu.Unlock()
 			}
 		}
 	}
 }
 
-// setDiskIO applies the limits to one VM and logs what changed. With
-// logErr it logs an error once until it changes.
-func (m *Manager) setDiskIO(ctx context.Context, pool, name string, lim diskio.Limits, prio string, configured, logErr bool) error {
+func (m *Manager) setDiskIO(ctx context.Context, pool, name string, pid int, lim diskio.Limits, prio string, configured, logErr bool) error {
 	changed, err := m.VM.SetDiskIO(ctx, name, lim, prio)
 	msg := ""
 	if err != nil {
 		msg = err.Error()
 	}
 	m.mu.Lock()
-	same := m.diskErr[name] == msg
+	vs := m.vmStateLocked(name)
+	same := vs.diskErr == msg
 	if logErr || err == nil {
-		m.diskErr[name] = msg
+		vs.diskErr = msg
 	}
-	// The agent owns the VM's limits once it set them, and until it removed
-	// them without an error.
 	if configured || err == nil {
-		m.diskSet[name] = configured
+		vs.diskSet = configured
 	}
 	if configured {
-		delete(m.diskSynced, name)
+		vs.diskSynced = false
+	}
+	if err == nil && pid > 0 {
+		vs.diskApplied = appliedDisk{pid: pid, lim: lim, prio: prio}
+	} else if err != nil {
+		vs.diskApplied = appliedDisk{}
 	}
 	m.mu.Unlock()
 	if err != nil && logErr && !same {
@@ -676,11 +681,8 @@ func (m *Manager) setDiskIO(ctx context.Context, pool, name string, lim diskio.L
 	return err
 }
 
-// diskPoll is how often startVM tries to give a booting VM its disk limits.
 var diskPoll = 2 * time.Second
 
-// startVM runs limactl start. A guest that stops booting is handled as a
-// Broken VM.
 func (m *Manager) startVM(ctx context.Context, pool *config.Pool, name string) error {
 	err := m.startWithDiskIO(ctx, pool, name)
 	var be *vm.BootError
@@ -690,11 +692,6 @@ func (m *Manager) startVM(ctx context.Context, pool *config.Pool, name string) e
 	return err
 }
 
-// bootFailed handles a VM whose guest stopped booting, as in the initramfs
-// shell or at a manual fsck, the way the agent handles a Broken VM: it saves
-// the backend logs and stops the VM, so the next start boots it from its own
-// disk. A VM that stops booting again before it has worked is deleted, so the
-// next pass replaces it.
 func (m *Manager) bootFailed(ctx context.Context, name string, be *vm.BootError) {
 	m.Log.Printf("%s: the guest stopped booting (its serial log shows %q); handling it as Broken", name, be.Line)
 	m.saveLogs(ctx, name)
@@ -702,13 +699,13 @@ func (m *Manager) bootFailed(ctx context.Context, name string, be *vm.BootError)
 		m.Log.Printf("%s: cannot stop it: %v", name, err)
 		return
 	}
-	// ensureBase deletes a base image that does not boot itself.
 	if _, _, pooled := vmspec.ParseVMName(name); !pooled {
 		return
 	}
 	m.mu.Lock()
-	again := m.brokenStopped[name]
-	m.brokenStopped[name] = true
+	vs := m.vmStateLocked(name)
+	again := vs.brokenStopped
+	vs.brokenStopped = true
 	m.mu.Unlock()
 	if !again {
 		return
@@ -716,14 +713,13 @@ func (m *Manager) bootFailed(ctx context.Context, name string, be *vm.BootError)
 	m.Log.Printf("%s: it stopped booting again before it worked; deleting it", name)
 	m.clearPinnedKey(name)
 	m.mu.Lock()
-	delete(m.brokenStopped, name)
+	m.vmStateLocked(name).brokenStopped = false
 	m.mu.Unlock()
 	if err := m.VM.Delete(ctx, name); err != nil {
 		m.Log.Printf("%s: cannot delete it: %v", name, err)
 	}
 }
 
-// saveLogs keeps the backend's logs of a VM in the broken folder.
 func (m *Manager) saveLogs(ctx context.Context, name string) {
 	if dir, err := m.VM.SaveLogs(ctx, name); err != nil {
 		m.Log.Printf("%s: cannot save its VM logs: %v", name, err)
@@ -732,27 +728,19 @@ func (m *Manager) saveLogs(ctx context.Context, name string) {
 	}
 }
 
-// startWithDiskIO starts the VM. With disk_io set, backends that implement
-// vm.LiveDiskIOPoller poll limits into the booting VM during Start so boot and
-// provisioning are capped too; backends with declarative persisted limits
-// (such as Incus) sync their limits before Start so boot I/O is capped and
-// removed caps are cleared before QEMU launches.
 func (m *Manager) startWithDiskIO(ctx context.Context, pool *config.Pool, name string) error {
 	lim, prio, configured := m.poolLimits(pool)
 	poller, polls := m.VM.(vm.LiveDiskIOPoller)
 	if !polls || !poller.PollsDiskIODuringStart() {
-		// Apply or clear persisted limits before boot so changed or removed
-		// disk_io takes effect from the start of QEMU. If the backend only
-		// accepts live limits after Start, fall back to applying right after.
-		preErr := m.setDiskIO(ctx, pool.Name, name, lim, prio, configured, false)
+		preErr := m.setDiskIO(ctx, pool.Name, name, 0, lim, prio, configured, false)
 		if preErr == nil && !configured {
 			m.mu.Lock()
-			m.diskSynced[name] = true
+			m.vmStateLocked(name).diskSynced = true
 			m.mu.Unlock()
 		}
 		err := m.VM.Start(ctx, name)
 		if err == nil && preErr != nil && configured {
-			m.setDiskIO(ctx, pool.Name, name, lim, prio, true, true)
+			_ = m.setDiskIO(ctx, pool.Name, name, 0, lim, prio, true, true)
 		}
 		return err
 	}
@@ -771,8 +759,7 @@ func (m *Manager) startWithDiskIO(ctx context.Context, pool *config.Pool, name s
 				return
 			case <-t.C:
 			}
-			// Before the hypervisor starts there is no monitor yet: try again quietly.
-			if m.setDiskIO(pollCtx, pool.Name, name, lim, prio, true, false) == nil {
+			if m.setDiskIO(pollCtx, pool.Name, name, 0, lim, prio, true, false) == nil {
 				return
 			}
 		}
@@ -781,7 +768,7 @@ func (m *Manager) startWithDiskIO(ctx context.Context, pool *config.Pool, name s
 	cancelPoll()
 	<-finished
 	if err == nil {
-		m.setDiskIO(ctx, pool.Name, name, lim, prio, true, true)
+		_ = m.setDiskIO(ctx, pool.Name, name, 0, lim, prio, true, true)
 	}
 	return err
 }
@@ -789,8 +776,9 @@ func (m *Manager) startWithDiskIO(ctx context.Context, pool *config.Pool, name s
 func (m *Manager) logNotes(pool string, notes []string) {
 	joined := strings.Join(notes, "; ")
 	m.mu.Lock()
-	same := m.lastNotes[pool] == joined
-	m.lastNotes[pool] = joined
+	ps := m.poolStateLocked(pool)
+	same := ps.lastNotes == joined
+	ps.lastNotes = joined
 	m.mu.Unlock()
 	if !same && joined != "" {
 		for _, n := range notes {
@@ -801,7 +789,6 @@ func (m *Manager) logNotes(pool string, notes []string) {
 	}
 }
 
-// poolInstances returns the VMs of a pool, keyed by number, and its base VM.
 func poolInstances(pool string, insts []vm.Instance) (map[int]vm.Instance, *vm.Instance) {
 	vms := map[int]vm.Instance{}
 	var base *vm.Instance
@@ -811,12 +798,19 @@ func poolInstances(pool string, insts []vm.Instance) (map[int]vm.Instance, *vm.I
 			base = &insts[i]
 			continue
 		}
-		p, n, ok := vmspec.ParseVMName(in.Name)
-		if ok && p == pool {
+		if p, n, ok := vmspec.ParseVMName(in.Name); ok && p == pool {
 			vms[n] = in
 		}
 	}
 	return vms, base
+}
+
+func viewsByName(views []VMView) map[string]VMView {
+	out := make(map[string]VMView, len(views))
+	for _, v := range views {
+		out[v.Name] = v
+	}
+	return out
 }
 
 func (m *Manager) observe(ctx context.Context, pool *config.Pool, insts []vm.Instance, spec string, verdict hostload.Verdict, mutate bool) []VMView {
@@ -829,13 +823,17 @@ func (m *Manager) observe(ctx context.Context, pool *config.Pool, insts []vm.Ins
 	now := m.Now()
 	views := make([]VMView, len(nums))
 	var wantHash string
-	haveHash := false
+	var haveHash bool
 	var toProbe []int
+
 	for i, n := range nums {
 		in := vms[n]
 		cacheDisk := in.Meta(vmspec.ParamCacheDisk)
-		outdated := in.Meta(vmspec.ParamSpec) != spec || cacheDisk != vmspec.CacheDiskFor(pool, n)
-		v := VMView{Name: in.Name, N: n, Status: in.Status, Outdated: outdated, CacheDisk: cacheDisk, Address: in.Address}
+		v := VMView{
+			Name: in.Name, N: n, Status: in.Status,
+			Outdated:  in.Meta(vmspec.ParamSpec) != spec || cacheDisk != vmspec.CacheDiskFor(pool, n),
+			CacheDisk: cacheDisk, Address: in.Address,
+		}
 		m.mu.Lock()
 		action, inFlight := m.inflight[in.Name]
 		if !inFlight {
@@ -847,67 +845,60 @@ func (m *Manager) observe(ctx context.Context, pool *config.Pool, insts []vm.Ins
 			}
 		}
 		v.InFlight, v.Leaving = inFlight, action == "stop" || action == "delete"
+		vs := m.vmStateLocked(in.Name)
 		if mutate && in.Status != vm.StatusRunning {
-			m.vmBusy[in.Name] = false
-			// A new start opens the port again: count from zero.
+			vs.busy, vs.stopPaused = false, time.Time{}
 			delete(m.portClosedAt, in.Name)
 		}
 		if in.Status == vm.StatusBroken && !v.InFlight {
-			at, ok := m.brokenAt[in.Name]
-			if !ok && mutate {
-				at = now
-				m.brokenAt[in.Name] = at
+			if vs.brokenAt.IsZero() && mutate {
+				vs.brokenAt = now
 			}
-			if ok {
-				v.BrokenFor = now.Sub(at)
+			if !vs.brokenAt.IsZero() {
+				v.BrokenFor = now.Sub(vs.brokenAt)
 			}
 			if m.Foreground {
 				v.BrokenFor = max(v.BrokenFor, brokenAfter)
 			}
-			v.BrokenStopped = m.brokenStopped[in.Name]
+			v.BrokenStopped = vs.brokenStopped
 		} else if mutate {
-			delete(m.brokenAt, in.Name)
+			vs.brokenAt = time.Time{}
 		}
 		m.mu.Unlock()
 		views[i] = v
-		if mutate && in.Status != vm.StatusRunning {
-			m.mu.Lock()
-			delete(m.stopPaused, in.Name)
-			m.mu.Unlock()
-		}
 		if !v.InFlight && in.Status == vm.StatusRunning {
 			if !haveHash {
-				wantHash = m.settingsHash(pool, verdict, "")
-				haveHash = true
+				wantHash, haveHash = m.settingsHash(pool, verdict, ""), true
 			}
 			toProbe = append(toProbe, i)
 		}
 	}
+
 	if len(toProbe) > 0 {
-		const maxProbe = 8
-		sem := make(chan struct{}, min(len(toProbe), maxProbe))
+		sem := make(chan struct{}, min(len(toProbe), 8))
 		var wg sync.WaitGroup
 		for _, idx := range toProbe {
-			idx := idx
-			name := views[idx].Name
 			wg.Add(1)
 			sem <- struct{}{}
-			go func() {
+			go func(idx int) {
 				defer wg.Done()
 				defer func() { <-sem }()
+				name := views[idx].Name
+				var portWg sync.WaitGroup
 				if pool.Kind == config.KindBuildbox {
-					m.checkPort(ctx, pool, &views[idx], now, mutate)
+					portWg.Add(1)
+					go func() {
+						defer portWg.Done()
+						m.checkPort(ctx, pool, &views[idx], now, mutate)
+					}()
 				}
 				m.trustHostKey(pool, name, false)
 				st, err := m.guestStatus(ctx, name)
 				if err != nil {
-					// Lima's known_hosts may be new or reset: check it again.
 					m.clearPinnedKey(name)
 					if mutate {
-						// The planner cannot stop a box it cannot read: it
-						// takes jobs again rather than stay paused.
 						m.mu.Lock()
-						delete(m.stopPaused, name)
+						m.vmStateLocked(name).stopPaused = time.Time{}
 						m.mu.Unlock()
 					}
 				}
@@ -929,51 +920,48 @@ func (m *Manager) observe(ctx context.Context, pool *config.Pool, insts []vm.Ins
 						st, err = m.guestStatus(ctx, name)
 					}
 				}
+				portWg.Wait()
 				if err == nil {
 					views[idx].Guest = &st
 					if mutate {
 						m.mu.Lock()
-						m.vmBusy[name] = st.Busy() > 0
-						// It runs again: a later Broken gets a stop first.
-						delete(m.brokenStopped, name)
+						vs := m.vmStateLocked(name)
+						vs.busy, vs.brokenStopped = st.Busy() > 0, false
 						m.mu.Unlock()
 					}
 				} else if mutate {
 					m.Log.Printf("%s: cannot read its state: %v", name, err)
 				}
-			}()
+			}(idx)
 		}
 		wg.Wait()
 	}
+
 	grace := m.provisionGrace()
 	m.mu.Lock()
 	for i := range views {
 		v := &views[i]
+		vs := m.vmStateLocked(v.Name)
 		if v.Status == vm.StatusRunning && !v.InFlight && v.Guest != nil && !v.Guest.Ready {
-			at, ok := m.unreadyAt[v.Name]
-			if !ok && mutate {
-				at = now
-				m.unreadyAt[v.Name] = at
+			if vs.unreadyAt.IsZero() && mutate {
+				vs.unreadyAt = now
 			}
-			if ok {
-				v.UnreadyFor = now.Sub(at)
+			if !vs.unreadyAt.IsZero() {
+				v.UnreadyFor = now.Sub(vs.unreadyAt)
 			}
 		} else if mutate {
-			delete(m.unreadyAt, v.Name)
+			vs.unreadyAt = time.Time{}
 		}
 		v.Warming = strings.HasPrefix(m.warmBusy, v.Name+"/")
-		if at, ok := m.stopPaused[v.Name]; ok && pool.Kind == config.KindBuildbox {
-			// A full pass interval, also when a pass runs early.
+		if !vs.stopPaused.IsZero() && pool.Kind == config.KindBuildbox {
 			v.StopPaused = true
-			v.PausedToStop = now.Sub(at) >= m.Cfg.Host.Interval.D()
+			v.PausedToStop = now.Sub(vs.stopPaused) >= m.Cfg.Host.Interval.D()
 		}
-		if v.InFlight || v.Warming || (v.Guest != nil && (v.Guest.Busy() > 0 || (!v.Guest.Ready && v.UnreadyFor < grace))) {
-			m.lastBusy[v.Name] = now
+		if v.InFlight || v.Warming || v.Status != vm.StatusRunning || vs.lastBusy.IsZero() ||
+			(v.Guest != nil && (v.Guest.Busy() > 0 || (!v.Guest.Ready && v.UnreadyFor < grace))) {
+			vs.lastBusy = now
 		}
-		if _, ok := m.lastBusy[v.Name]; !ok || v.Status != vm.StatusRunning {
-			m.lastBusy[v.Name] = now
-		}
-		v.IdleFor = now.Sub(m.lastBusy[v.Name])
+		v.IdleFor = now.Sub(vs.lastBusy)
 	}
 	m.mu.Unlock()
 	if mutate {
@@ -997,8 +985,7 @@ func (m *Manager) guestStatus(ctx context.Context, name string) (guest.Status, e
 func (m *Manager) settings(pool *config.Pool, verdict hostload.Verdict) (guest.Settings, error) {
 	s := guest.Settings{Kind: pool.Kind, Slots: pool.Slots}
 	if pool.Runner != nil {
-		s.Sudo = pool.Runner.Sudo
-		s.KeepCache = pool.Runner.KeepCache
+		s.Sudo, s.KeepCache = pool.Runner.Sudo, pool.Runner.KeepCache
 	}
 	if pool.Kind == config.KindBuildbox {
 		s.Paused = !verdict.Allow
@@ -1013,18 +1000,15 @@ func (m *Manager) settings(pool *config.Pool, verdict hostload.Verdict) (guest.S
 		if err != nil {
 			return s, err
 		}
-		s.AuthorizedKeys = keys
 		priv, _, err := m.Store.HostKey(pool.Name)
 		if err != nil {
 			return s, err
 		}
-		s.HostKey = priv
+		s.AuthorizedKeys, s.HostKey = keys, priv
 	}
 	return s, nil
 }
 
-// settingsHash is the hash of the settings of VM name, or of every VM of the
-// pool when name is "".
 func (m *Manager) settingsHash(pool *config.Pool, verdict hostload.Verdict, name string) string {
 	s, err := m.vmSettings(pool, verdict, name)
 	if err != nil {
@@ -1034,8 +1018,6 @@ func (m *Manager) settingsHash(pool *config.Pool, verdict hostload.Verdict, name
 	return h
 }
 
-// vmSettings is settings for VM name: a build box that scale-down paused
-// stays paused.
 func (m *Manager) vmSettings(pool *config.Pool, verdict hostload.Verdict, name string) (guest.Settings, error) {
 	s, err := m.settings(pool, verdict)
 	if err == nil && name != "" && m.isStopPaused(pool, name) && !s.Paused {
@@ -1050,8 +1032,8 @@ func (m *Manager) isStopPaused(pool *config.Pool, name string) bool {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	_, ok := m.stopPaused[name]
-	return ok
+	vs := m.vms[name]
+	return vs != nil && !vs.stopPaused.IsZero()
 }
 
 func (m *Manager) authorizedKeys(pool *config.Pool) (string, error) {
@@ -1083,8 +1065,6 @@ func (m *Manager) authorizedKeys(pool *config.Pool) (string, error) {
 	return strings.Join(lines, "\n"), nil
 }
 
-// trustHostKey tells backends whose control channel pins SSH host keys (such
-// as Lima) about the host key that packmule installs in a build box.
 func (m *Manager) trustHostKey(pool *config.Pool, name string, pin bool) {
 	if pool.Kind != config.KindBuildbox {
 		return
@@ -1094,7 +1074,7 @@ func (m *Manager) trustHostKey(pool *config.Pool, name string, pin bool) {
 		return
 	}
 	m.mu.Lock()
-	already := m.pinnedKeys[name]
+	already := m.vms[name] != nil && m.vms[name].pinnedKey
 	m.mu.Unlock()
 	if already {
 		return
@@ -1109,24 +1089,23 @@ func (m *Manager) trustHostKey(pool *config.Pool, name string, pin bool) {
 	}
 	if pin {
 		m.mu.Lock()
-		m.pinnedKeys[name] = true
+		m.vmStateLocked(name).pinnedKey = true
 		m.mu.Unlock()
 	}
 }
 
 func (m *Manager) clearPinnedKey(name string) {
 	m.mu.Lock()
-	delete(m.pinnedKeys, name)
+	if vs := m.vms[name]; vs != nil {
+		vs.pinnedKey = false
+	}
 	m.mu.Unlock()
 }
 
-// syncGuest installs the guest scripts if they are old and writes the settings.
-// observedVersion is the version reported by a recent status check, or "" if unknown.
 func (m *Manager) syncGuest(ctx context.Context, pool *config.Pool, name string, verdict hostload.Verdict, observedVersion string) error {
 	m.trustHostKey(pool, name, false)
 	if observedVersion != guest.Version {
-		out, err := m.VM.Shell(ctx, name, nil, "sudo", guest.GuestPath, "version")
-		if err != nil || strings.TrimSpace(string(out)) != guest.Version {
+		if out, err := m.VM.Shell(ctx, name, nil, "sudo", guest.GuestPath, "version"); err != nil || strings.TrimSpace(string(out)) != guest.Version {
 			if _, err := m.VM.Shell(ctx, name, strings.NewReader(guest.InstallScript()), "sudo", "bash", "-s"); err != nil {
 				return fmt.Errorf("cannot install the packmule scripts: %w", err)
 			}
@@ -1140,41 +1119,39 @@ func (m *Manager) syncGuest(ctx context.Context, pool *config.Pool, name string,
 	if _, err := m.VM.Shell(ctx, name, bytes.NewReader(input), "sudo", guest.GuestPath, "configure", hash); err != nil {
 		return fmt.Errorf("cannot write the VM settings: %w", err)
 	}
-	// The VM now shows the build box host key, so SSH-based backends must check
-	// that key when starting the VM again.
 	m.trustHostKey(pool, name, true)
 	return nil
 }
 
-func (m *Manager) noteQuickExits(vm string, st *guest.Status) {
+func (m *Manager) noteQuickExits(vmName string, st *guest.Status) {
 	now := m.Now()
 	for _, s := range st.SlotStates {
 		if s.Listener || s.Ran || s.Started == 0 {
 			continue
 		}
-		started := time.Unix(s.Started, 0)
-		if now.Sub(started) < 90*time.Second {
-			key := slotKey(vm, s.Number)
+		if started := time.Unix(s.Started, 0); now.Sub(started) < 90*time.Second {
+			key := slotKey(vmName, s.Number)
 			m.mu.Lock()
-			if _, ok := m.backoff[key]; !ok {
-				m.backoff[key] = started.Add(5 * time.Minute)
-				m.Log.Printf("%s: the runner in slot %d stopped within 90 seconds without a job. The slot waits 5 minutes. See `packmule logs %s %d`.", vm, s.Number, vm, s.Number)
+			ss := m.slotStateLocked(key)
+			if ss.backoff.IsZero() {
+				ss.backoff = started.Add(5 * time.Minute)
+				m.Log.Printf("%s: the runner in slot %d stopped within 90 seconds without a job. The slot waits 5 minutes. See `packmule logs %s %d`.", vmName, s.Number, vmName, s.Number)
 			}
 			m.mu.Unlock()
 		}
 	}
 }
 
-func (m *Manager) inBackoff(vm string, slot int) bool {
-	key := slotKey(vm, slot)
+func (m *Manager) inBackoff(vmName string, slot int) bool {
+	key := slotKey(vmName, slot)
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	until, ok := m.backoff[key]
-	if !ok {
+	ss := m.slots[key]
+	if ss == nil || ss.backoff.IsZero() {
 		return false
 	}
-	if m.Now().After(until) {
-		delete(m.backoff, key)
+	if m.Now().After(ss.backoff) {
+		ss.backoff = time.Time{}
 		return false
 	}
 	return true
@@ -1229,7 +1206,6 @@ func (m *Manager) queued(ctx context.Context, pool *config.Pool) int {
 	return total
 }
 
-// RunnerPrefix starts the names of the runners of a pool on this host.
 func RunnerPrefix(host, pool string) string { return host + "-" + pool + "-" }
 
 func runnerName(host, pool string, n, slot int, now time.Time) string {
@@ -1242,12 +1218,12 @@ func runnerName(host, pool string, n, slot int, now time.Time) string {
 
 func (m *Manager) pruneRunners(ctx context.Context, pool *config.Pool) {
 	m.mu.Lock()
-	last := m.lastPrune[pool.Name]
-	if m.Now().Sub(last) < time.Minute {
+	ps := m.poolStateLocked(pool.Name)
+	if m.Now().Sub(ps.lastPrune) < time.Minute {
 		m.mu.Unlock()
 		return
 	}
-	m.lastPrune[pool.Name] = m.Now()
+	ps.lastPrune = m.Now()
 	m.mu.Unlock()
 	scope := pool.Runner.Scope()
 	runners, err := m.GH.ListRunners(ctx, scope)
@@ -1262,12 +1238,10 @@ func (m *Manager) pruneRunners(ctx context.Context, pool *config.Pool) {
 			continue
 		}
 		parts := strings.Split(r.Name, "-")
-		ts, err := strconv.ParseInt(parts[len(parts)-1], 10, 64)
-		if err != nil || ts > cutoff {
-			continue
-		}
-		if err := m.GH.DeleteRunner(ctx, scope, r.ID); err == nil {
-			m.Log.Printf("pool %s: removed offline runner %s", pool.Name, r.Name)
+		if ts, err := strconv.ParseInt(parts[len(parts)-1], 10, 64); err == nil && ts <= cutoff {
+			if m.GH.DeleteRunner(ctx, scope, r.ID) == nil {
+				m.Log.Printf("pool %s: removed offline runner %s", pool.Name, r.Name)
+			}
 		}
 	}
 }
@@ -1302,36 +1276,41 @@ func (m *Manager) updateRunners(ctx context.Context, pool *config.Pool, views []
 			continue
 		}
 		m.mu.Lock()
-		if m.updating[v.Name] {
+		vs := m.vmStateLocked(v.Name)
+		if vs.updating {
 			m.mu.Unlock()
 			continue
 		}
-		m.updating[v.Name] = true
+		vs.updating = true
 		m.mu.Unlock()
 		name := v.Name
-		m.wg.Add(1)
-		go func() {
-			defer m.wg.Done()
-			defer func() { m.mu.Lock(); delete(m.updating, name); m.mu.Unlock() }()
+		m.spawn(func() {
+			defer func() {
+				m.mu.Lock()
+				if vs := m.vms[name]; vs != nil {
+					vs.updating = false
+				}
+				m.mu.Unlock()
+			}()
 			if _, err := m.VM.Shell(ctx, name, nil, "sudo", guest.GuestPath, "runner-update", want); err != nil {
 				m.Log.Printf("%s: cannot update the GitHub runner to %s: %v", name, want, err)
 				return
 			}
 			m.Log.Printf("%s: GitHub runner is now %s; new jobs use it", name, want)
-		}()
+		})
 	}
 }
 
 func (m *Manager) apply(ctx context.Context, pool *config.Pool, plan Plan, views []VMView, verdict hostload.Verdict) {
-	byName := map[string]VMView{}
-	for _, v := range views {
-		byName[v.Name] = v
-	}
+	byName := viewsByName(views)
 	m.mu.Lock()
 	for _, name := range slices.Concat(plan.Stop, plan.Delete) {
-		delete(m.stopPaused, name)
+		if vs := m.vms[name]; vs != nil {
+			vs.stopPaused = time.Time{}
+		}
 	}
 	m.mu.Unlock()
+
 	for _, name := range plan.Delete {
 		v := byName[name]
 		m.long(ctx, name, "delete", func(ctx context.Context) error {
@@ -1339,30 +1318,15 @@ func (m *Manager) apply(ctx context.Context, pool *config.Pool, plan Plan, views
 				return err
 			}
 			if v.Status == vm.StatusBroken {
-				// Keep backend logs: the delete removes them.
 				m.saveLogs(ctx, name)
 			}
 			m.Log.Printf("%s: deleting", name)
 			m.clearPinnedKey(name)
 			m.mu.Lock()
-			delete(m.brokenStopped, name)
+			m.vmStateLocked(name).brokenStopped = false
 			m.mu.Unlock()
 			return m.deleteVM(ctx, name, v.Status, v.CacheDisk != "" && v.Guest != nil)
 		})
-	}
-	for _, ref := range plan.Drain {
-		s, _ := byName[ref.VM].Guest.Slot(ref.Slot)
-		why := "slots_when_active"
-		if !verdict.Allow {
-			why = "host busy"
-		}
-		if m.teardownIdleSlot(ctx, pool.Runner.Scope(), views, ref.VM, ref.Slot, s.RunnerID, why) {
-			if !verdict.Allow {
-				m.Log.Printf("%s: slot %d: removed the idle runner because the host takes no new work (%s)", ref.VM, ref.Slot, verdict.Reason)
-			} else {
-				m.Log.Printf("%s: slot %d: removed the idle runner while the owner uses the host", ref.VM, ref.Slot)
-			}
-		}
 	}
 	for _, name := range plan.Stop {
 		v := byName[name]
@@ -1373,9 +1337,8 @@ func (m *Manager) apply(ctx context.Context, pool *config.Pool, plan Plan, views
 			m.Log.Printf("%s: stopping", name)
 			if v.Status == vm.StatusBroken {
 				m.mu.Lock()
-				m.brokenStopped[name] = true
+				m.vmStateLocked(name).brokenStopped = true
 				m.mu.Unlock()
-				// Lima refuses a plain stop of a Broken VM.
 				return m.VM.ForceStop(ctx, name)
 			}
 			return m.VM.Stop(ctx, name)
@@ -1389,15 +1352,11 @@ func (m *Manager) apply(ctx context.Context, pool *config.Pool, plan Plan, views
 				}
 			}
 			m.Log.Printf("%s: starting", name)
-			// A stopped build box was configured before, so it shows the
-			// build box host key.
 			m.clearPinnedKey(name)
 			m.trustHostKey(pool, name, true)
 			if err := m.startVM(ctx, pool, name); err != nil {
 				return err
 			}
-			// Lima writes known_hosts when it starts a VM for the first time,
-			// so the pin above may have had no file to change.
 			m.clearPinnedKey(name)
 			return m.syncGuest(ctx, pool, name, verdict, "")
 		})
@@ -1412,7 +1371,6 @@ func (m *Manager) apply(ctx context.Context, pool *config.Pool, plan Plan, views
 					return err
 				}
 			}
-			// The start opens the port again: count from zero.
 			m.mu.Lock()
 			delete(m.portClosedAt, name)
 			m.mu.Unlock()
@@ -1430,7 +1388,6 @@ func (m *Manager) apply(ctx context.Context, pool *config.Pool, plan Plan, views
 		if !m.Foreground && m.vmCreateInBackoff(name) {
 			continue
 		}
-		n := n
 		m.long(ctx, name, "create", func(ctx context.Context) error {
 			return m.create(ctx, pool, n, verdict)
 		})
@@ -1447,80 +1404,103 @@ func (m *Manager) apply(ctx context.Context, pool *config.Pool, plan Plan, views
 			return m.create(ctx, pool, n, verdict)
 		})
 	}
-	for vm, paused := range plan.Pause {
-		s, err := m.settings(pool, verdict)
-		if err != nil {
-			m.Log.Printf("%s: %v", vm, err)
-			continue
+
+	var wg sync.WaitGroup
+	for _, ref := range plan.Drain {
+		s, _ := byName[ref.VM].Guest.Slot(ref.Slot)
+		why := "slots_when_active"
+		if !verdict.Allow {
+			why = "host busy"
 		}
-		s.Paused = paused
-		if g := byName[vm].Guest; g == nil || g.Version != guest.Version {
-			// A guest whose scripts could not be updated refuses newer keys.
-			s.PauseReason = ""
-			s.JobMemory = 0
-		} else if !paused {
-			s.PauseReason = ""
-		}
-		input, hash := guest.ConfigureInput(s)
-		if _, err := m.VM.Shell(ctx, vm, bytes.NewReader(input), "sudo", guest.GuestPath, "configure", hash); err != nil {
-			m.Log.Printf("%s: cannot change the paused flag: %v", vm, err)
-			m.mu.Lock()
-			m.buildboxPauseDirty = true
-			m.mu.Unlock()
-			continue
-		}
-		m.mu.Lock()
-		if paused && verdict.Allow {
-			// Scale-down: the box stops at the next pass if it stays idle.
-			if _, ok := m.stopPaused[vm]; !ok {
-				m.stopPaused[vm] = m.Now()
+		wg.Add(1)
+		go func(ref SlotRef, rid int64, why string) {
+			defer wg.Done()
+			if m.teardownIdleSlot(ctx, pool.Runner.Scope(), views, ref.VM, ref.Slot, rid, why) {
+				if !verdict.Allow {
+					m.Log.Printf("%s: slot %d: removed the idle runner because the host takes no new work (%s)", ref.VM, ref.Slot, verdict.Reason)
+				} else {
+					m.Log.Printf("%s: slot %d: removed the idle runner while the owner uses the host", ref.VM, ref.Slot)
+				}
 			}
-			m.Log.Printf("%s: idle for %s; it takes no new job now and stops at the next pass", vm, pool.IdleTimeout.D())
-		} else if !paused {
-			delete(m.stopPaused, vm)
-		}
-		m.mu.Unlock()
+		}(ref, s.RunnerID, why)
+	}
+	for vmName, paused := range plan.Pause {
+		wg.Add(1)
+		go func(vmName string, paused bool) {
+			defer wg.Done()
+			s, err := m.settings(pool, verdict)
+			if err != nil {
+				m.Log.Printf("%s: %v", vmName, err)
+				return
+			}
+			s.Paused = paused
+			if g := byName[vmName].Guest; g == nil || g.Version != guest.Version {
+				s.PauseReason, s.JobMemory = "", 0
+			} else if !paused {
+				s.PauseReason = ""
+			}
+			input, hash := guest.ConfigureInput(s)
+			if _, err := m.VM.Shell(ctx, vmName, bytes.NewReader(input), "sudo", guest.GuestPath, "configure", hash); err != nil {
+				m.Log.Printf("%s: cannot change the paused flag: %v", vmName, err)
+				m.mu.Lock()
+				m.buildboxPauseDirty = true
+				m.mu.Unlock()
+				return
+			}
+			m.mu.Lock()
+			vs := m.vmStateLocked(vmName)
+			if paused && verdict.Allow {
+				if vs.stopPaused.IsZero() {
+					vs.stopPaused = m.Now()
+				}
+				m.Log.Printf("%s: idle for %s; it takes no new job now and stops at the next pass", vmName, pool.IdleTimeout.D())
+			} else if !paused {
+				vs.stopPaused = time.Time{}
+			}
+			m.mu.Unlock()
+		}(vmName, paused)
 	}
 	for _, ref := range plan.Fill {
-		if err := m.startRunner(ctx, pool, ref); err != nil {
-			m.Log.Printf("%s: slot %d: %v", ref.VM, ref.Slot, err)
-			m.putSlotBackoff(ref.VM, ref.Slot, 2*time.Minute)
+		if m.Wait {
+			if err := m.startRunner(ctx, pool, ref); err != nil {
+				m.Log.Printf("%s: slot %d: %v", ref.VM, ref.Slot, err)
+				m.putSlotBackoff(ref.VM, ref.Slot, 2*time.Minute)
+			}
+			continue
 		}
+		wg.Add(1)
+		go func(ref SlotRef) {
+			defer wg.Done()
+			if err := m.startRunner(ctx, pool, ref); err != nil {
+				m.Log.Printf("%s: slot %d: %v", ref.VM, ref.Slot, err)
+				m.putSlotBackoff(ref.VM, ref.Slot, 2*time.Minute)
+			}
+		}(ref)
 	}
+	wg.Wait()
 }
 
-// long runs a slow action on a VM, in the background unless Wait is set.
-func (m *Manager) long(ctx context.Context, vm, action string, fn func(context.Context) error) {
+func (m *Manager) long(ctx context.Context, vmName, action string, fn func(context.Context) error) {
 	m.mu.Lock()
-	if _, busy := m.inflight[vm]; busy {
+	if _, busy := m.inflight[vmName]; busy {
 		m.mu.Unlock()
 		return
 	}
-	m.inflight[vm] = action
+	m.inflight[vmName] = action
 	m.mu.Unlock()
-	run := func() {
+	m.spawn(func() {
 		defer func() {
 			m.mu.Lock()
-			delete(m.inflight, vm)
+			delete(m.inflight, vmName)
 			m.mu.Unlock()
 			m.signalWake()
 		}()
 		if err := fn(ctx); err != nil {
-			m.Log.Printf("%s: %s failed: %v", vm, action, err)
+			m.Log.Printf("%s: %s failed: %v", vmName, action, err)
 		}
-	}
-	if m.Wait {
-		run()
-		return
-	}
-	m.wg.Add(1)
-	go func() {
-		defer m.wg.Done()
-		run()
-	}()
+	})
 }
 
-// deleteRunner removes a runner from GitHub, ignoring 404 (already gone).
 func (m *Manager) deleteRunner(ctx context.Context, scope string, runnerID int64) error {
 	if runnerID == 0 || m.GH == nil {
 		return nil
@@ -1552,15 +1532,11 @@ func (m *Manager) removeIdleRunners(ctx context.Context, pool *config.Pool, v VM
 	return nil
 }
 
-// RemoveVM deletes one packmule VM. For a runner VM it first removes the idle
-// runners from GitHub, and it refuses while a slot runs a job. When insts is
-// non-nil, it is used instead of calling Lima.List again.
 func (m *Manager) RemoveVM(ctx context.Context, name string, insts []vm.Instance) error {
 	m.init()
 	if insts == nil {
 		var err error
-		insts, err = m.VM.List(ctx)
-		if err != nil {
+		if insts, err = m.VM.List(ctx); err != nil {
 			return err
 		}
 	}
@@ -1568,24 +1544,24 @@ func (m *Manager) RemoveVM(ctx context.Context, name string, insts []vm.Instance
 	var hasCacheDisk bool
 	for _, in := range insts {
 		if in.Name == name {
-			vmStatus = in.Status
-			hasCacheDisk = in.Meta(vmspec.ParamCacheDisk) != ""
+			vmStatus, hasCacheDisk = in.Status, in.Meta(vmspec.ParamCacheDisk) != ""
 			break
 		}
 	}
 	responsive := true
 	if poolName, _, ok := vmspec.ParseVMName(name); ok {
 		if pool, ok := m.Cfg.Pool(poolName); ok && pool.Kind == config.KindRunner && vmStatus == vm.StatusRunning {
-			st, err := m.guestStatus(ctx, name)
-			if err != nil {
+			if st, err := m.guestStatus(ctx, name); err != nil {
 				responsive = false
 			} else if err := m.removeIdleRunners(ctx, pool, VMView{Name: name, Guest: &st}); err != nil {
 				return err
 			}
 		}
 	}
-	if strings.HasSuffix(name, "-base") {
-		pool := strings.TrimSuffix(strings.TrimPrefix(name, vmspec.Prefix), "-base")
+	if pool, ok := baseNamePool(name); ok {
+		m.mu.Lock()
+		m.poolStateLocked(pool).baseReadySpec = ""
+		m.mu.Unlock()
 		matches, _ := filepath.Glob(filepath.Join(m.Store.Dir, "bases", pool+".*.ok"))
 		for _, f := range matches {
 			_ = os.Remove(f)
@@ -1595,9 +1571,6 @@ func (m *Manager) RemoveVM(ctx context.Context, name string, insts []vm.Instance
 	return m.deleteVM(ctx, name, vmStatus, hasCacheDisk && responsive)
 }
 
-// deleteVM removes a VM. When a running, responsive VM has a persistent cache
-// disk, it stops the VM gracefully first so the guest flushes and unmounts the
-// cache filesystem instead of taking a forced stop.
 func (m *Manager) deleteVM(ctx context.Context, name, status string, graceful bool) error {
 	if graceful && status == vm.StatusRunning {
 		if err := m.VM.Stop(ctx, name); err != nil {
@@ -1607,8 +1580,6 @@ func (m *Manager) deleteVM(ctx context.Context, name, status string, graceful bo
 	return m.VM.Delete(ctx, name)
 }
 
-// ensureCacheDisk makes sure the persistent cache disk/volume for VM n of pool
-// exists, has no stale lock, and is at least pool.CacheDiskSize().
 func (m *Manager) ensureCacheDisk(ctx context.Context, pool *config.Pool, n int) error {
 	diskName := vmspec.CacheDiskFor(pool, n)
 	if diskName == "" {
@@ -1647,13 +1618,9 @@ func (m *Manager) ensureCacheDisk(ctx context.Context, pool *config.Pool, n int)
 			}
 		}
 	}
-	// CreateDisk and ResizeDisk pass whole MiB, so compare on the same boundary.
-	wantBytes := pool.CacheDiskSize().MiB() * int64(config.MiB)
-	if found.Size < wantBytes {
+	if found.Size < pool.CacheDiskSize().MiB()*int64(config.MiB) {
 		m.Log.Printf("%s: growing cache disk %s from %s to %s", vmName, diskName, config.Size(found.Size), pool.CacheDiskSize())
-		if err := m.VM.ResizeDisk(ctx, diskName, pool.CacheDiskSize()); err != nil {
-			return err
-		}
+		return m.VM.ResizeDisk(ctx, diskName, pool.CacheDiskSize())
 	}
 	return nil
 }
@@ -1662,15 +1629,13 @@ const vmCreateBackoff = 2 * time.Minute
 
 func (m *Manager) vmCreateInBackoff(name string) bool {
 	m.mu.Lock()
-	failedAt, ok := m.vmCreateFail[name]
-	m.mu.Unlock()
-	if !ok {
+	defer m.mu.Unlock()
+	vs := m.vms[name]
+	if vs == nil || vs.createFail.IsZero() {
 		return false
 	}
-	if m.Now().Sub(failedAt) >= vmCreateBackoff {
-		m.mu.Lock()
-		delete(m.vmCreateFail, name)
-		m.mu.Unlock()
+	if m.Now().Sub(vs.createFail) >= vmCreateBackoff {
+		vs.createFail = time.Time{}
 		return false
 	}
 	return true
@@ -1678,28 +1643,19 @@ func (m *Manager) vmCreateInBackoff(name string) bool {
 
 func (m *Manager) markVMCreateFailed(name string) {
 	m.mu.Lock()
-	m.vmCreateFail[name] = m.Now()
+	m.vmStateLocked(name).createFail = m.Now()
 	m.mu.Unlock()
 }
 
-func (m *Manager) baseLock(pool string) *sync.Mutex {
+func (m *Manager) baseLock(pool string) *sync.RWMutex {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	l, ok := m.baseLocks[pool]
-	if !ok {
-		l = &sync.Mutex{}
-		m.baseLocks[pool] = l
-	}
-	return l
+	return m.poolStateLocked(pool).baseLock
 }
 
-// BaseBuildLock is the state lock held for the full lifetime of a pool's base
-// image build (create, start/provision, stop, and marker write).
 func BaseBuildLock(pool string) string { return "base-" + pool }
 
-func (m *Manager) baseMarker(pool, spec string) string {
-	return baseMarkerPath(m.Store.Dir, pool, spec)
-}
+func (m *Manager) baseMarker(pool, spec string) string { return baseMarkerPath(m.Store.Dir, pool, spec) }
 
 func baseMarkerPath(stateDir, pool, spec string) string {
 	return filepath.Join(stateDir, "bases", pool+"."+spec+".ok")
@@ -1720,44 +1676,28 @@ func (m *Manager) provisionGrace() time.Duration {
 	return defaultProvisionGrace
 }
 
-// tryBaseBuildLock acquires the cross-process base build lock for pool,
-// retrying briefly when another packmule process (such as packmule status or
-// Pass) holds a momentary shared probe lock via Store.Locked.
 func (m *Manager) tryBaseBuildLock(ctx context.Context, pool string) (*state.Lock, bool, error) {
 	if m.Store == nil || m.Store.Dir == "" {
 		return nil, true, nil
 	}
-	const (
-		tries = 5
-		retry = 20 * time.Millisecond
-	)
 	name := BaseBuildLock(pool)
-	for try := 0; ; try++ {
+	for try := range 5 {
 		lock, ok, err := m.Store.TryLock(name)
-		if err != nil || ok || try == tries-1 {
+		if err != nil || ok || try == 4 {
 			return lock, ok, err
 		}
 		select {
 		case <-ctx.Done():
 			return nil, false, ctx.Err()
-		case <-time.After(retry):
+		case <-time.After(20 * time.Millisecond):
 		}
 	}
+	return nil, false, nil
 }
 
-// cleanupLeftoverBases stops or deletes any pool base VM left running, broken,
-// or half-provisioned by an earlier agent restart, SIGKILL, or host reboot,
-// whenever no base build is currently in progress. Returns a refreshed instance
-// list if any base VM was changed.
 func (m *Manager) cleanupLeftoverBases(ctx context.Context, insts []vm.Instance) ([]vm.Instance, error) {
 	m.mu.Lock()
-	inflight := make(map[string]string, len(m.inflight)+len(m.listedInflight))
-	for k, v := range m.listedInflight {
-		inflight[k] = v
-	}
-	for k, v := range m.inflight {
-		inflight[k] = v
-	}
+	inflight := m.allInflightLocked()
 	m.mu.Unlock()
 
 	stateDir := ""
@@ -1768,17 +1708,14 @@ func (m *Manager) cleanupLeftoverBases(ctx context.Context, insts []vm.Instance)
 	for i := range m.Cfg.Pools {
 		pool := &m.Cfg.Pools[i]
 		_, base := poolInstances(pool.Name, insts)
-		if base == nil {
-			continue
-		}
-		if inflight[base.Name] != "" || hasInflightPoolCreate(inflight, pool.Name) || m.baseBuilding(base) {
+		if base == nil || inflight[base.Name] != "" || hasInflightPoolCreate(inflight, pool.Name) || m.baseBuilding(base) {
 			continue
 		}
 		spec, err := m.specHash(pool)
 		if err != nil {
 			continue
 		}
-		if _, preLeftover := BaseStatus(stateDir, pool.Name, spec, base, false); preLeftover == nil {
+		if _, pre := BaseStatus(stateDir, pool.Name, spec, base, false); pre == nil {
 			continue
 		}
 		lock := m.baseLock(pool.Name)
@@ -1794,45 +1731,45 @@ func (m *Manager) cleanupLeftoverBases(ctx context.Context, insts []vm.Instance)
 			if buildLock != nil {
 				defer buildLock.Release()
 			}
-			// Re-check StartLock now that we hold BaseBuildLock.
 			if m.Store != nil && m.Store.Dir != "" {
 				if locked, _ := m.Store.Locked(vm.StartLock(base.Name)); locked {
 					return
 				}
 			}
-			// Re-list under the lock so a concurrent packmule CLI that just
-			// finished building the base is never mistaken for a leftover.
-			freshInsts, err := m.VM.List(ctx)
+			fresh, err := m.VM.List(ctx)
 			if err != nil {
 				return
 			}
-			_, curBase := poolInstances(pool.Name, freshInsts)
-			if curBase == nil {
+			_, cur := poolInstances(pool.Name, fresh)
+			if cur == nil {
 				return
 			}
-			_, leftover := BaseStatus(stateDir, pool.Name, spec, curBase, false)
+			_, leftover := BaseStatus(stateDir, pool.Name, spec, cur, false)
 			if leftover == nil {
 				return
 			}
-			if m.baseValid(pool.Name, spec, curBase) && (curBase.Status == vm.StatusRunning || curBase.DriverPID > 0) {
-				m.Log.Printf("%s: stopping leftover running base image VM", curBase.Name)
-				if err := m.VM.Stop(ctx, curBase.Name); err != nil {
-					m.Log.Printf("%s: stop failed (%v); forcing stop", curBase.Name, err)
-					if ferr := m.VM.ForceStop(ctx, curBase.Name); ferr != nil {
-						m.Log.Printf("%s: cannot stop leftover base image VM: %v", curBase.Name, ferr)
+			if m.baseValid(pool.Name, spec, cur) && (cur.Status == vm.StatusRunning || cur.DriverPID > 0) {
+				m.Log.Printf("%s: stopping leftover running base image VM", cur.Name)
+				if err := m.VM.Stop(ctx, cur.Name); err != nil {
+					m.Log.Printf("%s: stop failed (%v); forcing stop", cur.Name, err)
+					if ferr := m.VM.ForceStop(ctx, cur.Name); ferr != nil {
+						m.Log.Printf("%s: cannot stop leftover base image VM: %v", cur.Name, ferr)
 						return
 					}
 				}
 				changed = true
 				return
 			}
-			m.Log.Printf("%s: deleting leftover base image VM (%s)", curBase.Name, leftover.Reason)
-			if baseSpec := curBase.Meta(vmspec.ParamSpec); baseSpec != "" {
+			m.Log.Printf("%s: deleting leftover base image VM (%s)", cur.Name, leftover.Reason)
+			m.mu.Lock()
+			m.poolStateLocked(pool.Name).baseReadySpec = ""
+			m.mu.Unlock()
+			if baseSpec := cur.Meta(vmspec.ParamSpec); baseSpec != "" {
 				_ = os.Remove(m.baseMarker(pool.Name, baseSpec))
 			}
 			_ = os.Remove(m.baseMarker(pool.Name, spec))
-			if err := m.VM.Delete(ctx, curBase.Name); err != nil {
-				m.Log.Printf("%s: cannot delete leftover base image VM: %v", curBase.Name, err)
+			if err := m.VM.Delete(ctx, cur.Name); err != nil {
+				m.Log.Printf("%s: cannot delete leftover base image VM: %v", cur.Name, err)
 				return
 			}
 			changed = true
@@ -1855,8 +1792,14 @@ func (m *Manager) baseBackoffAge(pool string) (time.Duration, bool) {
 	return age, age < 10*time.Minute
 }
 
-// ensureBase builds the base image VM of a pool if it is missing or old. The
-// caller holds the base lock.
+func (m *Manager) cleanupAbortedVM(name string) {
+	cleanCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if derr := m.VM.Delete(cleanCtx, name); derr != nil && !strings.Contains(strings.ToLower(derr.Error()), "not found") {
+		m.Log.Printf("%s: cleanup delete failed: %v", name, derr)
+	}
+}
+
 func (m *Manager) ensureBase(ctx context.Context, pool *config.Pool) error {
 	m.init()
 	buildLock, ok, err := m.tryBaseBuildLock(ctx, pool.Name)
@@ -1884,6 +1827,9 @@ func (m *Manager) ensureBase(ctx context.Context, pool *config.Pool) error {
 		good := m.baseValid(pool.Name, spec, base)
 		switch {
 		case good && base.Status == vm.StatusStopped && base.DriverPID == 0:
+			m.mu.Lock()
+			m.poolStateLocked(pool.Name).baseReadySpec = spec
+			m.mu.Unlock()
 			return nil
 		case good && (base.Status == vm.StatusRunning || base.DriverPID > 0):
 			if err := m.VM.Stop(ctx, name); err != nil {
@@ -1891,8 +1837,13 @@ func (m *Manager) ensureBase(ctx context.Context, pool *config.Pool) error {
 					return err
 				}
 				m.Log.Printf("%s: stop failed (%v); forcing stop", name, err)
-				return m.VM.ForceStop(ctx, name)
+				if err := m.VM.ForceStop(ctx, name); err != nil {
+					return err
+				}
 			}
+			m.mu.Lock()
+			m.poolStateLocked(pool.Name).baseReadySpec = spec
+			m.mu.Unlock()
 			return nil
 		default:
 			m.Log.Printf("%s: deleting the old base image", name)
@@ -1904,26 +1855,15 @@ func (m *Manager) ensureBase(ctx context.Context, pool *config.Pool) error {
 	if age, inBackoff := m.baseBackoffAge(pool.Name); inBackoff {
 		return fmt.Errorf("building the base image failed %s ago; the next try is after 10 minutes", age.Round(time.Second))
 	}
-	// A base of this spec built before may have left its marker: it must
-	// not make this build look ready before it ends.
 	if err := os.Remove(marker); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
-	}
-	cleanupBase := func() {
-		// Use a fresh context so agent shutdown (SIGTERM) still deletes the
-		// half-provisioned base VM instead of leaving it running.
-		cleanCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cancel()
-		if derr := m.VM.Delete(cleanCtx, name); derr != nil && !strings.Contains(strings.ToLower(derr.Error()), "not found") {
-			m.Log.Printf("%s: cleanup delete failed: %v", name, derr)
-		}
 	}
 	m.Log.Printf("%s: building the base image for pool %s. The first build downloads an OS image and packages, which can take several minutes.", name, pool.Name)
 	if err := m.VM.CreateBase(ctx, name, vm.BaseSpec{Config: m.Cfg, Pool: pool}); err != nil {
 		if ctx.Err() == nil {
 			m.markBaseFailed(pool.Name)
 		}
-		cleanupBase()
+		m.cleanupAbortedVM(name)
 		return err
 	}
 	if err := m.startVM(ctx, pool, name); err != nil {
@@ -1932,14 +1872,14 @@ func (m *Manager) ensureBase(ctx context.Context, pool *config.Pool) error {
 			detail = m.provisionError(ctx, name)
 			m.markBaseFailed(pool.Name)
 		}
-		cleanupBase()
+		m.cleanupAbortedVM(name)
 		return fmt.Errorf("provisioning the base image failed: %v%s", err, detail)
 	}
 	if err := m.VM.Stop(ctx, name); err != nil {
 		if ctx.Err() == nil {
 			m.markBaseFailed(pool.Name)
 		}
-		cleanupBase()
+		m.cleanupAbortedVM(name)
 		return err
 	}
 	if err := os.MkdirAll(filepath.Dir(marker), 0o700); err != nil {
@@ -1950,6 +1890,7 @@ func (m *Manager) ensureBase(ctx context.Context, pool *config.Pool) error {
 	}
 	m.mu.Lock()
 	delete(m.baseFail, pool.Name)
+	m.poolStateLocked(pool.Name).baseReadySpec = spec
 	m.mu.Unlock()
 	m.Log.Printf("%s: base image is ready", name)
 	return nil
@@ -1965,11 +1906,10 @@ func (m *Manager) provisionError(ctx context.Context, name string) string {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	out, _ := m.VM.Shell(ctx, name, nil, "sudo", "sh", "-c", "cat /run/packmule/failed 2>/dev/null; if [ -f /etc/systemd/system/packmule-boot.service ]; then journalctl -u packmule-boot.service -n 20 --no-pager 2>/dev/null; else tail -n 15 /var/log/cloud-init-output.log 2>/dev/null; fi")
-	s := strings.TrimSpace(string(out))
-	if s == "" {
-		return ""
+	if s := strings.TrimSpace(string(out)); s != "" {
+		return "\n    " + strings.ReplaceAll(s, "\n", "\n    ")
 	}
-	return "\n    " + strings.ReplaceAll(s, "\n", "\n    ")
+	return ""
 }
 
 func (m *Manager) create(ctx context.Context, pool *config.Pool, n int, verdict hostload.Verdict) error {
@@ -1979,35 +1919,54 @@ func (m *Manager) create(ctx context.Context, pool *config.Pool, n int, verdict 
 	if err := m.ensureCacheDisk(ctx, pool, n); err != nil {
 		return err
 	}
-	lock := m.baseLock(pool.Name)
-	lock.Lock()
-	err := m.ensureBase(ctx, pool)
-	if err == nil {
-		m.Log.Printf("%s: creating from the base image", name)
-		err = m.VM.Clone(ctx, vmspec.BaseName(pool.Name), name, vm.CloneSpec{Config: m.Cfg, Pool: pool, N: n})
-	}
-	lock.Unlock()
+	spec, err := m.specHash(pool)
 	if err != nil {
 		return err
 	}
+	lock := m.baseLock(pool.Name)
+	cloneSpec := vm.CloneSpec{Config: m.Cfg, Pool: pool, N: n}
+	// Parallel clone fast path when base is already known valid.
+	cloned := false
+	lock.RLock()
+	m.mu.Lock()
+	ready := m.poolStateLocked(pool.Name).baseReadySpec == spec
+	m.mu.Unlock()
+	if ready {
+		if _, statErr := os.Stat(m.baseMarker(pool.Name, spec)); statErr == nil {
+			m.Log.Printf("%s: creating from the base image", name)
+			if cerr := m.VM.Clone(ctx, vmspec.BaseName(pool.Name), name, cloneSpec); cerr == nil {
+				cloned = true
+			}
+		}
+	}
+	lock.RUnlock()
+	if !cloned {
+		lock.Lock()
+		m.mu.Lock()
+		m.poolStateLocked(pool.Name).baseReadySpec = ""
+		m.mu.Unlock()
+		err := m.ensureBase(ctx, pool)
+		lock.Unlock()
+		if err != nil {
+			return err
+		}
+		lock.RLock()
+		m.Log.Printf("%s: creating from the base image", name)
+		err = m.VM.Clone(ctx, vmspec.BaseName(pool.Name), name, cloneSpec)
+		lock.RUnlock()
+		if err != nil {
+			return err
+		}
+	}
+
 	m.Log.Printf("%s: starting", name)
 	if err := m.startVM(ctx, pool, name); err != nil {
 		if ctx.Err() != nil {
-			// On agent shutdown (SIGTERM), delete the half-provisioned VM with
-			// a fresh timeout context and do not record a failure backoff.
-			cleanCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-			defer cancel()
-			if derr := m.VM.Delete(cleanCtx, name); derr != nil && !strings.Contains(strings.ToLower(derr.Error()), "not found") {
-				m.Log.Printf("%s: cleanup delete failed: %v", name, derr)
-			}
+			m.cleanupAbortedVM(name)
 			return err
 		}
 		var be *vm.BootError
 		if !errors.As(err, &be) {
-			// A provisioning failure (for example a cache disk that did not
-			// mount or Docker failing to start) leaves the VM Running with
-			// ready=0, which would wedge the pool if kept. Delete it and back
-			// off before trying again.
 			detail := m.provisionError(ctx, name)
 			m.saveLogs(ctx, name)
 			m.markVMCreateFailed(name)
@@ -2021,7 +1980,7 @@ func (m *Manager) create(ctx context.Context, pool *config.Pool, n int, verdict 
 		return err
 	}
 	m.mu.Lock()
-	delete(m.vmCreateFail, name)
+	m.vmStateLocked(name).createFail = time.Time{}
 	m.mu.Unlock()
 	m.Log.Printf("%s: ready", name)
 	return nil
@@ -2036,48 +1995,44 @@ func (m *Manager) startRunnerWithLabels(ctx context.Context, pool *config.Pool, 
 	_, n, _ := vmspec.ParseVMName(ref.VM)
 	name := runnerName(m.Cfg.Host.Name, pool.Name, n, ref.Slot, m.Now())
 	scope := pool.Runner.Scope()
+	start := time.Now()
 	jit, err := m.GH.GenerateJITConfig(ctx, scope, name, labels, pool.Runner.Group, "_work")
 	if err != nil {
 		return 0, "", fmt.Errorf("cannot register a runner: %w", err)
 	}
-	stdin := strings.NewReader(jit.EncodedJITConfig + "\n")
-	if _, err := m.VM.Shell(ctx, ref.VM, stdin, "sudo", guest.GuestPath, "slot-start", strconv.Itoa(ref.Slot), strconv.FormatInt(jit.Runner.ID, 10)); err != nil {
+	if _, err := m.VM.Shell(ctx, ref.VM, strings.NewReader(jit.EncodedJITConfig+"\n"), "sudo", guest.GuestPath, "slot-start", strconv.Itoa(ref.Slot), strconv.FormatInt(jit.Runner.ID, 10)); err != nil {
 		if derr := m.GH.DeleteRunner(ctx, scope, jit.Runner.ID); derr != nil {
 			m.Log.Printf("%s: cannot remove runner %s after it failed to start: %v", ref.VM, name, derr)
 		}
 		return 0, "", fmt.Errorf("cannot start the runner: %w", err)
 	}
-	m.Log.Printf("%s: slot %d: runner %s is waiting for a job", ref.VM, ref.Slot, name)
+	m.Log.Printf("%s: slot %d: runner %s is waiting for a job (in %s)", ref.VM, ref.Slot, name, time.Since(start).Round(10*time.Millisecond))
 	return jit.Runner.ID, name, nil
 }
 
-// forgetGone drops the state of VMs that no longer exist, for example after
-// a pool was removed from the config.
 func (m *Manager) forgetGone(insts []vm.Instance) {
-	have := make(map[string]bool, len(insts))
+	have, running := make(map[string]bool, len(insts)), make(map[string]bool, len(insts))
 	for _, in := range insts {
 		have[in.Name] = true
+		if in.Status == vm.StatusRunning {
+			running[in.Name] = true
+		}
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	for name := range m.vmBusy {
+	now := m.Now()
+	for name, vs := range m.vms {
 		if !have[name] {
-			delete(m.vmBusy, name)
+			delete(m.portClosedAt, name)
+			if !vs.createFail.IsZero() && now.Sub(vs.createFail) < vmCreateBackoff {
+				*vs = vmState{createFail: vs.createFail}
+				continue
+			}
+			delete(m.vms, name)
+			continue
 		}
-	}
-	for name := range m.stopPaused {
-		if !have[name] {
-			delete(m.stopPaused, name)
-		}
-	}
-	for name := range m.brokenAt {
-		if !have[name] {
-			delete(m.brokenAt, name)
-		}
-	}
-	for name := range m.brokenStopped {
-		if !have[name] {
-			delete(m.brokenStopped, name)
+		if !running[name] {
+			vs.balloonKnown, vs.lastReclaim, vs.reclaimDoneIdle, vs.lastReclaimRSS, vs.busyReclaimRSS = false, time.Time{}, false, 0, 0
 		}
 	}
 	for name := range m.portClosedAt {
@@ -2085,74 +2040,29 @@ func (m *Manager) forgetGone(insts []vm.Instance) {
 			delete(m.portClosedAt, name)
 		}
 	}
-	for name := range m.unreadyAt {
-		if !have[name] {
-			delete(m.unreadyAt, name)
-		}
-	}
-	for key := range m.cleanRetry {
-		if vm, _, _ := strings.Cut(key, "/"); !have[vm] {
-			delete(m.cleanRetry, key)
-		}
-	}
-	for name := range m.diskSet {
-		if !have[name] {
-			delete(m.diskSet, name)
-			delete(m.diskErr, name)
-		}
-	}
-	for name := range m.diskSynced {
-		if !have[name] {
-			delete(m.diskSynced, name)
-		}
-	}
-	running := map[string]bool{}
-	for _, in := range insts {
-		if in.Status == vm.StatusRunning {
-			running[in.Name] = true
-		}
-	}
-	for name := range m.balloonState {
-		if !running[name] {
-			delete(m.balloonState, name)
-			delete(m.lastReclaim, name)
-			delete(m.reclaimDoneIdle, name)
-			delete(m.lastReclaimRSS, name)
-			delete(m.busyReclaimRSS, name)
-		}
-	}
-	for name := range m.lastReclaim {
-		if !running[name] {
-			delete(m.lastReclaim, name)
-			delete(m.reclaimDoneIdle, name)
-			delete(m.lastReclaimRSS, name)
-			delete(m.busyReclaimRSS, name)
+	for key := range m.slots {
+		if vmName, _, _ := strings.Cut(key, "/"); !have[vmName] {
+			delete(m.slots, key)
 		}
 	}
 }
 
-// awdlOnAfter is how long no job must run before awdl0 goes on again.
 const awdlOnAfter = 2 * time.Minute
 
-// syncAWDL turns awdl0 off while a job runs in any VM of this host and on
-// again when none does, if host.awdl_off_while_busy is set. It turns the
-// interface on only if it turned it off.
 func (m *Manager) syncAWDL(ctx context.Context) {
-	if !m.Cfg.Host.AWDLOffWhileBusy || runtime.GOOS != "darwin" && m.AWDL == nil {
-		// The option may have been turned off while awdl0 was off.
+	if !m.Cfg.Host.AWDLOffWhileBusy || (runtime.GOOS != "darwin" && m.AWDL == nil) {
 		m.RestoreAWDL(ctx)
 		return
 	}
 	m.mu.Lock()
 	busy := false
-	for _, b := range m.vmBusy {
-		busy = busy || b
+	for _, vs := range m.vms {
+		busy = busy || vs.busy
 	}
 	if busy {
 		m.lastJobAt = m.Now()
 	}
 	down := m.awdlDown
-	// Short gaps between jobs keep awdl0 off, so it does not flap.
 	wait := !busy && m.Now().Sub(m.lastJobAt) < awdlOnAfter
 	m.mu.Unlock()
 	if busy == down || wait {
@@ -2178,8 +2088,6 @@ func (m *Manager) syncAWDL(ctx context.Context) {
 	}
 }
 
-// RestoreAWDL turns awdl0 on again if the agent turned it off. The agent calls
-// it when it stops.
 func (m *Manager) RestoreAWDL(ctx context.Context) {
 	m.mu.Lock()
 	down := m.awdlDown
@@ -2201,7 +2109,11 @@ func (m *Manager) setAWDL(ctx context.Context, up bool) error {
 	if m.AWDL != nil {
 		return m.AWDL(ctx, up)
 	}
-	out, err := exec.CommandContext(ctx, "sudo", "-n", "/sbin/ifconfig", "awdl0", map[bool]string{true: "up", false: "down"}[up]).CombinedOutput()
+	cmd := "down"
+	if up {
+		cmd = "up"
+	}
+	out, err := exec.CommandContext(ctx, "sudo", "-n", "/sbin/ifconfig", "awdl0", cmd).CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("%v: %s", err, strings.TrimSpace(string(out)))
 	}

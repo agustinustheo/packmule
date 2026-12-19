@@ -2,10 +2,12 @@ package fleet
 
 import (
 	"context"
-	"net"
+	"encoding/json"
 	"os"
+	"path/filepath"
 	"sort"
-	"strconv"
+	"sync"
+	"time"
 
 	"github.com/agustinustheo/packmule/internal/config"
 	"github.com/agustinustheo/packmule/internal/diskio"
@@ -15,29 +17,23 @@ import (
 	"github.com/agustinustheo/packmule/internal/vmspec"
 )
 
-// VMReport is one VM in `packmule status`.
 type VMReport struct {
 	VMView
-	CPUs     int    `json:"cpus"`
-	Memory   int64  `json:"memory"`
-	Endpoint string `json:"endpoint,omitempty"`
-	// Disk is the disk caps and priority the running VM has now.
-	Disk *vm.DiskState `json:"disk,omitempty"`
+	CPUs     int           `json:"cpus"`
+	Memory   int64         `json:"memory"`
+	Endpoint string        `json:"endpoint,omitempty"`
+	Disk     *vm.DiskState `json:"disk,omitempty"`
 }
 
-// StatusStarting is the VM status `packmule status` shows while the agent
-// runs limactl start.
 const StatusStarting = "Starting"
 
-// PoolReport is one pool in `packmule status`.
 type PoolReport struct {
-	Name        string `json:"name"`
-	Kind        string `json:"kind"`
-	Coordinated bool   `json:"coordinated,omitempty"`
-	Min         int    `json:"min"`
-	Max         int    `json:"max"`
-	Slots       int    `json:"slots"`
-	// SlotsWhenActive is the slot cap while the owner uses the host.
+	Name            string     `json:"name"`
+	Kind            string     `json:"kind"`
+	Coordinated     bool       `json:"coordinated,omitempty"`
+	Min             int        `json:"min"`
+	Max             int        `json:"max"`
+	Slots           int        `json:"slots"`
 	SlotsWhenActive int        `json:"slots_when_active,omitempty"`
 	Pinned          bool       `json:"pinned"`
 	Base            string     `json:"base"`
@@ -45,35 +41,23 @@ type PoolReport struct {
 	Running         int        `json:"running"`
 	Busy            int        `json:"busy"`
 	Capacity        int        `json:"capacity"`
-	// MinWhenIdle is min_vms_when_idle, when set.
-	MinWhenIdle *int `json:"min_vms_when_idle,omitempty"`
-	// With runner.warm, Warmed counts the slots of running VMs that were
-	// warmed and Cold those that never were. The agent warms idle cold
-	// slots one at a time.
-	Warm   bool `json:"warm,omitempty"`
-	Warmed int  `json:"warmed,omitempty"`
-	Cold   int  `json:"cold,omitempty"`
+	MinWhenIdle     *int       `json:"min_vms_when_idle,omitempty"`
+	Warm            bool       `json:"warm,omitempty"`
+	Warmed          int        `json:"warmed,omitempty"`
+	Cold            int        `json:"cold,omitempty"`
 }
 
-// Report is the whole `packmule status` output.
 type Report struct {
-	Host    string           `json:"host"`
-	Verdict hostload.Verdict `json:"verdict"`
-	Pools   []PoolReport     `json:"pools"`
-	// Strays are packmule VMs whose pool is no longer in the config.
-	Strays []string `json:"strays,omitempty"`
-	// StrayDisks are Lima cache disks that belong to no configured pool VM.
-	StrayDisks []string `json:"stray_disks,omitempty"`
-	// LeftoverBases are pool base image VMs left running, broken, or
-	// half-provisioned with no build in progress.
-	LeftoverBases []BaseLeftover `json:"leftover_bases,omitempty"`
-	// DiskPressure is the host's disk pressure. Only Linux reports it.
-	DiskPressure *diskio.Pressure `json:"disk_pressure,omitempty"`
-	Memory       *MemoryReport    `json:"memory,omitempty"`
+	Host          string           `json:"host"`
+	Verdict       hostload.Verdict `json:"verdict"`
+	Pools         []PoolReport     `json:"pools"`
+	Strays        []string         `json:"strays,omitempty"`
+	StrayDisks    []string         `json:"stray_disks,omitempty"`
+	LeftoverBases []BaseLeftover   `json:"leftover_bases,omitempty"`
+	DiskPressure  *diskio.Pressure `json:"disk_pressure,omitempty"`
+	Memory        *MemoryReport    `json:"memory,omitempty"`
 }
 
-// BaseLeftover describes a pool base VM left running, broken, or
-// half-provisioned when no build is in progress.
 type BaseLeftover struct {
 	Pool   string `json:"pool"`
 	VM     string `json:"vm"`
@@ -82,8 +66,7 @@ type BaseLeftover struct {
 }
 
 // BaseStatus returns the human-readable base image state for a pool and, if
-// the base VM is a leftover running, broken, or half-provisioned VM with no
-// build in progress, describes it.
+// leftover, describes it.
 func BaseStatus(stateDir, pool, spec string, base *vm.Instance, building bool) (string, *BaseLeftover) {
 	if base == nil {
 		return "none", nil
@@ -104,99 +87,123 @@ func BaseStatus(stateDir, pool, spec string, base *vm.Instance, building bool) (
 		case base.Status == vm.StatusStopped && base.DriverPID == 0:
 			return "ready", nil
 		case base.Status == vm.StatusRunning || base.DriverPID > 0:
-			return "leftover (running)", &BaseLeftover{
-				Pool: pool, VM: base.Name, Status: base.Status,
-				Reason: "ready base image VM is still running",
-			}
+			return "leftover (running)", &BaseLeftover{Pool: pool, VM: base.Name, Status: base.Status, Reason: "ready base image VM is still running"}
 		default:
-			return "leftover (" + base.Status + ")", &BaseLeftover{
-				Pool: pool, VM: base.Name, Status: base.Status,
-				Reason: "base image VM is " + base.Status,
-			}
+			return "leftover (" + base.Status + ")", &BaseLeftover{Pool: pool, VM: base.Name, Status: base.Status, Reason: "base image VM is " + base.Status}
 		}
 	}
 	if base.Status == vm.StatusStopped && base.DriverPID == 0 && baseSpec != "" && baseSpec != spec && hasMarker(baseSpec) {
 		return "old (rebuilt on next scale-up)", nil
 	}
 	if base.Status == vm.StatusRunning || base.DriverPID > 0 {
-		return "incomplete (running leftover)", &BaseLeftover{
-			Pool: pool, VM: base.Name, Status: base.Status,
-			Reason: "unfinished base build is still running",
-		}
+		return "incomplete (running leftover)", &BaseLeftover{Pool: pool, VM: base.Name, Status: base.Status, Reason: "unfinished base build is still running"}
 	}
-	return "incomplete (leftover)", &BaseLeftover{
-		Pool: pool, VM: base.Name, Status: base.Status,
-		Reason: "unfinished base build (" + base.Status + ")",
-	}
+	return "incomplete (leftover)", &BaseLeftover{Pool: pool, VM: base.Name, Status: base.Status, Reason: "unfinished base build (" + base.Status + ")"}
 }
 
-// CheckLeftoverBases reports any pool base image VMs left running, broken, or
-// half-provisioned when no build is currently running.
 func CheckLeftoverBases(cfg *config.Config, st *state.Store, drv vm.Driver, insts []vm.Instance) []BaseLeftover {
-	var out []BaseLeftover
+	if drv == nil {
+		return nil
+	}
 	stateDir := ""
 	if st != nil {
 		stateDir = st.Dir
 	}
-	if drv == nil {
-		return nil
-	}
+	var out []BaseLeftover
 	for i := range cfg.Pools {
 		pool := &cfg.Pools[i]
 		_, base := poolInstances(pool.Name, insts)
 		if base == nil {
 			continue
 		}
-		spec, err := drv.SpecHash(cfg, pool)
-		if err != nil {
-			continue
-		}
-		if _, left := BaseStatus(stateDir, pool.Name, spec, base, BaseBuilding(st, base)); left != nil {
-			out = append(out, *left)
+		if spec, err := drv.SpecHash(cfg, pool); err == nil {
+			if _, left := BaseStatus(stateDir, pool.Name, spec, base, BaseBuilding(st, base)); left != nil {
+				out = append(out, *left)
+			}
 		}
 	}
 	return out
 }
 
-// MemoryReport is the host's memory in `packmule status`, in bytes.
 type MemoryReport struct {
-	Total     int64 `json:"total,omitempty"`
-	Available int64 `json:"available"`
-	Reserve   int64 `json:"reserve"`
-	// MinAvailable is host.min_available_memory when set separately from reserve_memory.
-	MinAvailable int64 `json:"min_available,omitempty"`
-	// VMs is the configured memory of the packmule VMs that run.
-	VMs int64 `json:"vms"`
-	// Budget is host.max_vm_memory; 0 is no limit.
-	Budget int64 `json:"budget,omitempty"`
-	// Pressure is normal, warning or critical; PSI is the Linux memory PSI
-	// "some avg10" in percent, or -1.
-	Pressure string  `json:"pressure,omitempty"`
-	PSI      float64 `json:"psi"`
-	MaxPSI   float64 `json:"max_psi,omitempty"`
-	// Other are VMs that packmule does not run (Linux only).
-	Other []hostload.OtherVM `json:"other_vms,omitempty"`
+	Total        int64              `json:"total,omitempty"`
+	Available    int64              `json:"available"`
+	Reserve      int64              `json:"reserve"`
+	MinAvailable int64              `json:"min_available,omitempty"`
+	VMs          int64              `json:"vms"`
+	Budget       int64              `json:"budget,omitempty"`
+	Pressure     string             `json:"pressure,omitempty"`
+	PSI          float64            `json:"psi"`
+	MaxPSI       float64            `json:"max_psi,omitempty"`
+	Other        []hostload.OtherVM `json:"other_vms,omitempty"`
 }
 
-// Status observes everything without changing anything.
-func (m *Manager) Status(ctx context.Context) (*Report, error) {
-	m.init()
-	overrides, err := m.Store.Overrides()
+type LocalTargetEntry struct {
+	Name, Pool, Address, HostKey string
+	Port, Slots                  int
+}
+
+func readCachedJSON[T any](path string, maxAge time.Duration, newerThan ...string) (T, bool) {
+	var zero T
+	info, err := os.Stat(path)
 	if err != nil {
-		return nil, err
+		return zero, false
 	}
-	insts, err := m.VM.List(ctx)
+	for _, ref := range newerThan {
+		if ref != "" {
+			if ri, err := os.Stat(ref); err == nil && ri.ModTime().After(info.ModTime()) {
+				return zero, false
+			}
+		}
+	}
+	b, err := os.ReadFile(path)
 	if err != nil {
-		return nil, err
+		return zero, false
 	}
-	rep := &Report{Host: m.Cfg.Host.Name}
+	var wrap struct {
+		GeneratedAt time.Time `json:"generated_at"`
+		Data        T         `json:"data"`
+	}
+	if json.Unmarshal(b, &wrap) != nil || time.Since(wrap.GeneratedAt) > maxAge {
+		return zero, false
+	}
+	return wrap.Data, true
+}
+
+func writeCachedJSON[T any](path string, now time.Time, data T) {
+	b, err := json.Marshal(struct {
+		GeneratedAt time.Time `json:"generated_at"`
+		Data        T         `json:"data"`
+	}{GeneratedAt: now, Data: data})
+	if err == nil {
+		_ = state.WriteAtomic(path, b, 0o600)
+	}
+}
+
+func ReadCachedStatus(stateDir string, maxAge time.Duration, newerThan ...string) (*Report, bool) {
+	if stateDir == "" {
+		return nil, false
+	}
+	rep, ok := readCachedJSON[Report](filepath.Join(stateDir, "status.json"), maxAge, newerThan...)
+	if !ok {
+		return nil, false
+	}
+	return &rep, true
+}
+
+func ReadCachedLocalTargets(stateDir string, maxAge time.Duration, newerThan ...string) ([]LocalTargetEntry, bool) {
+	if stateDir == "" {
+		return nil, false
+	}
+	return readCachedJSON[[]LocalTargetEntry](filepath.Join(stateDir, "local-targets.json"), maxAge, newerThan...)
+}
+
+func (m *Manager) buildReport(ctx context.Context, insts []vm.Instance, disks []vm.Disk, overrides map[string]state.Override, verdict hostload.Verdict, load hostload.Load, loadOK bool, viewsByPool map[string][]VMView, fetchDiskIO bool) (*Report, error) {
+	rep := &Report{Host: m.Cfg.Host.Name, Verdict: verdict}
 	if p, ok := (diskio.Host{}).ReadPressure(); ok {
 		rep.DiskPressure = &p
 	}
-	if load, err := m.sampleLoad(ctx, insts); err != nil {
-		rep.Verdict = hostload.Verdict{Reason: "cannot measure the host load: " + err.Error(), Cause: "load unknown"}
-	} else {
-		rep.Verdict = hostload.Decide(load, m.Cfg.Host)
+	if loadOK {
 		running, _, _ := m.vmMemory(insts)
 		maxPSI := m.Cfg.Host.MaxMemoryPSI
 		if load.MemPSI >= 0 {
@@ -220,7 +227,11 @@ func (m *Manager) Status(ctx context.Context) (*Report, error) {
 			Other: hostload.OtherVMs("/proc", limaHome, ownedPIDs),
 		}
 	}
+	capped, prio := m.Cfg.DiskLimits()
+	wantDisk := fetchDiskIO && (capped || prio != "normal")
+
 	known := map[string]bool{}
+	rep.Pools = make([]PoolReport, len(m.Cfg.Pools))
 	for i := range m.Cfg.Pools {
 		pool, pinned := EffectivePool(m.Cfg.Pools[i], overrides[m.Cfg.Pools[i].Name])
 		known[pool.Name] = true
@@ -228,44 +239,56 @@ func (m *Manager) Status(ctx context.Context) (*Report, error) {
 		if err != nil {
 			return nil, err
 		}
-		pr := PoolReport{Name: pool.Name, Kind: pool.Kind, Coordinated: pool.IsCoordinatedRunner(), Min: pool.VMs.Min, Max: pool.VMs.Max, Slots: pool.Slots, SlotsWhenActive: pool.SlotsWhenActive, Pinned: pinned, Base: "none", MinWhenIdle: pool.MinVMsWhenIdle, Warm: pool.Kind == config.KindRunner && pool.Runner != nil && pool.Runner.Warm != nil}
+		pr := PoolReport{
+			Name: pool.Name, Kind: pool.Kind, Coordinated: pool.IsCoordinatedRunner(),
+			Min: pool.VMs.Min, Max: pool.VMs.Max, Slots: pool.Slots, SlotsWhenActive: pool.SlotsWhenActive,
+			Pinned: pinned, Base: "none", MinWhenIdle: pool.MinVMsWhenIdle,
+			Warm: pool.Kind == config.KindRunner && pool.Runner != nil && pool.Runner.Warm != nil,
+		}
 		vms, base := poolInstances(pool.Name, insts)
 		baseLabel, leftover := BaseStatus(m.Store.Dir, pool.Name, spec, base, m.baseBuilding(base))
 		pr.Base = baseLabel
 		if leftover != nil {
 			rep.LeftoverBases = append(rep.LeftoverBases, *leftover)
 		}
-		for _, v := range m.observe(ctx, &pool, insts, spec, poolVerdict(&pool, rep.Verdict), false) {
+		views := viewsByPool[pool.Name]
+		var diskStates []*vm.DiskState
+		if wantDisk {
+			diskStates = make([]*vm.DiskState, len(views))
+			var wg sync.WaitGroup
+			for j, v := range views {
+				if v.Status != vm.StatusRunning {
+					continue
+				}
+				wg.Add(1)
+				go func(j int, name string) {
+					defer wg.Done()
+					if d, err := m.VM.DiskIO(ctx, name); err == nil {
+						diskStates[j] = &d
+					}
+				}(j, v.Name)
+			}
+			wg.Wait()
+		}
+		pv := poolVerdict(&pool, verdict)
+		for j, v := range views {
 			in := vms[v.N]
 			r := VMReport{VMView: v, CPUs: in.CPUs, Memory: in.Memory}
 			if pool.Kind == config.KindBuildbox {
-				if ip := net.ParseIP(pool.Buildbox.Listen); ip != nil && ip.IsLoopback() {
-					if in.Address != "" {
-						r.Endpoint = net.JoinHostPort(in.Address, strconv.Itoa(vmspec.BuilderGuestPort))
-					} else if !m.Cfg.IsIncus() {
-						r.Endpoint = net.JoinHostPort(pool.Buildbox.Listen, strconv.Itoa(vmspec.BuilderPort(&pool, v.N)))
-					}
-				} else {
-					r.Endpoint = net.JoinHostPort(pool.Buildbox.Listen, strconv.Itoa(vmspec.BuilderPort(&pool, v.N)))
-				}
+				r.Endpoint = buildboxHostPort(m.Cfg.IsIncus(), &pool, v.Name, in.Address, false)
 			}
 			if v.Status != vm.StatusRunning && !v.InFlight {
-				// Lima reports a VM that is still booting as Broken.
 				if starting, _ := m.Store.Locked(vm.StartLock(in.Name)); starting {
 					r.Status = StatusStarting
 				}
 			}
-			if capped, prio := m.Cfg.DiskLimits(); v.Status == vm.StatusRunning && (capped || prio != "normal") {
-				if d, err := m.VM.DiskIO(ctx, in.Name); err == nil {
-					r.Disk = &d
-				}
+			if diskStates != nil {
+				r.Disk = diskStates[j]
 			}
 			if v.Status == vm.StatusRunning {
 				pr.Running++
-				// The guest's slots, because slots_when_active can lower them.
-				// A runner guest keeps all slots, so its pool's limit counts.
 				if pool.Kind == config.KindRunner {
-					pr.Capacity += activeSlots(&pool, poolVerdict(&pool, rep.Verdict))
+					pr.Capacity += activeSlots(&pool, pv)
 				} else if v.Guest != nil && v.Guest.Slots > 0 {
 					pr.Capacity += v.Guest.Slots
 				} else {
@@ -276,19 +299,19 @@ func (m *Manager) Status(ctx context.Context) (*Report, error) {
 				pr.Busy += v.Guest.Busy()
 				if pr.Warm && v.Status == vm.StatusRunning {
 					for _, s := range v.Guest.SlotStates {
-						switch {
-						case !s.WarmKnown:
-						case s.Warm != "":
-							pr.Warmed++
-						default:
-							pr.Cold++
+						if s.WarmKnown {
+							if s.Warm != "" {
+								pr.Warmed++
+							} else {
+								pr.Cold++
+							}
 						}
 					}
 				}
 			}
 			pr.VMs = append(pr.VMs, r)
 		}
-		rep.Pools = append(rep.Pools, pr)
+		rep.Pools[i] = pr
 	}
 	for _, in := range insts {
 		if p, _, ok := vmspec.ParseVMName(in.Name); ok && !known[p] {
@@ -298,7 +321,7 @@ func (m *Manager) Status(ctx context.Context) (*Report, error) {
 		}
 	}
 	sort.Strings(rep.Strays)
-	if disks, err := m.VM.ListDisks(ctx); err == nil && len(disks) > 0 {
+	if len(disks) > 0 {
 		expected := map[string]bool{}
 		for i := range m.Cfg.Pools {
 			p := &m.Cfg.Pools[i]
@@ -316,4 +339,161 @@ func (m *Manager) Status(ctx context.Context) (*Report, error) {
 		sort.Strings(rep.StrayDisks)
 	}
 	return rep, nil
+}
+
+// Status observes everything without changing anything.
+func (m *Manager) Status(ctx context.Context) (*Report, error) {
+	m.init()
+	overrides, err := m.Store.Overrides()
+	if err != nil {
+		return nil, err
+	}
+	var (
+		insts    []vm.Instance
+		listErr  error
+		disks    []vm.Disk
+		wgFetch  sync.WaitGroup
+	)
+	wgFetch.Add(2)
+	go func() { defer wgFetch.Done(); insts, listErr = m.VM.List(ctx) }()
+	go func() { defer wgFetch.Done(); disks, _ = m.VM.ListDisks(ctx) }()
+	wgFetch.Wait()
+	if listErr != nil {
+		return nil, listErr
+	}
+
+	var (
+		load     hostload.Load
+		loadErr  error
+		verdict  hostload.Verdict
+		wgObs    sync.WaitGroup
+		obsMu    sync.Mutex
+		viewsMap = make(map[string][]VMView, len(m.Cfg.Pools))
+		specErr  error
+	)
+	wgObs.Add(1)
+	go func() {
+		defer wgObs.Done()
+		load, loadErr = m.sampleLoad(ctx, insts)
+		if loadErr != nil {
+			verdict = hostload.Verdict{Reason: "cannot measure the host load: " + loadErr.Error(), Cause: "load unknown"}
+		} else {
+			verdict = hostload.Decide(load, m.Cfg.Host)
+		}
+	}()
+	for i := range m.Cfg.Pools {
+		pool, _ := EffectivePool(m.Cfg.Pools[i], overrides[m.Cfg.Pools[i].Name])
+		spec, err := m.specHash(&pool)
+		if err != nil {
+			specErr = err
+			continue
+		}
+		wgObs.Add(1)
+		go func(pool config.Pool, spec string) {
+			defer wgObs.Done()
+			v := m.observe(ctx, &pool, insts, spec, hostload.Verdict{Allow: true}, false)
+			obsMu.Lock()
+			viewsMap[pool.Name] = v
+			obsMu.Unlock()
+		}(pool, spec)
+	}
+	wgObs.Wait()
+	if specErr != nil {
+		return nil, specErr
+	}
+	return m.buildReport(ctx, insts, disks, overrides, verdict, load, loadErr == nil, viewsMap, true)
+}
+
+// LastReport builds a Report from the most recent settled Pass without
+// re-listing VMs, re-sampling host load, or re-probing guests.
+func (m *Manager) LastReport(ctx context.Context) (*Report, error) {
+	m.mu.Lock()
+	insts, overrides, load, loadOK := m.lastInsts, m.lastOverrides, m.lastLoad, m.lastLoadOK
+	disks, hasDisks := m.lastDisks, !m.lastDisksAt.IsZero()
+	var verdict hostload.Verdict
+	if m.lastVerdict != nil {
+		verdict = *m.lastVerdict
+	}
+	viewsCopy := make(map[string][]VMView, len(m.lastViews))
+	for k, v := range m.lastViews {
+		viewsCopy[k] = v
+	}
+	m.mu.Unlock()
+	if len(viewsCopy) < len(m.Cfg.Pools) {
+		return m.Status(ctx)
+	}
+	if !hasDisks {
+		disks, _ = m.VM.ListDisks(ctx)
+	}
+	return m.buildReport(ctx, insts, disks, overrides, verdict, load, loadOK, viewsCopy, true)
+}
+
+func (m *Manager) publishCache(ctx context.Context, insts []vm.Instance, overrides map[string]state.Override, verdict hostload.Verdict, observed map[string][]VMView) {
+	if m.Foreground || m.Store == nil || m.Store.Dir == "" {
+		return
+	}
+	m.mu.Lock()
+	for k, v := range observed {
+		m.lastViews[k] = v
+	}
+	if len(m.lastViews) < len(m.Cfg.Pools) {
+		m.mu.Unlock()
+		return
+	}
+	viewsCopy := make(map[string][]VMView, len(m.Cfg.Pools))
+	for i := range m.Cfg.Pools {
+		name := m.Cfg.Pools[i].Name
+		if v, ok := m.lastViews[name]; ok {
+			viewsCopy[name] = v
+		} else {
+			m.mu.Unlock()
+			return
+		}
+	}
+	load, loadOK := m.lastLoad, m.lastLoadOK
+	m.mu.Unlock()
+
+	now := m.Now()
+	m.mu.Lock()
+	disks := m.lastDisks
+	refreshDisks := m.lastDisksAt.IsZero() || now.Sub(m.lastDisksAt) >= time.Minute
+	m.mu.Unlock()
+	if refreshDisks {
+		if d, err := m.VM.ListDisks(ctx); err == nil {
+			disks = d
+			m.mu.Lock()
+			m.lastDisks, m.lastDisksAt = d, now
+			m.mu.Unlock()
+		}
+	}
+	if rep, err := m.buildReport(ctx, insts, disks, overrides, verdict, load, loadOK, viewsCopy, false); err == nil {
+		writeCachedJSON(filepath.Join(m.Store.Dir, "status.json"), now, *rep)
+	}
+	var targets []LocalTargetEntry
+	for i := range m.Cfg.Pools {
+		p := &m.Cfg.Pools[i]
+		if p.Kind != config.KindBuildbox {
+			continue
+		}
+		_, pub, err := m.Store.HostKey(p.Name)
+		if err != nil {
+			continue
+		}
+		vms, _ := poolInstances(p.Name, insts)
+		for _, v := range viewsCopy[p.Name] {
+			if v.Status != vm.StatusRunning {
+				continue
+			}
+			in := vms[v.N]
+			addr, port := p.Buildbox.Listen, vmspec.BuilderPort(p, v.N)
+			if addr == "0.0.0.0" || addr == "::" {
+				addr = "127.0.0.1"
+			}
+			if m.Cfg.IsIncus() && in.Address != "" && (addr == "127.0.0.1" || addr == "::1") {
+				addr, port = in.Address, vmspec.BuilderGuestPort
+			}
+			targets = append(targets, LocalTargetEntry{Name: v.Name, Pool: p.Name, Address: addr, Port: port, HostKey: pub, Slots: p.Slots})
+		}
+	}
+	writeCachedJSON(filepath.Join(m.Store.Dir, "local-targets.json"), now, targets)
 }

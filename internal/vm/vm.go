@@ -5,10 +5,29 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"os"
+	"path/filepath"
+	"sort"
 
 	"github.com/agustinustheo/packmule/internal/config"
 	"github.com/agustinustheo/packmule/internal/diskio"
 )
+
+// PruneBrokenLogs keeps the newest keep directories inside root.
+func PruneBrokenLogs(root string, keep int) {
+	entries, err := os.ReadDir(root)
+	if err != nil || len(entries) <= keep {
+		return
+	}
+	sort.Slice(entries, func(i, j int) bool {
+		a, _ := entries[i].Info()
+		b, _ := entries[j].Info()
+		return a != nil && b != nil && a.ModTime().After(b.ModTime())
+	})
+	for _, e := range entries[keep:] {
+		_ = os.RemoveAll(filepath.Join(root, e.Name()))
+	}
+}
 
 // Lifecycle status values reported by VM backends.
 const (
