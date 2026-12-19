@@ -192,7 +192,9 @@ i=1; while ((i <= overhead_runs)); do timed run_true "$i" run true; i=$((i + 1))
 i=1; while ((i <= overhead_runs)); do timed status "$i" pm status; i=$((i + 1)); done
 i=1; while ((i <= overhead_runs)); do timed up_noop "$i" pm up; i=$((i + 1)); done
 timed down 1 pm down bench
-timed up_from_stopped 1 pm up
+# `down` pins the pool to 0 VMs; `scale bench=auto` lifts the pin, so `up` starts it.
+restart() { pm scale bench=auto && pm up; }
+timed up_from_stopped 1 restart
 need_vm "packmule up after packmule down"
 timed run_after_start 1 run true
 say "bench: results in $out"
