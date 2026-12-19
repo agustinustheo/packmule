@@ -8,6 +8,8 @@ User-visible changes in each packmule release, newest first.
 
 ## Unreleased (main)
 
+- **A stopped warm-up ends in the VM too.** On Lima, the end of `limactl shell` does not end the command in the VM. So a warm-up that the host stopped, as when the owner came back, still ran to its end in the VM. The host now runs `slot-warm-stop`, which ends the processes of the slot user but never a runner, and holds the slot until it has run.
+
 ## v0.9.0
 
 - **Warm runner caches (`runner.warm`).** On a coordinated pool, a bash script with repository files from the default branch fills the kept caches (pnpm store, tool cache, Docker images) of each idle slot. One slot warms at a time per host. A cold slot first copies the store and tool cache of a warm slot in the same VM. A change of the files or the script warms the idle slots again. A failed warm-up leaves the slot to jobs and tries again after 30 minutes, twice as long after each failure in a row, up to 6 hours. `packmule status` counts warm and cold slots.

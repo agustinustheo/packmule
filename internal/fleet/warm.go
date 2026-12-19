@@ -37,6 +37,9 @@ var (
 	// the slot lock, copies the caches of the seed slot, and stops the script
 	// after 30 minutes.
 	warmTimeout = 45 * time.Minute
+	// warmStopTimeout bounds the slot-warm-stop of a warm-up that the host
+	// stopped.
+	warmStopTimeout = 30 * time.Second
 )
 
 // warmFailure is the last failed warm-up of a slot: the warm key it ran
@@ -414,7 +417,29 @@ func (m *Manager) warmSlots(ctx context.Context, pool *config.Pool, views []VMVi
 			m.mu.Unlock()
 			m.signalWake()
 		}
+		// When the warm-up is stopped, the script must end in the VM too: on
+		// Lima, the end of limactl shell does not end the command in the VM.
+		// The slot stays held until the stop has run.
+		shellDone, stopDone := make(chan struct{}), make(chan struct{})
+		go func() {
+			defer close(stopDone)
+			select {
+			case <-shellDone:
+			case <-wctx.Done():
+			}
+			// Also when slot-warm returned at the same time as the stop.
+			if wctx.Err() == nil {
+				return
+			}
+			sctx, scancel := context.WithTimeout(context.Background(), warmStopTimeout)
+			defer scancel()
+			if _, err := drv.Shell(sctx, c.vm, nil, "sudo", guest.GuestPath, "slot-warm-stop", strconv.Itoa(c.slot)); err != nil {
+				logger.Printf("%s: slot %d: cannot stop the warm script in the VM: %v", c.vm, c.slot, err)
+			}
+		}()
 		_, err := drv.Shell(wctx, c.vm, bytes.NewReader(w.tar), "sudo", guest.GuestPath, "slot-warm", strconv.Itoa(c.slot), w.key, "0")
+		close(shellDone)
+		<-stopDone
 		m.mu.Lock()
 		halted := stopped
 		m.mu.Unlock()

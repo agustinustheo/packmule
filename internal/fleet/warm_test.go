@@ -16,6 +16,7 @@ import (
 
 	"github.com/agustinustheo/packmule/internal/config"
 	"github.com/agustinustheo/packmule/internal/coordinator"
+	"github.com/agustinustheo/packmule/internal/hostload"
 )
 
 func warmYAML(coordURL string) string {
@@ -355,5 +356,47 @@ func TestWarmRunsInTheBackground(t *testing.T) {
 	}
 	if n < 2 {
 		t.Fatalf("want both slots warmed in the background, calls=%v\nlogs:\n%s", fl.calls, logs)
+	}
+}
+
+// On Lima, the end of limactl shell does not end the command in the VM. A
+// warm-up that the host stops ends its script in the VM with slot-warm-stop,
+// and the slot is not stamped warm and not counted as failed.
+func TestWarmStopEndsTheScriptInTheVM(t *testing.T) {
+	h := newCoordHarness(t)
+	m, fl, gh, logs := newCoordinatedManager(t, h, warmYAML(h.agent.BaseURL))
+	gh.files = map[string]string{"pnpm-lock.yaml": "lock\n"}
+	pass(t, m) // creates and starts VM 1, reads the warm files
+	m.Wait = false
+	fl.mu.Lock()
+	fl.warmHold, fl.warmStarted, fl.warmStop = true, make(chan struct{}), make(chan struct{})
+	fl.vms["packmule-ci-1"].slots[1] = &fakeSlot{clean: true}
+	fl.vms["packmule-ci-1"].slots[2] = &fakeSlot{clean: true}
+	started := fl.warmStarted
+	fl.mu.Unlock()
+	pass(t, m)
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("no warm-up started\nlogs:\n%s", logs)
+	}
+	// The owner comes back: the host takes no new work.
+	m.Sampler = fixedLoad{hostload.Load{CPUPercent: 99, MemAvailable: int64(32 * config.GiB)}}
+	pass(t, m)
+	done := make(chan struct{})
+	go func() { m.WaitIdle(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("the warm script still runs in the VM\ncalls=%v\nlogs:\n%s", fl.calls, logs)
+	}
+	if !slices.Contains(fl.calls, "slot-warm-stop packmule-ci-1 1") || !strings.Contains(logs.String(), "the warm-up stopped because the host takes no new work") {
+		t.Fatalf("want slot-warm-stop for slot 1, calls=%v\nlogs:\n%s", fl.calls, logs)
+	}
+	m.mu.Lock()
+	failed, busy := len(m.warmFail), m.warmBusy
+	m.mu.Unlock()
+	if failed != 0 || busy != "" {
+		t.Fatalf("a stopped warm-up is no failure and frees the slot: %d failed, busy %q", failed, busy)
 	}
 }

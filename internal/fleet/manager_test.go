@@ -64,10 +64,15 @@ type fakeLima struct {
 	failDelete map[string]bool
 	failSlot   bool
 	// failWarm makes slot-warm fail; warmIn is the input of the last one.
-	failWarm  bool
-	warmIn    []byte
-	diskErr   error
-	diskCalls int
+	failWarm bool
+	warmIn   []byte
+	// warmHold makes slot-warm act as on Lima: it ignores its context and
+	// ends only when slot-warm-stop ends the script in the VM.
+	warmHold    bool
+	warmStarted chan struct{}
+	warmStop    chan struct{}
+	diskErr     error
+	diskCalls   int
 	// closedPorts holds the forwarded ports that refuse connections.
 	closedPorts map[string]bool
 	// bootFail makes the start of a VM fail as a guest that stops in the
@@ -361,6 +366,19 @@ func (f *fakeLima) DeleteDisk(ctx context.Context, name string) error {
 }
 
 func (f *fakeLima) Shell(ctx context.Context, name string, stdin io.Reader, args ...string) ([]byte, error) {
+	if len(args) > 3 && args[1] == guest.GuestPath && args[2] == "slot-warm" {
+		f.mu.Lock()
+		hold, started, stop := f.warmHold, f.warmStarted, f.warmStop
+		if hold {
+			f.record(fmt.Sprintf("slot-warm %s %s held", name, args[3]))
+		}
+		f.mu.Unlock()
+		if hold {
+			close(started)
+			<-stop
+			return nil, fmt.Errorf("the warm script of slot %s failed with exit code 137", args[3])
+		}
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	vm, ok := f.vms[name]
@@ -451,6 +469,13 @@ func (f *fakeLima) Shell(ctx context.Context, name string, stdin io.Reader, args
 		vm.slots[n] = &fakeSlot{clean: true, warm: warm}
 		f.record(fmt.Sprintf("slot-clean %s %d", name, n))
 		return []byte("cleaned\n"), nil
+	case strings.HasPrefix(cmd, "sudo "+guest.GuestPath+" slot-warm-stop "):
+		f.record(fmt.Sprintf("slot-warm-stop %s %s", name, args[3]))
+		if f.warmHold {
+			f.warmHold = false
+			close(f.warmStop)
+		}
+		return []byte("stopped\n"), nil
 	case strings.HasPrefix(cmd, "sudo "+guest.GuestPath+" slot-seed "):
 		n, _ := strconv.Atoi(args[3])
 		f.record(fmt.Sprintf("slot-seed %s %d from=%s", name, n, args[4]))
