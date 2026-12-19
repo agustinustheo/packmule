@@ -1238,3 +1238,93 @@ func TestRunNvmrcSemverSubdirAndCorepack(t *testing.T) {
 		t.Fatalf("alias nvmrc should fall back to nvm.sh, got %q", string(b))
 	}
 }
+
+func TestRunSyncRepoCheckoutSkipEdgeCases(t *testing.T) {
+	sshPath := setupFakeBox(t)
+	// Create a repo with a submodule so all 6 edge cases are exercised.
+	subSrc := t.TempDir()
+	git(t, subSrc, "init", "-q", "-b", "main")
+	write(t, filepath.Join(subSrc, "sub.txt"), "sub-orig\n")
+	git(t, subSrc, "add", ".")
+	git(t, subSrc, "commit", "-q", "-m", "sub")
+
+	repo := newRepo(t)
+	git(t, repo, "-c", "protocol.file.allow=always", "submodule", "add", "-q", subSrc, "deps/sub")
+	git(t, repo, "commit", "-q", "-m", "add-sub")
+
+	mustRun := func(cmd ...string) string {
+		t.Helper()
+		code, out, errOut, err := runOn(t, sshPath, repo, cmd...)
+		if err != nil || code != 0 {
+			t.Fatalf("run %v: code=%d err=%v\n%s", cmd, code, err, errOut)
+		}
+		return out
+	}
+
+	// Seed worktree.
+	lane := strings.TrimSpace(mustRun("pwd"))
+
+	// Install a post-checkout hook on the superproject worktree so we can verify
+	// both that a clean repeat run skips checkout and that a dirty submodule does not.
+	hookLog := filepath.Join(t.TempDir(), "post-checkout.log")
+	hookPath := filepath.Join(lane, ".git", "hooks", "post-checkout")
+	write(t, hookPath, "#!/bin/sh\necho ran >> "+hookLog+"\n")
+	if err := os.Chmod(hookPath, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	hookRuns := func() int {
+		b, err := os.ReadFile(hookLog)
+		if err != nil {
+			return 0
+		}
+		return len(strings.Split(strings.TrimSpace(string(b)), "\n"))
+	}
+
+	// Clean repeat run should skip git checkout --force.
+	mustRun("true")
+	if got := hookRuns(); got != 0 {
+		t.Fatalf("clean repeat run unexpectedly ran checkout %d time(s)", got)
+	}
+
+	// 1. Job edits a tracked file -> next run must see the original.
+	mustRun("sh", "-c", "echo dirty > a.txt")
+	if got := mustRun("cat", "a.txt"); got != "one\n" {
+		t.Fatalf("edited tracked file survived: got %q, want %q", got, "one\n")
+	}
+
+	// 2. Job deletes a tracked file -> next run must restore it.
+	mustRun("rm", "a.txt")
+	if got := mustRun("cat", "a.txt"); got != "one\n" {
+		t.Fatalf("deleted tracked file was not restored: got %q", got)
+	}
+
+	// 3. Job changes file mode (chmod +x) -> next run must restore 0644.
+	mustRun("chmod", "+x", "a.txt")
+	if got := strings.TrimSpace(mustRun("sh", "-c", "test -x a.txt && echo exec || echo noexec")); got != "noexec" {
+		t.Fatalf("chmod +x survived: got %q, want noexec", got)
+	}
+
+	// 4. Job creates an untracked file and empty untracked dir -> both gone on next run.
+	mustRun("sh", "-c", "echo stray > stray.txt && mkdir -p empty-untracked")
+	if got := strings.TrimSpace(mustRun("sh", "-c", "test -e stray.txt -o -d empty-untracked && echo dirty || echo clean")); got != "clean" {
+		t.Fatalf("untracked file/dir survived: got %q, want clean", got)
+	}
+
+	// 6. Dirty submodule (edited tracked file + untracked file) must not be skipped
+	// on either the superproject or the submodule.
+	beforeSub := hookRuns()
+	mustRun("sh", "-c", "echo sub-dirty > deps/sub/sub.txt && echo sub-stray > deps/sub/stray.txt")
+	if got := mustRun("sh", "-c", "cat deps/sub/sub.txt && test ! -e deps/sub/stray.txt"); got != "sub-orig\n" {
+		t.Fatalf("dirty submodule survived: got %q, want %q", got, "sub-orig\n")
+	}
+	if afterSub := hookRuns(); afterSub <= beforeSub {
+		t.Fatalf("dirty submodule skipped superproject checkout (hook runs stayed at %d)", afterSub)
+	}
+
+	// 5. index.lock present must still fail with exit 78 and run nothing.
+	write(t, filepath.Join(lane, ".git", "index.lock"), "")
+	code, out, _, err := runOn(t, sshPath, repo, "echo", "RAN")
+	if code != codeCheckout || !errors.Is(err, ErrNothingRan) || strings.Contains(out, "RAN") {
+		t.Fatalf("index.lock: want exit %d and nothing run, got %d %v %q", codeCheckout, code, err, out)
+	}
+}
