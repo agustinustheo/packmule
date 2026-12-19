@@ -307,16 +307,6 @@ sync_repo() {
     [[ $m_refs == "$d_refs" ]] || git -C "$dir" fetch --quiet --force --prune "$mirror" "$tracking" || true
   fi
   ((fresh)) || git -C "$dir" clean -fdq || return
-  if ((!fresh)) && [[ $b == - || $b == "$snap" ]]; then
-    local git_dir
-    git_dir=$(git -C "$dir" rev-parse --absolute-git-dir 2>/dev/null || true)
-    if [[ -n $git_dir && ! -e $git_dir/index.lock ]] &&
-      [[ $(git -C "$dir" rev-parse --abbrev-ref HEAD 2>/dev/null || true) == HEAD ]] &&
-      [[ $(git -C "$dir" rev-parse HEAD 2>/dev/null || true) == "$snap" ]] &&
-      git -C "$dir" diff-index --quiet --ignore-submodules=none HEAD 2>/dev/null; then
-      return 0
-    fi
-  fi
   git -C "$dir" checkout --quiet --force --detach "$snap" || return
   [[ $b == - ]] || git -C "$dir" reset --quiet --soft "$b" || return
 }
