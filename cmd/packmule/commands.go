@@ -908,7 +908,9 @@ func (a *app) cmdLogs(ctx context.Context, args []string) (int, error) {
 	if err != nil {
 		return 1, err
 	}
-	out, err := drv.Shell(ctx, args[0], nil, "sudo", guest.GuestPath, "slot-log", slot, "300")
+	logCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	out, err := drv.Shell(logCtx, args[0], nil, "sudo", guest.GuestPath, "slot-log", slot, "300")
 	a.stdout.Write(out)
 	if err != nil {
 		return 1, err

@@ -712,7 +712,7 @@ func (m *Manager) teardownIdleSlot(ctx context.Context, scope string, views []VM
 		m.Log.Printf("%s: slot %d: cannot delete runner %d for %s (may have taken a job): %v", vmName, slotNum, runnerID, what, err)
 		return false
 	}
-	if _, err := m.VM.Shell(ctx, vmName, nil, "sudo", guest.GuestPath, "slot-stop", strconv.Itoa(slotNum)); err != nil {
+	if _, err := m.shellWithTimeout(ctx, shellProbeTimeout, vmName, nil, "sudo", guest.GuestPath, "slot-stop", strconv.Itoa(slotNum)); err != nil {
 		m.Log.Printf("%s: slot %d: cannot stop %s runner: %v", vmName, slotNum, what, err)
 		return false
 	}
@@ -1047,7 +1047,7 @@ func (m *Manager) cleanSlots(ctx context.Context, cs *coordPoolState, acted map[
 				m.signalWake()
 			}()
 			start := time.Now()
-			if _, err := m.VM.Shell(ctx, name, nil, "sudo", guest.GuestPath, "slot-clean", strconv.Itoa(slot)); err == nil {
+			if _, err := m.shellWithTimeout(ctx, shellSlowTimeout, name, nil, "sudo", guest.GuestPath, "slot-clean", strconv.Itoa(slot)); err == nil {
 				m.Log.Printf("%s: slot %d: cleaned for the next job in %s", name, slot, time.Since(start).Round(time.Second))
 			} else {
 				m.Log.Printf("%s: slot %d: cannot clean the slot for the next job: %v", name, slot, err)

@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"maps"
 	"os"
@@ -975,8 +976,20 @@ func (m *Manager) observe(ctx context.Context, pool *config.Pool, insts []vm.Ins
 	return views
 }
 
+var (
+	shellProbeTimeout = 30 * time.Second
+	shellOpTimeout    = 3 * time.Minute
+	shellSlowTimeout  = 5 * time.Minute
+)
+
+func (m *Manager) shellWithTimeout(ctx context.Context, timeout time.Duration, name string, stdin io.Reader, args ...string) ([]byte, error) {
+	sctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	return m.VM.Shell(sctx, name, stdin, args...)
+}
+
 func (m *Manager) guestStatus(ctx context.Context, name string) (guest.Status, error) {
-	out, err := m.VM.Shell(ctx, name, nil, "sudo", guest.GuestPath, "status")
+	out, err := m.shellWithTimeout(ctx, shellProbeTimeout, name, nil, "sudo", guest.GuestPath, "status")
 	if err != nil {
 		return guest.Status{}, err
 	}
@@ -1106,8 +1119,8 @@ func (m *Manager) clearPinnedKey(name string) {
 func (m *Manager) syncGuest(ctx context.Context, pool *config.Pool, name string, verdict hostload.Verdict, observedVersion string) error {
 	m.trustHostKey(pool, name, false)
 	if observedVersion != guest.Version {
-		if out, err := m.VM.Shell(ctx, name, nil, "sudo", guest.GuestPath, "version"); err != nil || strings.TrimSpace(string(out)) != guest.Version {
-			if _, err := m.VM.Shell(ctx, name, strings.NewReader(guest.InstallScript()), "sudo", "bash", "-s"); err != nil {
+		if out, err := m.shellWithTimeout(ctx, shellProbeTimeout, name, nil, "sudo", guest.GuestPath, "version"); err != nil || strings.TrimSpace(string(out)) != guest.Version {
+			if _, err := m.shellWithTimeout(ctx, shellOpTimeout, name, strings.NewReader(guest.InstallScript()), "sudo", "bash", "-s"); err != nil {
 				return fmt.Errorf("cannot install the packmule scripts: %w", err)
 			}
 		}
@@ -1117,7 +1130,7 @@ func (m *Manager) syncGuest(ctx context.Context, pool *config.Pool, name string,
 		return err
 	}
 	input, hash := guest.ConfigureInput(s)
-	if _, err := m.VM.Shell(ctx, name, bytes.NewReader(input), "sudo", guest.GuestPath, "configure", hash); err != nil {
+	if _, err := m.shellWithTimeout(ctx, shellOpTimeout, name, bytes.NewReader(input), "sudo", guest.GuestPath, "configure", hash); err != nil {
 		return fmt.Errorf("cannot write the VM settings: %w", err)
 	}
 	m.trustHostKey(pool, name, true)
@@ -1293,7 +1306,7 @@ func (m *Manager) updateRunners(ctx context.Context, pool *config.Pool, views []
 				}
 				m.mu.Unlock()
 			}()
-			if _, err := m.VM.Shell(ctx, name, nil, "sudo", guest.GuestPath, "runner-update", want); err != nil {
+			if _, err := m.shellWithTimeout(ctx, shellSlowTimeout, name, nil, "sudo", guest.GuestPath, "runner-update", want); err != nil {
 				m.Log.Printf("%s: cannot update the GitHub runner to %s: %v", name, want, err)
 				return
 			}
@@ -1441,7 +1454,7 @@ func (m *Manager) apply(ctx context.Context, pool *config.Pool, plan Plan, views
 				s.PauseReason = ""
 			}
 			input, hash := guest.ConfigureInput(s)
-			if _, err := m.VM.Shell(ctx, vmName, bytes.NewReader(input), "sudo", guest.GuestPath, "configure", hash); err != nil {
+			if _, err := m.shellWithTimeout(ctx, shellProbeTimeout, vmName, bytes.NewReader(input), "sudo", guest.GuestPath, "configure", hash); err != nil {
 				m.Log.Printf("%s: cannot change the paused flag: %v", vmName, err)
 				m.mu.Lock()
 				m.buildboxPauseDirty = true
@@ -2016,7 +2029,7 @@ func (m *Manager) startRunnerWithLabels(ctx context.Context, pool *config.Pool, 
 	if err != nil {
 		return 0, "", fmt.Errorf("cannot register a runner: %w", err)
 	}
-	if _, err := m.VM.Shell(ctx, ref.VM, strings.NewReader(jit.EncodedJITConfig+"\n"), "sudo", guest.GuestPath, "slot-start", strconv.Itoa(ref.Slot), strconv.FormatInt(jit.Runner.ID, 10)); err != nil {
+	if _, err := m.shellWithTimeout(ctx, shellOpTimeout, ref.VM, strings.NewReader(jit.EncodedJITConfig+"\n"), "sudo", guest.GuestPath, "slot-start", strconv.Itoa(ref.Slot), strconv.FormatInt(jit.Runner.ID, 10)); err != nil {
 		if derr := m.GH.DeleteRunner(ctx, scope, jit.Runner.ID); derr != nil {
 			m.Log.Printf("%s: cannot remove runner %s after it failed to start: %v", ref.VM, name, derr)
 		}

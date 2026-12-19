@@ -9,9 +9,15 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"time"
 
 	"github.com/agustinustheo/packmule/internal/vm"
 	"golang.org/x/term"
+)
+
+var (
+	defaultShellTimeout = 5 * time.Minute
+	stdinProbeTimeout   = 15 * time.Second
 )
 
 func stripLeadingSudo(args []string) []string {
@@ -46,20 +52,14 @@ func (d *Driver) execCmd(ctx context.Context, name string, interactive bool, arg
 	cli = append(cli, "local:"+name, "--")
 	cli = append(cli, args...)
 	c := exec.CommandContext(ctx, d.incusBin(), cli...)
+	c.WaitDelay = 2 * time.Second
 	if d.Socket != "" {
 		c.Env = append(os.Environ(), "INCUS_SOCKET="+d.Socket)
 	}
 	return c
 }
 
-// Shell runs a non-interactive command inside the Incus VM and returns stdout.
-func (d *Driver) Shell(ctx context.Context, name string, stdin io.Reader, args ...string) ([]byte, error) {
-	if err := d.ready(ctx); err != nil {
-		return nil, err
-	}
-	if len(args) == 0 {
-		return nil, fmt.Errorf("command in VM %s failed: empty command", name)
-	}
+func (d *Driver) runExec(ctx context.Context, name string, stdin io.Reader, args []string) ([]byte, error) {
 	c := d.execCmd(ctx, name, false, stripLeadingSudo(args))
 	if stdin != nil {
 		c.Stdin = stdin
@@ -77,9 +77,38 @@ func (d *Driver) Shell(ctx context.Context, name string, stdin io.Reader, args .
 		if len(se) > 400 {
 			se = se[len(se)-400:]
 		}
+		if ctx.Err() != nil {
+			return stdout.Bytes(), &vm.ShellError{VM: name, Err: ctx.Err(), Stderr: se, Code: code}
+		}
 		return stdout.Bytes(), &vm.ShellError{VM: name, Err: err, Stderr: se, Code: code}
 	}
 	return stdout.Bytes(), nil
+}
+
+// Shell runs a non-interactive command inside the Incus VM and returns stdout.
+func (d *Driver) Shell(ctx context.Context, name string, stdin io.Reader, args ...string) ([]byte, error) {
+	if err := d.ready(ctx); err != nil {
+		return nil, err
+	}
+	if len(args) == 0 {
+		return nil, fmt.Errorf("command in VM %s failed: empty command", name)
+	}
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, defaultShellTimeout)
+		defer cancel()
+	}
+	// Before opening a stdin-piped exec (e.g. install script, configure, or
+	// warm tar), verify the guest agent responds to a cheap no-op exec.
+	if stdin != nil {
+		pctx, cancel := context.WithTimeout(ctx, stdinProbeTimeout)
+		_, perr := d.runExec(pctx, name, nil, []string{"true"})
+		cancel()
+		if perr != nil {
+			return nil, fmt.Errorf("guest agent probe on VM %s failed before exec: %w", name, perr)
+		}
+	}
+	return d.runExec(ctx, name, stdin, args)
 }
 
 // InteractiveShell attaches stdin/stdout/stderr to an interactive shell or

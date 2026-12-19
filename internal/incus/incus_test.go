@@ -144,9 +144,11 @@ type fakeIncusDaemon struct {
 	volumes     map[string]*incusVolume
 	files       map[string]map[string]string
 	logs        map[string]map[string]string
-	resetOnce   map[string]bool
-	neverReady  map[string]bool
-	startCalls  map[string]int
+	resetOnce      map[string]bool
+	neverReady     map[string]bool
+	agentDownPolls map[string]int
+	fileQueries    []string
+	startCalls     map[string]int
 	pullDelay   time.Duration
 	activePulls int
 	maxPulls    int
@@ -168,9 +170,10 @@ func startFakeIncus(t *testing.T) (*fakeIncusDaemon, string) {
 		},
 		files:      map[string]map[string]string{},
 		logs:       map[string]map[string]string{},
-		resetOnce:  map[string]bool{},
-		neverReady: map[string]bool{},
-		startCalls: map[string]int{},
+		resetOnce:      map[string]bool{},
+		neverReady:     map[string]bool{},
+		agentDownPolls: map[string]int{},
+		startCalls:     map[string]int{},
 	}
 	sockDir, err := os.MkdirTemp("/tmp", "pm-inc-")
 	if err != nil {
@@ -299,6 +302,12 @@ func startFakeIncus(t *testing.T) (*fakeIncusDaemon, string) {
 				syncResp(w, nil)
 			case len(parts) == 2 && parts[1] == "files" && r.Method == "GET":
 				fpath := r.URL.Query().Get("path")
+				d.fileQueries = append(d.fileQueries, fpath)
+				if d.agentDownPolls[name] > 0 {
+					d.agentDownPolls[name]--
+					errResp(w, 500, "VM agent isn't currently running")
+					return
+				}
 				if content, ok := d.files[name][fpath]; ok {
 					w.WriteHeader(200)
 					_, _ = w.Write([]byte(content))
@@ -442,7 +451,9 @@ func TestWaitReadyRestartsAfterFirstBootReset(t *testing.T) {
 	t.Cleanup(func() { readyPollInterval = origPoll })
 
 	d, sock := startFakeIncus(t)
-	drv := &Driver{Socket: sock, Owner: "fleet-a", StateDir: t.TempDir()}
+	fakeBin := filepath.Join(t.TempDir(), "incus")
+	_ = os.WriteFile(fakeBin, []byte("#!/bin/sh\nexit 0\n"), 0o755)
+	drv := &Driver{Socket: sock, Owner: "fleet-a", StateDir: t.TempDir(), IncusBin: fakeBin}
 	cfg := &config.Config{Host: config.Host{Backend: config.BackendIncus}, Incus: config.Incus{Image: "ubuntu-24.04"}}
 	pool := &config.Pool{Name: "ci", Kind: config.KindRunner, CPUs: 2, Memory: 4 * config.GiB, Disk: 30 * config.GiB, Template: "ubuntu-24.04", Egress: config.EgressInternet, Runner: &config.RunnerSpec{Repo: "acme/app"}}
 	if err := drv.CreateBase(t.Context(), "packmule-ci-base", vm.BaseSpec{Config: cfg, Pool: pool}); err != nil {
@@ -516,7 +527,9 @@ func TestWaitReadyDetectsFailedBootUnitWithJournal(t *testing.T) {
 
 func TestCreateBaseDoesNotDeleteExistingOnPostError(t *testing.T) {
 	d, sock := startFakeIncus(t)
-	drv := &Driver{Socket: sock, Owner: "fleet-a", StateDir: t.TempDir()}
+	fakeBin := filepath.Join(t.TempDir(), "incus")
+	_ = os.WriteFile(fakeBin, []byte("#!/bin/sh\nexit 0\n"), 0o755)
+	drv := &Driver{Socket: sock, Owner: "fleet-a", StateDir: t.TempDir(), IncusBin: fakeBin}
 	cfg := &config.Config{Host: config.Host{Backend: config.BackendIncus}, Incus: config.Incus{Image: "ubuntu-24.04"}}
 	pool := &config.Pool{Name: "ci", Kind: config.KindRunner, CPUs: 2, Memory: 4 * config.GiB, Disk: 30 * config.GiB, Template: "local:myimg", Egress: config.EgressInternet, Runner: &config.RunnerSpec{Repo: "acme/app"}}
 	if err := drv.CreateBase(t.Context(), "packmule-ci-base", vm.BaseSpec{Config: cfg, Pool: pool}); err != nil {
@@ -531,5 +544,42 @@ func TestCreateBaseDoesNotDeleteExistingOnPostError(t *testing.T) {
 	d.mu.Unlock()
 	if !stillExists {
 		t.Fatal("sync POST error must not delete an existing VM created concurrently")
+	}
+}
+
+func TestWaitReadyWaitsForAgentBeforeFailedOrExecChecks(t *testing.T) {
+	origPoll := readyPollInterval
+	readyPollInterval = 5 * time.Millisecond
+	t.Cleanup(func() { readyPollInterval = origPoll })
+
+	d, sock := startFakeIncus(t)
+	execLog := filepath.Join(t.TempDir(), "exec.log")
+	bin := filepath.Join(t.TempDir(), "incus")
+	_ = os.WriteFile(bin, []byte("#!/bin/sh\nprintf '%s\\n' \"$*\" >> \""+execLog+"\"\nexit 0\n"), 0o755)
+	drv := &Driver{Socket: sock, Owner: "fleet-a", StateDir: t.TempDir(), IncusBin: bin}
+	cfg := &config.Config{Host: config.Host{Backend: config.BackendIncus}, Incus: config.Incus{Image: "ubuntu-24.04"}}
+	pool := &config.Pool{Name: "ci", Kind: config.KindRunner, CPUs: 2, Memory: 4 * config.GiB, Disk: 30 * config.GiB, Template: "ubuntu-24.04", Egress: config.EgressInternet, Runner: &config.RunnerSpec{Repo: "acme/app"}}
+	if err := drv.CreateBase(t.Context(), "packmule-ci-base", vm.BaseSpec{Config: cfg, Pool: pool}); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate 5 polls where incus-agent is not running yet (HTTP 500), then becomes ready.
+	d.mu.Lock()
+	d.agentDownPolls["packmule-ci-base"] = 5
+	d.mu.Unlock()
+	if err := drv.Start(t.Context(), "packmule-ci-base"); err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+	d.mu.Lock()
+	queries := append([]string(nil), d.fileQueries...)
+	d.mu.Unlock()
+	for _, q := range queries {
+		if q == "/run/packmule/failed" {
+			t.Fatalf("waitReady must not query /run/packmule/failed before agent replies 404, got queries=%v", queries)
+		}
+	}
+	execOut, _ := os.ReadFile(execLog)
+	lines := strings.Split(strings.TrimSpace(string(execOut)), "\n")
+	if len(lines) != 1 || !strings.HasSuffix(lines[0], "-- true") {
+		t.Fatalf("expected only the single readiness `true` exec after /ready, got:\n%s", execOut)
 	}
 }

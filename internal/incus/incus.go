@@ -48,7 +48,7 @@ const (
 
 var (
 	errEmptyOwner     = errors.New("incus driver requires a non-empty fleet owner")
-	readyPollInterval = 500 * time.Millisecond
+	readyPollInterval = time.Second
 	poweroffWait      = 30 * time.Second
 	imagePullMu       sync.Mutex
 )
@@ -890,23 +890,24 @@ func (d *Driver) Start(ctx context.Context, name string) error {
 	return d.waitReady(ctx, name)
 }
 
-func (d *Driver) readGuestFile(ctx context.Context, name, guestPath string) (string, bool) {
+func (d *Driver) checkGuestFile(ctx context.Context, name, guestPath string) (int, string, error) {
 	resp, err := d.rawReq(ctx, http.MethodGet, instPath(name)+"/files?path="+url.QueryEscape(guestPath), true, nil, "")
 	if err != nil {
-		return "", false
+		return 0, "", err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return "", false
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
+		return resp.StatusCode, "", nil
 	}
 	b, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
-	return strings.TrimSpace(string(b)), true
+	return resp.StatusCode, strings.TrimSpace(string(b)), nil
 }
 
 func (d *Driver) bootFailureDetail(ctx context.Context, name, failedText string) string {
-	pctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	pctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	out, _ := d.Shell(pctx, name, nil, "sh", "-c", "journalctl -u packmule-boot.service -n 25 --no-pager 2>/dev/null || true")
+	out, _ := d.runExec(pctx, name, nil, []string{"sh", "-c", "journalctl -u packmule-boot.service -n 25 --no-pager 2>/dev/null || true"})
 	journal := strings.TrimSpace(string(out))
 	detail := strings.TrimSpace(failedText)
 	if detail != "" && journal != "" {
@@ -922,12 +923,12 @@ func (d *Driver) bootFailureDetail(ctx context.Context, name, failedText string)
 }
 
 func (d *Driver) waitReady(ctx context.Context, name string) error {
-	ticker := time.NewTicker(readyPollInterval)
-	defer ticker.Stop()
-	stoppedCount, restarts, polls := 0, 0, 0
+	stoppedCount, restarts, agentPolls := 0, 0, 0
+	agentReplied := false
 	for {
 		if st, err := d.getState(ctx, name); err == nil {
 			if st.StatusCode != statusRunning {
+				agentReplied = false
 				if stoppedCount++; stoppedCount >= bootStoppedThreshold {
 					if restarts < bootRestartRetries {
 						restarts, stoppedCount = restarts+1, 0
@@ -944,40 +945,56 @@ func (d *Driver) waitReady(ctx context.Context, name string) error {
 			}
 		}
 		if stoppedCount == 0 {
-			polls++
-			pctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-			_, ok := d.readGuestFile(pctx, name, "/run/packmule/ready")
-			if ok {
-				cancel()
-				return nil
-			}
-			if detail, failed := d.readGuestFile(pctx, name, "/run/packmule/failed"); failed {
-				cancel()
-				return fmt.Errorf("starting Incus VM %s failed: %s", name, d.bootFailureDetail(ctx, name, detail))
-			}
-			// Periodically check systemd unit state so an OOM-killed or SIGKILLed
-			// packmule-boot.service fails fast with its journal tail instead of
-			// waiting for start_timeout.
-			if polls%4 == 0 {
-				out, serr := d.Shell(pctx, name, nil, "sh", "-c",
-					`if systemctl is-failed --quiet packmule-boot.service 2>/dev/null; then echo FAILED; cat /run/packmule/failed 2>/dev/null || true; journalctl -u packmule-boot.service -n 25 --no-pager 2>/dev/null || true; fi`)
+			// At most one in-flight agent request at a time, spaced by at least
+			// readyPollInterval. Do not query /failed or invoke incus exec until
+			// the VM agent has replied at least once (200 or 404).
+			pctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			code, _, ferr := d.checkGuestFile(pctx, name, "/run/packmule/ready")
+			cancel()
+			if ferr == nil && code == http.StatusOK {
+				agentReplied = true
+				ectx, ecancel := context.WithTimeout(ctx, 10*time.Second)
+				_, serr := d.runExec(ectx, name, nil, []string{"true"})
+				ecancel()
 				if serr == nil {
-					if rest, isFailed := strings.CutPrefix(strings.TrimSpace(string(out)), "FAILED"); isFailed {
-						cancel()
-						detail := strings.TrimSpace(rest)
-						if detail == "" {
-							detail = "provisioning failed"
+					return nil
+				}
+			} else if ferr == nil && code == http.StatusNotFound {
+				agentReplied = true
+				agentPolls++
+				fctx, fcancel := context.WithTimeout(ctx, 10*time.Second)
+				fcode, detail, fperr := d.checkGuestFile(fctx, name, "/run/packmule/failed")
+				fcancel()
+				if fperr == nil && fcode == http.StatusOK {
+					return fmt.Errorf("starting Incus VM %s failed: %s", name, d.bootFailureDetail(ctx, name, detail))
+				}
+				// Periodically check systemd unit state after the agent is up so an
+				// OOM-killed or SIGKILLed packmule-boot.service fails fast with its
+				// journal tail instead of waiting for start_timeout.
+				if agentPolls%4 == 0 {
+					sctx, scancel := context.WithTimeout(ctx, 10*time.Second)
+					out, serr := d.runExec(sctx, name, nil, []string{"sh", "-c",
+						`if systemctl is-failed --quiet packmule-boot.service 2>/dev/null; then echo FAILED; cat /run/packmule/failed 2>/dev/null || true; journalctl -u packmule-boot.service -n 25 --no-pager 2>/dev/null || true; fi`})
+					scancel()
+					if serr == nil {
+						if rest, isFailed := strings.CutPrefix(strings.TrimSpace(string(out)), "FAILED"); isFailed {
+							detail := strings.TrimSpace(rest)
+							if detail == "" {
+								detail = "provisioning failed"
+							}
+							return fmt.Errorf("starting Incus VM %s failed: %s", name, detail)
 						}
-						return fmt.Errorf("starting Incus VM %s failed: %s", name, detail)
 					}
 				}
 			}
-			cancel()
+			_ = agentReplied
 		}
+		timer := time.NewTimer(readyPollInterval)
 		select {
 		case <-ctx.Done():
+			timer.Stop()
 			return fmt.Errorf("waiting for Incus VM %s readiness failed: %w", name, ctx.Err())
-		case <-ticker.C:
+		case <-timer.C:
 		}
 	}
 }
@@ -998,7 +1015,7 @@ func (d *Driver) stopVM(ctx context.Context, name string, force bool) error {
 	}
 	if !force {
 		fmt.Fprintf(d.logw(), "incus: stopping VM %s\n", name)
-		poCtx, cancelPO := context.WithTimeout(ctx, 5*time.Second)
+		poCtx, cancelPO := context.WithTimeout(ctx, 15*time.Second)
 		_, poErr := d.Shell(poCtx, name, nil, "systemctl", "poweroff", "--no-block")
 		cancelPO()
 		if poErr == nil {
