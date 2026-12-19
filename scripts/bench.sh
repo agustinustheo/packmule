@@ -41,6 +41,10 @@ packmule=$(cd "$(dirname "$packmule")" && pwd)/$(basename "$packmule")
 repo=$(cd "$repo" && pwd)
 [[ -x $packmule ]] || { echo "bench: $packmule is not executable" >&2; exit 2; }
 commit=$(git -C "$repo" rev-parse "${commit:-HEAD}")
+if [[ $(git -C "$repo" rev-parse --is-shallow-repository) == true ]]; then
+  echo "bench: $repo is a shallow clone; packmule run cannot push from it. Run git -C $repo fetch --unshallow" >&2
+  exit 2
+fi
 version=$("$packmule" version)
 host=$(hostname -s)
 case $(uname -s) in
