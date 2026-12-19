@@ -8,6 +8,8 @@ User-visible changes in each packmule release, newest first.
 
 ## Unreleased (main)
 
+## v0.9.1
+
 - **A stopped warm-up ends in the VM too.** On Lima, the end of `limactl shell` does not end the command in the VM. So a warm-up that the host stopped, as when the owner came back, still ran to its end in the VM. The host now runs `slot-warm-stop`, which ends the processes of the slot user but never a runner, and holds the slot until it has run.
 
 ## v0.9.0
