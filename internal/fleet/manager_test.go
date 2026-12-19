@@ -760,7 +760,13 @@ func TestManagerReplacesOutdatedVM(t *testing.T) {
 	pass(t, m)
 	m.WaitIdle()
 	joined := strings.Join(fl.calls, "|")
-	if !strings.Contains(joined, "delete packmule-ci-base|create packmule-ci-base") || strings.Contains(joined, "delete packmule-ci-1") {
+	var baseCalls []string
+	for _, c := range fl.calls {
+		if strings.Contains(c, "packmule-ci-base") {
+			baseCalls = append(baseCalls, c)
+		}
+	}
+	if strings.Join(baseCalls, "|") != "delete packmule-ci-base|create packmule-ci-base|start packmule-ci-base|stop packmule-ci-base" || strings.Contains(joined, "delete packmule-ci-1") {
 		t.Fatalf("want the base rebuilt while packmule-ci-1 stays: %v\nlog:\n%s", fl.calls, logs)
 	}
 	fl.calls = nil
