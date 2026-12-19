@@ -541,6 +541,21 @@ cmd_slot_warm() {
   printf 'warmed\n'
 }
 
+# slot-warm-stop ends the warm script of slot $1 when the host stops the
+# warm-up: the processes of the slot user end, and slot-warm then cleans the
+# slot and stamps nothing. It never ends a runner.
+cmd_slot_warm_stop() {
+  local slot=${1:-} user
+  valid_slot "$slot"
+  user=runner$slot
+  id "$user" >/dev/null 2>&1 || return 0
+  if has_proc "$user" 'Runner.Listener' || has_proc "$user" 'Runner.Worker'; then
+    die "the runner of slot $slot runs; its processes stay"
+  fi
+  pkill -KILL -u "$user" 2>/dev/null || true
+  printf 'stopped\n'
+}
+
 cmd_slot_start() {
   local slot=${1:-} runner_id=${2:-0} user home jit
   valid_slot "$slot"
@@ -773,10 +788,11 @@ case ${1:-} in
   slot-clean) shift; cmd_slot_clean "$@" ;;
   slot-seed) shift; cmd_slot_seed "$@" ;;
   slot-warm) shift; cmd_slot_warm "$@" ;;
+  slot-warm-stop) shift; cmd_slot_warm_stop "$@" ;;
   slot-log) shift; cmd_slot_log "$@" ;;
   runner-update) shift; cmd_runner_update "$@" ;;
   drop-caches) shift; cmd_drop_caches "$@" ;;
   configure) shift; cmd_configure "$@" ;;
   version) printf '%s\n' '@VERSION@' ;;
-  *) die "usage: packmule-guest status|slot-start|slot-stop|slot-clean|slot-seed|slot-warm|slot-log|runner-update|drop-caches|configure|version" ;;
+  *) die "usage: packmule-guest status|slot-start|slot-stop|slot-clean|slot-seed|slot-warm|slot-warm-stop|slot-log|runner-update|drop-caches|configure|version" ;;
 esac

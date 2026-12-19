@@ -715,3 +715,57 @@ echo warmed-by-script
 		t.Fatalf("slot-warm with a bad key: %v %s", err, out)
 	}
 }
+
+// slot-warm-stop ends the processes of the slot user, but never a runner.
+func TestSlotWarmStop(t *testing.T) {
+	dir := t.TempDir()
+	for _, d := range []string{"etc", "lib", "dist", "home"} {
+		os.MkdirAll(filepath.Join(dir, d), 0o755)
+	}
+	os.WriteFile(filepath.Join(dir, "etc", "kind"), []byte("runner\n"), 0o600)
+	os.WriteFile(filepath.Join(dir, "etc", "slots"), []byte("2\n"), 0o600)
+	s := GuestScript()
+	for old, dst := range map[string]string{"etc=/etc/packmule": "etc", "lib=/var/lib/packmule": "lib", "dist=/opt/actions-runner-dist": "dist", "homes=/home": "home"} {
+		s = strings.ReplaceAll(s, old, strings.SplitN(old, "=", 2)[0]+"="+filepath.Join(dir, dst))
+	}
+	script := filepath.Join(dir, "packmule-guest")
+	os.WriteFile(script, []byte(s), 0o700)
+	killed := filepath.Join(dir, "killed")
+	run := func(runner bool, cmd string) (string, error) {
+		t.Helper()
+		proc := "return 1"
+		if runner {
+			proc = "[[ $2 == Runner.Listener ]]"
+		}
+		c := exec.Command("bash", "-c", `killed_file=$2
+eval "$(sed '/^case \${1:-} in/,$d' "$1")"
+id() { [[ $1 == runner1 || $1 == runner2 ]]; }
+has_proc() { `+proc+`; }
+pkill() { printf '%s\n' "$*" >> "$killed_file"; }
+`+cmd, "_", script, killed)
+		out, err := c.CombinedOutput()
+		return string(out), err
+	}
+	if out, err := run(false, "cmd_slot_warm_stop 2"); err != nil || !strings.Contains(out, "stopped") {
+		t.Fatalf("slot-warm-stop: %v\n%s", err, out)
+	}
+	if b, _ := os.ReadFile(killed); string(b) != "-KILL -u runner2\n" {
+		t.Fatalf("want the processes of runner2 ended, got %q", b)
+	}
+	os.Remove(killed)
+	if out, err := run(true, "cmd_slot_warm_stop 1"); err == nil || !strings.Contains(out, "runner of slot 1 runs") {
+		t.Fatalf("slot-warm-stop must refuse a slot with a runner: %v\n%s", err, out)
+	}
+	if _, err := os.Stat(killed); err == nil {
+		t.Fatal("slot-warm-stop ended the processes of a runner")
+	}
+	if out, err := run(false, "cmd_slot_warm_stop 9"); err != nil {
+		t.Fatalf("a slot without a user has nothing to stop: %v\n%s", err, out)
+	}
+	if _, err := os.Stat(killed); err == nil {
+		t.Fatal("slot-warm-stop ended processes for a slot without a user")
+	}
+	if out, err := run(false, "cmd_slot_warm_stop x"); err == nil || !strings.Contains(out, "not a number") {
+		t.Fatalf("slot-warm-stop with a bad slot: %v\n%s", err, out)
+	}
+}
