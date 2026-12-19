@@ -1301,3 +1301,39 @@ func TestRunSyncRepoCleansAllDirtyStates(t *testing.T) {
 		t.Fatalf("index.lock: want exit %d and nothing run, got %d %v %q", codeCheckout, code, err, out)
 	}
 }
+
+func TestClosePoolMuxExitsMatchingSocketsOnly(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	keyA := "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIA pool-a"
+	keyB := "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIB pool-b"
+	sockA := filepath.Join(dir, muxKeyPrefix(keyA)+"-111111111111.s")
+	sockB := filepath.Join(dir, muxKeyPrefix(keyB)+"-222222222222.s")
+	write(t, sockA, "")
+	write(t, sockB, "")
+
+	logPath := filepath.Join(t.TempDir(), "ssh.log")
+	fakeSSHBin := filepath.Join(t.TempDir(), "ssh")
+	write(t, fakeSSHBin, "#!/bin/sh\nprintf '%s\\n' \"$*\" >> "+logPath+"\n")
+	if err := os.Chmod(fakeSSHBin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	closePoolMuxIn(fakeSSHBin, dir, keyA+"\n")
+
+	if _, err := os.Stat(sockA); !os.IsNotExist(err) {
+		t.Fatalf("matching mux socket %s should be removed, err=%v", sockA, err)
+	}
+	if _, err := os.Stat(sockB); err != nil {
+		t.Fatalf("other pool's mux socket %s should stay intact: %v", sockB, err)
+	}
+	logged, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatalf("expected ssh -O exit invocation: %v", err)
+	}
+	if !strings.Contains(string(logged), "ControlPath="+sockA) || !strings.Contains(string(logged), "-O exit") {
+		t.Fatalf("unexpected ssh exit args: %q", string(logged))
+	}
+}
