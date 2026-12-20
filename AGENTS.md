@@ -8,7 +8,7 @@ boxes for `packmule run`, and an optional coordinator. Read `README.md` and
 
 ```sh
 make test    # go test ./...
-make lint    # go vet, shellcheck of scripts/smoke.sh and the guest scripts, Vale
+make lint    # go vet, shellcheck of scripts/smoke.sh, scripts/bench.sh and the guest scripts, Vale
 make build   # bin/packmule
 ```
 

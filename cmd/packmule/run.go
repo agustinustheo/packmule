@@ -10,8 +10,10 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/agustinustheo/packmule/internal/config"
+	"github.com/agustinustheo/packmule/internal/fleet"
 	"github.com/agustinustheo/packmule/internal/remoterun"
 	"github.com/agustinustheo/packmule/internal/state"
 	"github.com/agustinustheo/packmule/internal/vm"
@@ -19,10 +21,7 @@ import (
 )
 
 func execPassthrough(ctx context.Context, name string, args []string) (int, error) {
-	return passthrough(exec.CommandContext(ctx, name, args...))
-}
-
-func passthrough(c *exec.Cmd) (int, error) {
+	c := exec.CommandContext(ctx, name, args...)
 	c.Stdin, c.Stdout, c.Stderr = os.Stdin, os.Stdout, os.Stderr
 	err := c.Run()
 	var ee *exec.ExitError
@@ -35,7 +34,6 @@ func passthrough(c *exec.Cmd) (int, error) {
 	return 0, nil
 }
 
-// localTargets returns the running build boxes of this host.
 func localTargets(ctx context.Context, cfg *config.Config, st *state.Store) ([]remoterun.Target, error) {
 	var pools []*config.Pool
 	for i := range cfg.Pools {
@@ -49,6 +47,19 @@ func localTargets(ctx context.Context, cfg *config.Config, st *state.Store) ([]r
 	key, err := st.ClientKey()
 	if err != nil {
 		return nil, err
+	}
+	if st.AgentRunning() {
+		maxAge := max(2*cfg.Host.Interval.D(), 20*time.Second)
+		if cached, ok := fleet.ReadCachedLocalTargets(st.Dir, maxAge, cfg.Path, st.Path("overrides.json")); ok {
+			out := make([]remoterun.Target, 0, len(cached))
+			for _, t := range cached {
+				out = append(out, remoterun.Target{
+					Name: t.Name, Host: t.Address, Port: t.Port,
+					User: "builder", Key: key, HostKey: t.HostKey,
+				})
+			}
+			return out, nil
+		}
 	}
 	insts, err := vmDriverFor(cfg, io.Discard).List(ctx)
 	if err != nil {
@@ -66,8 +77,7 @@ func localTargets(ctx context.Context, cfg *config.Config, st *state.Store) ([]r
 		if err != nil {
 			return nil, err
 		}
-		host := p.Buildbox.Listen
-		listenIP := net.ParseIP(host)
+		host, listenIP := p.Buildbox.Listen, net.ParseIP(p.Buildbox.Listen)
 		if host == "0.0.0.0" || host == "::" {
 			host = "127.0.0.1"
 		}
@@ -77,33 +87,23 @@ func localTargets(ctx context.Context, cfg *config.Config, st *state.Store) ([]r
 			if !ok {
 				continue
 			}
-			targetHost := host
-			targetPort := vmspec.BuilderPort(p, n)
+			targetHost, targetPort := host, vmspec.BuilderPort(p, n)
 			if listenIP != nil && listenIP.IsLoopback() {
 				if in.Address != "" {
-					targetHost = in.Address
-					targetPort = vmspec.BuilderGuestPort
+					targetHost, targetPort = in.Address, vmspec.BuilderGuestPort
 				} else if cfg.IsIncus() {
-					// On Incus, nothing listens on 127.0.0.1:port; skip until
-					// the VM reports its bridge IP.
 					continue
 				}
 			}
 			out = append(out, remoterun.Target{
-				Name:    name,
-				Host:    targetHost,
-				Port:    targetPort,
-				User:    "builder",
-				Key:     key,
-				HostKey: pub,
+				Name: name, Host: targetHost, Port: targetPort,
+				User: "builder", Key: key, HostKey: pub,
 			})
 		}
 	}
 	return out, nil
 }
 
-// shortHostName strips the default "packmule-" prefix when a host name has a
-// non-empty remainder, so "packmule-mbp-max" also answers to "mbp-max".
 func shortHostName(name string) string {
 	if rest, ok := strings.CutPrefix(name, vmspec.Prefix); ok && rest != "" {
 		return rest
@@ -111,16 +111,11 @@ func shortHostName(name string) string {
 	return name
 }
 
-// osShortHostName returns the lowercased unqualified machine hostname (before
-// the first dot), matching config.DefaultHostName normalization.
 func osShortHostName(osHost string) string {
 	short, _, _ := strings.Cut(strings.TrimSpace(osHost), ".")
 	return strings.ToLower(short)
 }
 
-// pickTargets keeps the targets with this name, or on the host with this name.
-// hosts[i] is the host name of targets[i]; both the full host name and its
-// short name (without a leading "packmule-") match, as does "<host>-<box>".
 func pickTargets(targets []remoterun.Target, hosts []string, name string) []remoterun.Target {
 	return pickTargetsWithAliases(targets, hosts, nil, name)
 }
@@ -131,18 +126,15 @@ func pickTargetsWithAliases(targets []remoterun.Target, hosts []string, extraAli
 	}
 	var only []remoterun.Target
 	for i, t := range targets {
-		if targetMatches(t, hosts[i], aliasAt(extraAliases, i), name) {
+		var extra []string
+		if i < len(extraAliases) {
+			extra = extraAliases[i]
+		}
+		if targetMatches(t, hosts[i], extra, name) {
 			only = append(only, t)
 		}
 	}
 	return only
-}
-
-func aliasAt(extra [][]string, i int) []string {
-	if i < len(extra) {
-		return extra[i]
-	}
-	return nil
 }
 
 func targetMatches(t remoterun.Target, host string, extra []string, name string) bool {
@@ -194,66 +186,84 @@ func (a *app) cmdRun(ctx context.Context, args []string) (int, error) {
 		if sz > 0 && sz < 64*config.MiB {
 			return 2, fmt.Errorf("--memory must be 0 (unlimited) or at least 64MiB")
 		}
-		memLimit = int64(sz)
-		memSet = true
+		memLimit, memSet = int64(sz), true
 	}
 	cfg, st, err := a.loadWithState()
 	if err != nil {
 		return 1, err
 	}
-	var targets []remoterun.Target
-	// hosts holds the host name of each target, which --target also accepts.
-	var hosts []string
-	var extraAliases [][]string
-	localCount := 0
-	if *cfg.Remote.Local {
-		local, err := localTargets(ctx, cfg, st)
-		if err != nil {
-			return 1, err
-		}
-		targets = append(targets, local...)
-		localCount = len(local)
-		for range local {
-			hosts = append(hosts, cfg.Host.Name)
-			extraAliases = append(extraAliases, nil)
-		}
-	}
+
+	var remoteTargets []remoterun.Target
+	var remoteHosts []string
 	remoteClaimed := map[string]bool{}
 	for _, t := range cfg.Remote.Targets {
 		if t.Key == "" {
-			t.Key, err = st.ClientKey()
-			if err != nil {
+			if t.Key, err = st.ClientKey(); err != nil {
 				return 1, err
 			}
 		}
 		host, portStr, _ := net.SplitHostPort(t.Address)
 		port, _ := strconv.Atoi(portStr)
-		targets = append(targets, remoterun.Target{
+		remoteTargets = append(remoteTargets, remoterun.Target{
 			Name: t.Name, Host: host, Port: port, User: t.User,
 			Key: config.ExpandHome(t.Key), HostKey: t.HostKey,
 		})
-		hosts = append(hosts, t.Host)
-		extraAliases = append(extraAliases, nil)
+		remoteHosts = append(remoteHosts, t.Host)
 		remoteClaimed[strings.ToLower(t.Name)] = true
 		if t.Host != "" {
 			remoteClaimed[strings.ToLower(t.Host)] = true
 			remoteClaimed[strings.ToLower(shortHostName(t.Host))] = true
 		}
 	}
-	if localCount > 0 {
-		if osHost, err := os.Hostname(); err == nil {
-			rawShort, _, _ := strings.Cut(strings.TrimSpace(osHost), ".")
-			lowerShort := osShortHostName(osHost)
-			if lowerShort != "" && !remoteClaimed[lowerShort] {
-				for i := 0; i < localCount; i++ {
-					extraAliases[i] = append(extraAliases[i], lowerShort)
-					if rawShort != "" && rawShort != lowerShort {
-						extraAliases[i] = append(extraAliases[i], rawShort)
-					}
-				}
+
+	// Skip listing local VMs when --target unambiguously selects remote target(s).
+	var localAliases []string
+	if osHost, err := os.Hostname(); err == nil {
+		rawShort, _, _ := strings.Cut(strings.TrimSpace(osHost), ".")
+		lowerShort := osShortHostName(osHost)
+		if lowerShort != "" && !remoteClaimed[lowerShort] {
+			localAliases = append(localAliases, lowerShort)
+			if rawShort != "" && rawShort != lowerShort {
+				localAliases = append(localAliases, rawShort)
 			}
 		}
 	}
+	needLocal := *cfg.Remote.Local
+	if needLocal && *target != "" {
+		if len(pickTargets(remoteTargets, remoteHosts, *target)) > 0 {
+			mayBeLocal := *target == cfg.Host.Name || *target == shortHostName(cfg.Host.Name) ||
+				strings.HasPrefix(*target, vmspec.Prefix) ||
+				strings.HasPrefix(*target, cfg.Host.Name+"-") ||
+				strings.HasPrefix(*target, shortHostName(cfg.Host.Name)+"-")
+			for _, al := range localAliases {
+				if *target == al || strings.HasPrefix(*target, al+"-") {
+					mayBeLocal = true
+				}
+			}
+			needLocal = mayBeLocal
+		}
+	}
+
+	var targets []remoterun.Target
+	var hosts []string
+	var extraAliases [][]string
+	if needLocal {
+		local, err := localTargets(ctx, cfg, st)
+		if err != nil {
+			return 1, err
+		}
+		targets = append(targets, local...)
+		for range local {
+			hosts = append(hosts, cfg.Host.Name)
+			extraAliases = append(extraAliases, localAliases)
+		}
+	}
+	targets = append(targets, remoteTargets...)
+	hosts = append(hosts, remoteHosts...)
+	for range remoteTargets {
+		extraAliases = append(extraAliases, nil)
+	}
+
 	if *target != "" {
 		only := pickTargetsWithAliases(targets, hosts, extraAliases, *target)
 		if len(only) == 0 {
@@ -278,23 +288,14 @@ func (a *app) cmdRun(ctx context.Context, args []string) (int, error) {
 	}
 	dir, _ := os.Getwd()
 	return remoterun.Run(ctx, remoterun.Options{
-		Targets:        targets,
-		Fallback:       fb,
-		Timeout:        to,
-		ClientID:       clientID,
-		Command:        command,
-		Dir:            dir,
-		Stdout:         a.stdout,
-		Stderr:         a.stderr,
-		Staged:         *staged,
-		KeepLocal:      cfg.Remote.KeepLocal,
-		NoSetup:        *noSetup,
-		MemoryLimit:    memLimit,
-		MemoryLimitSet: memSet,
+		Targets: targets, Fallback: fb, Timeout: to, ClientID: clientID,
+		Command: command, Dir: dir, Stdout: a.stdout, Stderr: a.stderr,
+		Staged: *staged, KeepLocal: cfg.Remote.KeepLocal, NoSetup: *noSetup,
+		MemoryLimit: memLimit, MemoryLimitSet: memSet,
 	})
 }
 
-func (a *app) cmdTargets(ctx context.Context, args []string) (int, error) {
+func (a *app) cmdTargets(_ context.Context, args []string) (int, error) {
 	fs := newFlags("targets", "targets [--address HOST]")
 	address := fs.String("address", "", "address other machines use to reach this host; defaults to buildbox.listen")
 	if ok, code := parseFlags(fs, args); !ok {
@@ -305,9 +306,7 @@ func (a *app) cmdTargets(ctx context.Context, args []string) (int, error) {
 		return 1, err
 	}
 	found := false
-	fmt.Fprintf(a.stdout, "# Build boxes of %s. Add these to remote.targets on the other machine,\n", cfg.Host.Name)
-	fmt.Fprintf(a.stdout, "# and add that machine's `packmule key` to buildbox.authorized_keys here.\n")
-	fmt.Fprintln(a.stdout, "remote:\n  targets:")
+	fmt.Fprintf(a.stdout, "# Build boxes of %s. Add these to remote.targets on the other machine,\n# and add that machine's `packmule key` to buildbox.authorized_keys here.\nremote:\n  targets:\n", cfg.Host.Name)
 	for i := range cfg.Pools {
 		p := &cfg.Pools[i]
 		if p.Kind != config.KindBuildbox {

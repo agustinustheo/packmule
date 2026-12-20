@@ -121,7 +121,7 @@ func ProvisionScript(p *config.Pool) (string, error) {
 }
 
 const readinessScript = `#!/bin/bash
-for _ in $(seq 1 1200); do
+for _ in $(seq 1 3600); do
   if [ -f /run/packmule/failed ]; then
     cat /run/packmule/failed >&2
     exit 1
@@ -129,7 +129,7 @@ for _ in $(seq 1 1200); do
   if [ -f /run/packmule/ready ]; then
     exit 0
   fi
-  sleep 3
+  sleep 1
 done
 echo "packmule provisioning did not finish within an hour" >&2
 exit 1

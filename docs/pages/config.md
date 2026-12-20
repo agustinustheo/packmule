@@ -12,6 +12,7 @@ Default path: `~/.config/packmule/packmule.yaml` (`$PACKMULE_CONFIG` or `--confi
 | --- | --- | --- |
 | `name` | short hostname | Runner name prefix; must be unique per repo. |
 | `backend` | `lima` (`init` sets `incus` on Linux) | VM backend: `incus` (recommended on Linux) or `lima` (macOS, or secondary on Linux). |
+| `preference` | `0` | Coordinator host priority; higher wins before warm slots. Set a negative value on slower overflow hosts. |
 | `reserve_memory` | `2GiB` | Min free memory after starting another VM (and default job floor). |
 | `min_available_memory` | `reserve_memory` | Min available host memory to admit any new runner or build-box job. |
 | `max_memory_psi` | `10` | Linux only: max memory PSI `some avg10` (%) to admit new jobs. |

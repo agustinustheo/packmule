@@ -3,8 +3,11 @@ package fleet
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
+	"io"
 	"log"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -900,5 +903,93 @@ pools:
 	m.WaitIdle()
 	if fl.vms["packmule-build-1"].paused {
 		t.Fatal("build box with slots_when_active must unpause when memory recovers")
+	}
+}
+
+func TestHostPreferenceFeatureGating(t *testing.T) {
+	var (
+		mu       sync.Mutex
+		sawPref  []*int
+		features = []string{coordinator.FeatureHostPreference}
+		reject   bool
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var raw map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&raw); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		mu.Lock()
+		if reject {
+			if _, has := raw["preference"]; has {
+				mu.Unlock()
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"error":"unknown field preference"}`))
+				return
+			}
+		}
+		var pv *int
+		if v, ok := raw["preference"].(float64); ok {
+			i := int(v)
+			pv = &i
+		}
+		sawPref = append(sawPref, pv)
+		feats := append([]string(nil), features...)
+		mu.Unlock()
+		_ = json.NewEncoder(w).Encode(coordinator.HeartbeatResponse{Features: feats})
+	}))
+	defer srv.Close()
+
+	cfg, err := config.Parse([]byte(`
+host:
+  name: mini
+  preference: -10
+coordinator:
+  url: ` + srv.URL + `
+pools:
+  - name: ci
+    kind: runner
+    vms: {min: 0, max: 1}
+    runner:
+      repo: acme/app
+      labels: [packmule]
+      coordinated: true
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := state.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := &Manager{
+		Cfg:         cfg,
+		VM:          newFakeLima(),
+		GH:          &fakeGitHub{},
+		Coordinator: &coordinator.Client{BaseURL: srv.URL, Token: func(context.Context) (string, error) { return "tok", nil }},
+		Store:       st,
+		Sampler:     fixedLoad{hostload.Load{MemAvailable: int64(8 * config.GiB)}},
+		Log:         log.New(io.Discard, "", 0),
+		Wait:        true,
+	}
+	// First pass: preference omitted before feature discovery.
+	if _, err := m.Pass(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	// Second pass: coordinator advertised host_preference, so -10 is sent.
+	if _, err := m.Pass(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	// Coordinator downgrades and rejects unknown field -> agent retries without preference.
+	mu.Lock()
+	reject, features = true, nil
+	mu.Unlock()
+	if _, err := m.Pass(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(sawPref) != 3 || sawPref[0] != nil || sawPref[1] == nil || *sawPref[1] != -10 || sawPref[2] != nil {
+		t.Fatalf("sawPref = %+v; want [nil, -10, nil]", sawPref)
 	}
 }

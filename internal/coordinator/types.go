@@ -1,16 +1,12 @@
 // Package coordinator implements the opt-in HTTP coordinator for routed Packmule
-// runner pools, providing authenticated agent heartbeats, accurate multi-host
-// slot capacity accounting, and atomic idempotent runner reservations.
+// runner pools.
 package coordinator
 
 import "time"
 
-// ReservationLabelPrefix is the reserved label namespace for per-reservation
-// JIT runner labels. Routers may not request labels with this prefix directly.
-const ReservationLabelPrefix = "packmule-res-"
-
-// Reservation states.
 const (
+	ReservationLabelPrefix = "packmule-res-"
+
 	StatePending      = "pending"
 	StateProvisioning = "provisioning"
 	StateReady        = "ready"
@@ -19,35 +15,32 @@ const (
 	StateExpired      = "expired"
 	StateCancelled    = "cancelled"
 	StateFailed       = "failed"
+
+	UpdateCleaned = "cleaned"
+
+	FeatureWarmCacheSlots = "warm_cache_slots"
+	FeatureLongPoll       = "long_poll"
+	FeatureHostPreference = "host_preference"
 )
 
-// UpdateCleaned is reported by an agent once it has torn down (or confirmed
-// non-existence of) a cancelled or expired reservation's runner.
-const UpdateCleaned = "cleaned"
-
-// HeartbeatRequest is posted by a packmule agent for its coordinated runner pools.
 type HeartbeatRequest struct {
-	Host  string       `json:"host"`
-	Pools []PoolReport `json:"pools"`
+	Host       string       `json:"host"`
+	Preference *int         `json:"preference,omitempty"`
+	Pools      []PoolReport `json:"pools"`
 }
 
-// PoolReport describes one coordinated runner pool's capacity and reservation
-// progress on an agent host.
 type PoolReport struct {
-	Pool          string   `json:"pool"`
-	Scope         string   `json:"scope"`
-	Repos         []string `json:"repos"`
-	Labels        []string `json:"labels"`
-	AcceptingWork bool     `json:"accepting_work"`
-	Reason        string   `json:"reason,omitempty"`
-	MaxVMs        int      `json:"max_vms"`
-	SlotsPerVM    int      `json:"slots_per_vm"`
-	RunningVMs    int      `json:"running_vms"`
-	InFlightVMs   int      `json:"in_flight_vms"`
-	WarmIdleSlots int      `json:"warm_idle_slots"`
-	// WarmCacheSlots counts the warm idle slots whose caches are warm for
-	// the pool's current warm files (runner.warm). nil, from an older agent,
-	// counts all warm idle slots.
+	Pool             string              `json:"pool"`
+	Scope            string              `json:"scope"`
+	Repos            []string            `json:"repos"`
+	Labels           []string            `json:"labels"`
+	AcceptingWork    bool                `json:"accepting_work"`
+	Reason           string              `json:"reason,omitempty"`
+	MaxVMs           int                 `json:"max_vms"`
+	SlotsPerVM       int                 `json:"slots_per_vm"`
+	RunningVMs       int                 `json:"running_vms"`
+	InFlightVMs      int                 `json:"in_flight_vms"`
+	WarmIdleSlots    int                 `json:"warm_idle_slots"`
 	WarmCacheSlots   *int                `json:"warm_cache_slots,omitempty"`
 	BusySlots        int                 `json:"busy_slots"`
 	UnavailableSlots int                 `json:"unavailable_slots"`
@@ -55,7 +48,6 @@ type PoolReport struct {
 	Reservations     []ReservationUpdate `json:"reservations,omitempty"`
 }
 
-// ReservationUpdate reports an agent's observed state for a reservation.
 type ReservationUpdate struct {
 	ID         string `json:"id"`
 	State      string `json:"state"`
@@ -66,24 +58,13 @@ type ReservationUpdate struct {
 	Error      string `json:"error,omitempty"`
 }
 
-// HeartbeatResponse returns the coordinator's active and cleanup-pending
-// reservations assigned to the heartbeating host.
 type HeartbeatResponse struct {
 	ServerTime   time.Time          `json:"server_time"`
 	HostTTLSec   int                `json:"host_ttl_seconds"`
 	Reservations []AgentReservation `json:"reservations"`
-	// Features lists the optional heartbeat fields this coordinator reads.
-	// An agent sends such a field only when the coordinator lists it: the
-	// coordinator rejects a heartbeat with a field it does not know.
-	Features []string `json:"features,omitempty"`
+	Features     []string           `json:"features,omitempty"`
 }
 
-// FeatureWarmCacheSlots says that the coordinator reads
-// PoolReport.WarmCacheSlots.
-const FeatureWarmCacheSlots = "warm_cache_slots"
-
-// AgentReservation is the coordinator's view of one reservation sent to its
-// assigned agent host.
 type AgentReservation struct {
 	ID         string    `json:"id"`
 	Pool       string    `json:"pool"`
@@ -96,12 +77,9 @@ type AgentReservation struct {
 	VM         string    `json:"vm,omitempty"`
 	Slot       int       `json:"slot,omitempty"`
 	ExpiresAt  time.Time `json:"expires_at"`
-	// Cancel is true when the reservation was cancelled or expired and the
-	// agent must tear down any idle runner and report UpdateCleaned.
-	Cancel bool `json:"cancel,omitempty"`
+	Cancel     bool      `json:"cancel,omitempty"`
 }
 
-// ReserveRequest asks the coordinator to atomically reserve one runner slot.
 type ReserveRequest struct {
 	IdempotencyKey string   `json:"idempotency_key"`
 	Repo           string   `json:"repo"`
@@ -110,7 +88,6 @@ type ReserveRequest struct {
 	TTLSeconds     int      `json:"ttl_seconds,omitempty"`
 }
 
-// ReservationResponse describes a reservation returned to a router.
 type ReservationResponse struct {
 	ID             string    `json:"id"`
 	IdempotencyKey string    `json:"idempotency_key"`
@@ -128,28 +105,25 @@ type ReservationResponse struct {
 	ExpiresAt      time.Time `json:"expires_at"`
 }
 
-// ErrorResponse is returned on HTTP 4xx/5xx responses.
 type ErrorResponse struct {
 	Status string `json:"status,omitempty"`
 	Error  string `json:"error"`
 }
 
-// StatusResponse is returned by GET /v1/status (agent auth).
 type StatusResponse struct {
 	ServerTime   time.Time             `json:"server_time"`
 	Hosts        []HostStatus          `json:"hosts"`
 	Reservations []ReservationResponse `json:"reservations"`
 }
 
-// HostStatus summarizes one host known to the coordinator.
 type HostStatus struct {
 	Host          string       `json:"host"`
+	Preference    int          `json:"preference,omitempty"`
 	LastHeartbeat time.Time    `json:"last_heartbeat"`
 	Stale         bool         `json:"stale"`
 	Pools         []PoolStatus `json:"pools"`
 }
 
-// PoolStatus summarizes one pool's live capacity accounting.
 type PoolStatus struct {
 	Pool                 string   `json:"pool"`
 	Scope                string   `json:"scope"`
@@ -165,7 +139,5 @@ type PoolStatus struct {
 	InFlightReservations int      `json:"in_flight_reservations"`
 	AvailableSlots       int      `json:"available_slots"`
 	WarmAvailableSlots   int      `json:"warm_available_slots"`
-	// CacheWarmSlots are the warm available slots whose caches are warm for
-	// the pool's current warm files (runner.warm).
-	CacheWarmSlots int `json:"cache_warm_slots"`
+	CacheWarmSlots       int      `json:"cache_warm_slots"`
 }

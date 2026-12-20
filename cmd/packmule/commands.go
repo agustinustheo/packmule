@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"text/tabwriter"
 	"time"
 
@@ -23,28 +24,28 @@ import (
 	"github.com/agustinustheo/packmule/internal/vmspec"
 )
 
-func (a *app) logger() *log.Logger {
-	return log.New(a.stderr, "", log.LstdFlags)
-}
+func (a *app) logger() *log.Logger { return log.New(a.stderr, "", log.LstdFlags) }
 
-// converge runs passes that wait for their work until nothing is left to do.
-func (a *app) converge(ctx context.Context, cfg *config.Config, st *state.Store, verbose bool) error {
-	limaLog := io.Discard
+func (a *app) converge(ctx context.Context, cfg *config.Config, st *state.Store, verbose bool) (*fleet.Report, error) {
+	vmLog := io.Discard
 	if verbose {
-		limaLog = a.stderr
+		vmLog = a.stderr
 	}
-	m := a.manager(cfg, st, a.logger(), limaLog)
+	m := a.manager(cfg, st, a.logger(), vmLog)
 	m.Wait, m.Foreground = true, true
-	for i := 0; i < 8; i++ {
+	for range 8 {
 		res, err := m.Pass(ctx)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		if ctx.Err() != nil {
-			return ctx.Err()
+			return nil, ctx.Err()
 		}
-		changed := false
+		changed, allEmpty := false, true
 		for _, p := range res.Plans {
+			if !p.Empty() {
+				allEmpty = false
+			}
 			if len(p.Create)+len(p.Start)+len(p.Stop)+len(p.Delete)+len(p.Recycle)+len(p.Pause) > 0 {
 				changed = true
 			}
@@ -53,10 +54,13 @@ func (a *app) converge(ctx context.Context, cfg *config.Config, st *state.Store,
 			if !res.Verdict.Allow {
 				fmt.Fprintf(a.stderr, "packmule: this host takes no new work now (%s). New VMs and runners start when that changes, if the agent runs.\n", res.Verdict.Reason)
 			}
-			return nil
+			if allEmpty {
+				return m.LastReport(ctx)
+			}
+			return m.Status(ctx)
 		}
 	}
-	return nil
+	return m.Status(ctx)
 }
 
 func (a *app) refuseIfAgent(st *state.Store, what string) bool {
@@ -80,10 +84,11 @@ func (a *app) cmdUp(ctx context.Context, args []string) (int, error) {
 	if a.refuseIfAgent(st, "applies the config") {
 		return 0, nil
 	}
-	if err := a.converge(ctx, cfg, st, *verbose); err != nil {
+	rep, err := a.converge(ctx, cfg, st, *verbose)
+	if err != nil {
 		return 1, err
 	}
-	return a.cmdStatus(ctx, nil)
+	return a.printStatus(cfg, st, rep, false)
 }
 
 func (a *app) cmdAgent(ctx context.Context, args []string) (int, error) {
@@ -105,21 +110,28 @@ func (a *app) cmdAgent(ctx context.Context, args []string) (int, error) {
 	}
 	defer lock.Release()
 	logger := a.logger()
-	limaLog := io.Discard
+	vmLog := io.Discard
 	if *verbose {
-		limaLog = a.stderr
+		vmLog = a.stderr
 	}
-	m := a.manager(cfg, st, logger, limaLog)
-	// Only a persistent agent can accept reservations after this pass.
+	m := a.manager(cfg, st, logger, vmLog)
+	sys := &hostload.System{}
+	sys.Start(ctx, max(cfg.Host.Interval.D()/2, 5*time.Second))
+	m.Sampler = sys
 	if cfg.HasCoordinatedPools() {
 		m.Coordinator = coordinatorFor(cfg)
+	}
+	var lastCfgMod time.Time
+	var lastCfgSize int64
+	if info, err := os.Stat(a.configPath); err == nil {
+		lastCfgMod, lastCfgSize = info.ModTime(), info.Size()
 	}
 	logger.Printf("agent started for host %s with %d pools; config %s", cfg.Host.Name, len(cfg.Pools), cfg.Path)
 	for {
 		if _, err := m.Pass(ctx); err != nil && ctx.Err() == nil {
 			logger.Printf("pass failed: %v", err)
 		}
-		if stop := waitNextPass(ctx, m, cfg.Host.Interval.D()); stop {
+		if waitNextPass(ctx, m, cfg.Host.Interval.D()) {
 			logger.Printf("agent stopping; waiting for VM actions in progress")
 			m.DrainCoordinator()
 			m.WaitIdle()
@@ -128,14 +140,18 @@ func (a *app) cmdAgent(ctx context.Context, args []string) (int, error) {
 			cancel()
 			return 0, nil
 		}
-		// Background operations still use this config and Lima driver.
 		if m.Busy() {
 			continue
+		}
+		if info, err := os.Stat(a.configPath); err == nil && info.ModTime().Equal(lastCfgMod) && info.Size() == lastCfgSize {
+			continue
+		} else if err == nil {
+			lastCfgMod, lastCfgSize = info.ModTime(), info.Size()
 		}
 		if fresh, err := config.Load(a.configPath); err != nil {
 			logger.Printf("config not reloaded: %v", err)
 		} else if reflect.DeepEqual(cfg, fresh) {
-			continue // Keep cached credentials across frequent heartbeats.
+			continue
 		} else if fresh.Host.StateDir != cfg.Host.StateDir {
 			logger.Printf("config not reloaded: fleet identity or state directory changed; restart the agent to use it")
 		} else if fresh.Backend() != cfg.Backend() {
@@ -143,9 +159,8 @@ func (a *app) cmdAgent(ctx context.Context, args []string) (int, error) {
 		} else if incusInfraChanged(cfg, fresh) {
 			logger.Printf("config not reloaded: incus socket, project, storage_pool or network changed; restart the agent to use it")
 		} else {
-			cfg = fresh
-			m.Cfg = cfg
-			m.VM = vmDriverFor(cfg, limaLog)
+			cfg, m.Cfg = fresh, fresh
+			m.VM = vmDriverFor(cfg, vmLog)
 			if cfg.HasRunnerPools() && m.GH == nil {
 				m.GH = githubFor(cfg)
 			}
@@ -168,7 +183,9 @@ func incusInfraChanged(old, fresh *config.Config) bool {
 		old.Incus.Network != fresh.Incus.Network
 }
 
-func waitNextPass(ctx context.Context, m *fleet.Manager, interval time.Duration) (stop bool) {
+var memCheckEvery = 2 * time.Second
+
+func waitNextPass(ctx context.Context, m *fleet.Manager, interval time.Duration) bool {
 	if !m.HasCoordinatedPools() {
 		select {
 		case <-ctx.Done():
@@ -186,15 +203,68 @@ func waitNextPass(ctx context.Context, m *fleet.Manager, interval time.Duration)
 		}
 		return false
 	}
+	deadline := time.Now().Add(interval)
+	wakeCh := m.WakeCh()
+	if m.SupportsLongPoll() {
+		memTicker := time.NewTicker(min(interval, memCheckEvery))
+		defer memTicker.Stop()
+		for {
+			rem := time.Until(deadline)
+			if rem <= 0 {
+				return false
+			}
+			t0 := time.Now()
+			lpCtx, cancel := context.WithCancel(ctx)
+			done := make(chan bool, 1)
+			go func(w time.Duration) { done <- m.HeartbeatWait(lpCtx, w) }(min(rem, 20*time.Second))
+			for {
+				select {
+				case <-ctx.Done():
+					cancel()
+					<-done
+					return true
+				case <-wakeCh:
+					cancel()
+					<-done
+					return false
+				case <-memTicker.C:
+					if m.MemoryGateFlipped(ctx) {
+						cancel()
+						<-done
+						return false
+					}
+					if !time.Now().Before(deadline) {
+						cancel()
+						<-done
+						return false
+					}
+				case wake := <-done:
+					cancel()
+					if wake {
+						return false
+					}
+					if gap := min(time.Until(deadline), memCheckEvery-time.Since(t0)); gap > 0 {
+						t := time.NewTimer(gap)
+						select {
+						case <-ctx.Done():
+							t.Stop()
+							return true
+						case <-wakeCh:
+							t.Stop()
+							return false
+						case <-t.C:
+						}
+					}
+					goto nextWait
+				}
+			}
+		nextWait:
+		}
+	}
 	passTimer := time.NewTimer(interval)
 	defer passTimer.Stop()
-	hbInterval := 2 * time.Second
-	if hbInterval > interval {
-		hbInterval = interval
-	}
-	hbTicker := time.NewTicker(hbInterval)
+	hbTicker := time.NewTicker(min(interval, 2*time.Second))
 	defer hbTicker.Stop()
-	wakeCh := m.WakeCh()
 	for {
 		select {
 		case <-ctx.Done():
@@ -221,18 +291,28 @@ func (a *app) cmdStatus(ctx context.Context, args []string) (int, error) {
 	if err != nil {
 		return 1, err
 	}
+	if st.AgentRunning() {
+		maxAge := max(2*cfg.Host.Interval.D(), 20*time.Second)
+		if rep, ok := fleet.ReadCachedStatus(cfg.Host.StateDir, maxAge, cfg.Path, st.Path("overrides.json")); ok {
+			return a.printStatus(cfg, st, rep, *asJSON)
+		}
+	}
 	m := a.manager(cfg, st, log.New(io.Discard, "", 0), io.Discard)
 	rep, err := m.Status(ctx)
 	if err != nil {
 		return 1, err
 	}
-	if *asJSON {
+	return a.printStatus(cfg, st, rep, *asJSON)
+}
+
+func (a *app) printStatus(cfg *config.Config, st *state.Store, rep *fleet.Report, asJSON bool) (int, error) {
+	if asJSON {
 		enc := json.NewEncoder(a.stdout)
 		enc.SetIndent("", "  ")
 		return 0, enc.Encode(rep)
 	}
 	agent := "not running"
-	if m.Store.AgentRunning() {
+	if st.AgentRunning() {
 		agent = "running"
 	}
 	if rep.Verdict.Allow {
@@ -251,7 +331,7 @@ func (a *app) cmdStatus(ctx context.Context, args []string) (int, error) {
 	if mem := rep.Memory; mem != nil {
 		fmt.Fprintln(a.stdout, memoryLine(mem))
 		for _, o := range mem.Other {
-			fmt.Fprintf(a.stdout, "Other VM %s (%s) uses %s: packmule counts it only through the available memory.\n", o.Name, otherKind(o), sizeText(o.RSS))
+			fmt.Fprintf(a.stdout, "Other VM %s (%s) uses %s: packmule counts it only through the available memory.\n", o.Name, otherKind(o), config.HumanBytes(o.RSS))
 		}
 	}
 	if p := rep.DiskPressure; p != nil && p.Some >= 1 {
@@ -262,7 +342,11 @@ func (a *app) cmdStatus(ctx context.Context, args []string) (int, error) {
 	}
 	w := tabwriter.NewWriter(a.stdout, 0, 2, 2, ' ', 0)
 	fmt.Fprintln(w, "POOL\tKIND\tVMS\tSLOTS/VM\tBUSY\tSCALE\tBASE IMAGE")
+	anyVMs := false
 	for _, p := range rep.Pools {
+		if len(p.VMs) > 0 {
+			anyVMs = true
+		}
 		scale := fmt.Sprintf("auto %d-%d", p.Min, p.Max)
 		if p.MinWhenIdle != nil && !p.Pinned {
 			scale += fmt.Sprintf(" (%d-%d when idle)", *p.MinWhenIdle, p.Max)
@@ -281,13 +365,7 @@ func (a *app) cmdStatus(ctx context.Context, args []string) (int, error) {
 			fmt.Fprintf(a.stdout, "Pool %s: %d slots have warm caches, %d are cold. The agent warms idle cold slots one at a time, and jobs take warm slots first.\n", p.Name, p.Warmed, p.Cold)
 		}
 	}
-	any := false
-	for _, p := range rep.Pools {
-		if len(p.VMs) > 0 {
-			any = true
-		}
-	}
-	if any {
+	if anyVMs {
 		fmt.Fprintln(a.stdout)
 		w = tabwriter.NewWriter(a.stdout, 0, 2, 2, ' ', 0)
 		capped, priority := cfg.DiskLimits()
@@ -303,40 +381,36 @@ func (a *app) cmdStatus(ctx context.Context, args []string) (int, error) {
 				if showDisk {
 					disk = vmDisk(v.Disk) + "\t"
 				}
-				fmt.Fprintf(w, "%s\t%s\t%d\t%s\t%s\t%s%s\n", v.Name, vmState(v.VMView), v.CPUs, config.Size(v.Memory).String(), vmJobs(p, v.VMView), disk, vmNote(p, v))
+				fmt.Fprintf(w, "%s\t%s\t%d\t%s\t%s\t%s%s\n", v.Name, vmState(v.VMView), v.CPUs, config.Size(v.Memory).String(), vmJobs(p, v.VMView), disk, vmNote(v))
 			}
 		}
 		w.Flush()
 	}
 	if len(rep.LeftoverBases) > 0 {
-		parts := make([]string, 0, len(rep.LeftoverBases))
-		for _, lb := range rep.LeftoverBases {
-			parts = append(parts, fmt.Sprintf("%s (%s)", lb.VM, lb.Reason))
+		parts := make([]string, len(rep.LeftoverBases))
+		for i, lb := range rep.LeftoverBases {
+			parts[i] = fmt.Sprintf("%s (%s)", lb.VM, lb.Reason)
 		}
 		fmt.Fprintf(a.stdout, "\nLeftover base VMs (cleaned up automatically when the agent runs): %s.\n", strings.Join(parts, ", "))
 	}
+	incusProj := ""
+	if cfg.Incus.Project != "" && cfg.Incus.Project != "default" {
+		incusProj = " --project " + cfg.Incus.Project
+	}
 	if len(rep.Strays) > 0 {
 		if cfg.IsIncus() {
-			proj := ""
-			if cfg.Incus.Project != "" && cfg.Incus.Project != "default" {
-				proj = " --project " + cfg.Incus.Project
-			}
-			fmt.Fprintf(a.stdout, "\nThese packmule VMs belong to no pool in the config: %s. Inspect them with `incus list%s`.\n", strings.Join(rep.Strays, ", "), proj)
+			fmt.Fprintf(a.stdout, "\nThese packmule VMs belong to no pool in the config: %s. Inspect them with `incus list%s`.\n", strings.Join(rep.Strays, ", "), incusProj)
 		} else {
 			fmt.Fprintf(a.stdout, "\nThese packmule VMs belong to no pool in the config: %s. Inspect them with LIMA_HOME=%q limactl list.\n", strings.Join(rep.Strays, ", "), cfg.Lima.Home)
 		}
 	}
 	if len(rep.StrayDisks) > 0 {
 		if cfg.IsIncus() {
-			proj := ""
-			if cfg.Incus.Project != "" && cfg.Incus.Project != "default" {
-				proj = " --project " + cfg.Incus.Project
-			}
 			pool := cfg.Incus.StoragePool
 			if pool == "" {
 				pool = "default"
 			}
-			fmt.Fprintf(a.stdout, "\nThese cache volumes belong to no pool in the config: %s. Remove them with `incus storage volume delete%s %s <name>`.\n", strings.Join(rep.StrayDisks, ", "), proj, pool)
+			fmt.Fprintf(a.stdout, "\nThese cache volumes belong to no pool in the config: %s. Remove them with `incus storage volume delete%s %s <name>`.\n", strings.Join(rep.StrayDisks, ", "), incusProj, pool)
 		} else {
 			fmt.Fprintf(a.stdout, "\nThese cache disks belong to no pool in the config: %s. Remove them with LIMA_HOME=%q limactl disk delete <name>.\n", strings.Join(rep.StrayDisks, ", "), cfg.Lima.Home)
 		}
@@ -344,20 +418,18 @@ func (a *app) cmdStatus(ctx context.Context, args []string) (int, error) {
 	return 0, nil
 }
 
-// memoryLine sums up the host's memory, such as "Memory: 4.3GiB available of
-// 15.5GiB (reserve 2GiB), packmule VMs 4GiB of 4GiB max, pressure 9%."
 func memoryLine(m *fleet.MemoryReport) string {
-	s := "Memory: " + sizeText(m.Available) + " available"
+	s := "Memory: " + config.HumanBytes(m.Available) + " available"
 	if m.Total > 0 {
-		s += " of " + sizeText(m.Total)
+		s += " of " + config.HumanBytes(m.Total)
 	}
-	s += " (reserve " + sizeText(m.Reserve)
+	s += " (reserve " + config.HumanBytes(m.Reserve)
 	if m.MinAvailable > 0 && m.MinAvailable != m.Reserve {
-		s += ", job floor " + sizeText(m.MinAvailable)
+		s += ", job floor " + config.HumanBytes(m.MinAvailable)
 	}
-	s += "), packmule VMs " + sizeText(m.VMs)
+	s += "), packmule VMs " + config.HumanBytes(m.VMs)
 	if m.Budget > 0 {
-		s += " of " + sizeText(m.Budget) + " max"
+		s += " of " + config.HumanBytes(m.Budget) + " max"
 	}
 	switch {
 	case m.PSI >= 0:
@@ -372,17 +444,6 @@ func memoryLine(m *fleet.MemoryReport) string {
 	return s + "."
 }
 
-// sizeText shows bytes in GiB with one decimal, or in whole MiB below 1 GiB.
-func sizeText(v int64) string {
-	switch {
-	case v%int64(config.GiB) == 0:
-		return strconv.FormatInt(v/int64(config.GiB), 10) + "GiB"
-	case v >= int64(config.GiB):
-		return strconv.FormatFloat(float64(v)/float64(config.GiB), 'f', 1, 64) + "GiB"
-	}
-	return strconv.FormatInt(v/int64(config.MiB), 10) + "MiB"
-}
-
 func otherKind(o hostload.OtherVM) string {
 	if o.Manager != "" {
 		return o.Manager + ", pid " + strconv.Itoa(o.PID)
@@ -390,14 +451,11 @@ func otherKind(o hostload.OtherVM) string {
 	return "QEMU, pid " + strconv.Itoa(o.PID)
 }
 
-// vmDisk shows the caps a running VM has now: read/write bandwidth per
-// second, read/write IOPS and the disk priority, such as
-// "60MiB/30MiB 1500/600 low".
 func vmDisk(d *vm.DiskState) string {
-	switch {
-	case d == nil:
+	if d == nil {
 		return "-"
-	case !d.QEMU:
+	}
+	if !d.QEMU {
 		return "no caps (not QEMU)"
 	}
 	num := func(v int64, size bool) string {
@@ -422,7 +480,6 @@ func vmState(v fleet.VMView) string {
 	case v.Status == vm.StatusRunning && v.Guest == nil:
 		return "running, not answering"
 	case v.Status == vm.StatusRunning && v.PortClosed:
-		// No client reaches it; the agent restarts it after a few minutes.
 		return "running, port closed"
 	case v.Status == vm.StatusRunning && v.Guest.Paused:
 		return "running, paused"
@@ -458,7 +515,7 @@ func vmJobs(p fleet.PoolReport, v fleet.VMView) string {
 	return strings.Join(parts, ", ")
 }
 
-func vmNote(p fleet.PoolReport, v fleet.VMReport) string {
+func vmNote(v fleet.VMReport) string {
 	var notes []string
 	if v.Outdated {
 		notes = append(notes, "old config, replaced when idle")
@@ -472,7 +529,6 @@ func vmNote(p fleet.PoolReport, v fleet.VMReport) string {
 	return strings.Join(notes, "; ")
 }
 
-// parseScale reads "3", "2x4", "0-4", "1-3x2" or "auto".
 func parseScale(spec string) (state.Override, bool, error) {
 	if spec == "auto" {
 		return state.Override{}, true, nil
@@ -563,14 +619,13 @@ Examples:
 	if a.refuseIfAgent(st, "applies the change") {
 		return 0, nil
 	}
-	if err := a.converge(ctx, cfg, st, false); err != nil {
+	rep, err := a.converge(ctx, cfg, st, false)
+	if err != nil {
 		return 1, err
 	}
-	return a.cmdStatus(ctx, nil)
+	return a.printStatus(cfg, st, rep, false)
 }
 
-// checkOverrides validates the config as it would be with the overrides, so a
-// scale-up cannot give two build boxes the same port.
 func checkOverrides(cfg *config.Config, overrides map[string]state.Override) error {
 	cp := *cfg
 	cp.Pools = append([]config.Pool(nil), cfg.Pools...)
@@ -585,9 +640,9 @@ func checkOverrides(cfg *config.Config, overrides map[string]state.Override) err
 
 func (a *app) selectPools(cfg *config.Config, names []string) ([]string, error) {
 	if len(names) == 0 {
-		var all []string
-		for _, p := range cfg.Pools {
-			all = append(all, p.Name)
+		all := make([]string, len(cfg.Pools))
+		for i, p := range cfg.Pools {
+			all[i] = p.Name
 		}
 		return all, nil
 	}
@@ -612,22 +667,29 @@ func (a *app) cmdDown(ctx context.Context, args []string) (int, error) {
 	if err != nil {
 		return 2, err
 	}
-	scaleArgs := make([]string, 0, len(names))
-	for _, n := range names {
-		scaleArgs = append(scaleArgs, n+"=0")
+	scaleArgs := make([]string, len(names))
+	autoArgs := make([]string, len(names))
+	for i, n := range names {
+		scaleArgs[i], autoArgs[i] = n+"=0", n+"=auto"
 	}
 	code, err := a.cmdScale(ctx, scaleArgs)
 	if err == nil && code == 0 {
-		fmt.Fprintf(a.stdout, "Start them again with `packmule scale %s`.\n", strings.Join(withSuffix(names, "=auto"), " "))
+		fmt.Fprintf(a.stdout, "Start them again with `packmule scale %s`.\n", strings.Join(autoArgs, " "))
 	}
 	return code, err
 }
 
-func withSuffix(names []string, suffix string) []string {
-	out := make([]string, len(names))
-	for i, n := range names {
-		out[i] = n + suffix
+func matchingDisks(disks []vm.Disk, want map[string]bool) []vm.Disk {
+	var out []vm.Disk
+	for _, d := range disks {
+		for n := range want {
+			if vmspec.CacheDiskBelongsToPool(d.Name, n) {
+				out = append(out, d)
+				break
+			}
+		}
 	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	return out
 }
 
@@ -649,11 +711,28 @@ func (a *app) cmdDestroy(ctx context.Context, args []string) (int, error) {
 		return 2, err
 	}
 	drv := vmDriverFor(cfg, io.Discard)
-	insts, err := drv.List(ctx)
+	listBoth := func() ([]vm.Instance, []vm.Disk, error) {
+		var (
+			insts   []vm.Instance
+			disks   []vm.Disk
+			iErr    error
+			dErr    error
+			wgFetch sync.WaitGroup
+		)
+		wgFetch.Add(2)
+		go func() { defer wgFetch.Done(); insts, iErr = drv.List(ctx) }()
+		go func() { defer wgFetch.Done(); disks, dErr = drv.ListDisks(ctx) }()
+		wgFetch.Wait()
+		if iErr != nil {
+			return nil, nil, iErr
+		}
+		return insts, disks, dErr
+	}
+	insts, disks, err := listBoth()
 	if err != nil {
 		return 1, err
 	}
-	want := map[string]bool{}
+	want := make(map[string]bool, len(names))
 	for _, n := range names {
 		want[n] = true
 	}
@@ -661,35 +740,24 @@ func (a *app) cmdDestroy(ctx context.Context, args []string) (int, error) {
 	for _, in := range insts {
 		if p, _, ok := vmspec.ParseVMName(in.Name); ok && want[p] {
 			doomed = append(doomed, in.Name)
+			continue
 		}
 		for n := range want {
 			if in.Name == vmspec.BaseName(n) {
 				doomed = append(doomed, in.Name)
-			}
-		}
-	}
-	disks, err := drv.ListDisks(ctx)
-	if err != nil {
-		return 1, err
-	}
-	var doomedDisks []vm.Disk
-	for _, d := range disks {
-		for n := range want {
-			if vmspec.CacheDiskBelongsToPool(d.Name, n) {
-				doomedDisks = append(doomedDisks, d)
 				break
 			}
 		}
 	}
-	sort.Slice(doomedDisks, func(i, j int) bool { return doomedDisks[i].Name < doomedDisks[j].Name })
 	sort.Strings(doomed)
+	doomedDisks := matchingDisks(disks, want)
 	if len(doomed) == 0 && len(doomedDisks) == 0 {
 		fmt.Fprintln(a.stdout, "There are no VMs to delete.")
 		return 0, nil
 	}
-	var diskNames []string
-	for _, d := range doomedDisks {
-		diskNames = append(diskNames, d.Name)
+	diskNames := make([]string, len(doomedDisks))
+	for i, d := range doomedDisks {
+		diskNames[i] = d.Name
 	}
 	switch {
 	case len(doomed) > 0 && len(diskNames) > 0:
@@ -707,42 +775,40 @@ func (a *app) cmdDestroy(ctx context.Context, args []string) (int, error) {
 			fmt.Fprintln(a.stdout, "Nothing was deleted.")
 			return 1, nil
 		}
-		// A VM or disk may have changed while the prompt waited: check again.
-		if insts, err = drv.List(ctx); err != nil {
+		if insts, disks, err = listBoth(); err != nil {
 			return 1, err
 		}
-		if disks, err = drv.ListDisks(ctx); err != nil {
-			return 1, err
-		}
-		doomedDisks = doomedDisks[:0]
-		for _, d := range disks {
-			for n := range want {
-				if vmspec.CacheDiskBelongsToPool(d.Name, n) {
-					doomedDisks = append(doomedDisks, d)
-					break
-				}
-			}
-		}
-		sort.Slice(doomedDisks, func(i, j int) bool { return doomedDisks[i].Name < doomedDisks[j].Name })
+		doomedDisks = matchingDisks(disks, want)
 	}
+
 	m := a.manager(cfg, st, a.logger(), io.Discard)
+	vmErrs := make([]error, len(doomed))
+	var wg sync.WaitGroup
+	for i, name := range doomed {
+		wg.Add(1)
+		go func(i int, name string) {
+			defer wg.Done()
+			vmErrs[i] = m.RemoveVM(ctx, name, insts)
+		}(i, name)
+	}
+	wg.Wait()
 	failed := 0
 	failedVMs := map[string]bool{}
-	for _, name := range doomed {
-		if err := m.RemoveVM(ctx, name, insts); err != nil {
-			fmt.Fprintf(a.stderr, "packmule: %s: %v\n", name, err)
+	for i, name := range doomed {
+		if vmErrs[i] != nil {
+			fmt.Fprintf(a.stderr, "packmule: %s: %v\n", name, vmErrs[i])
 			failed++
 			failedVMs[name] = true
-			continue
+		} else {
+			fmt.Fprintf(a.stdout, "Deleted %s.\n", name)
 		}
-		fmt.Fprintf(a.stdout, "Deleted %s.\n", name)
 	}
 	if len(doomedDisks) > 0 {
 		remaining, listErr := drv.List(ctx)
 		if listErr != nil {
 			return 1, listErr
 		}
-		protected := map[string]string{}
+		protected, live := map[string]string{}, map[string]bool{}
 		for _, in := range remaining {
 			if d := in.Meta(vmspec.ParamCacheDisk); d != "" {
 				protected[d] = in.Name
@@ -750,9 +816,6 @@ func (a *app) cmdDestroy(ctx context.Context, args []string) (int, error) {
 			if p, n, ok := vmspec.ParseVMName(in.Name); ok {
 				protected[vmspec.CacheDiskName(p, n)] = in.Name
 			}
-		}
-		live := map[string]bool{}
-		for _, in := range remaining {
 			if in.Status == vm.StatusRunning || in.DriverPID > 0 {
 				live[in.Name] = true
 			}
@@ -768,7 +831,6 @@ func (a *app) cmdDestroy(ctx context.Context, args []string) (int, error) {
 				failed++
 				continue
 			}
-			// A crashed VM deleted earlier may have left a stale disk lock.
 			if d.Instance != "" {
 				if u, ok := drv.(vm.DiskUnlocker); ok {
 					_ = u.UnlockDisk(ctx, d.Name)
@@ -777,13 +839,12 @@ func (a *app) cmdDestroy(ctx context.Context, args []string) (int, error) {
 			if err := drv.DeleteDisk(ctx, d.Name); err != nil {
 				fmt.Fprintf(a.stderr, "packmule: cache disk %s: %v\n", d.Name, err)
 				failed++
-				continue
+			} else {
+				fmt.Fprintf(a.stdout, "Deleted cache disk %s.\n", d.Name)
 			}
-			fmt.Fprintf(a.stdout, "Deleted cache disk %s.\n", d.Name)
 		}
 	}
-	overrides, err := st.Overrides()
-	if err == nil {
+	if overrides, err := st.Overrides(); err == nil {
 		for _, n := range names {
 			delete(overrides, n)
 		}
@@ -795,7 +856,6 @@ func (a *app) cmdDestroy(ctx context.Context, args []string) (int, error) {
 	return 0, nil
 }
 
-// User-supplied VM names must refer to an instance in this fleet.
 func shellDriver(ctx context.Context, cfg *config.Config, name string) (vm.Driver, error) {
 	drv := vmDriverFor(cfg, io.Discard)
 	insts, err := drv.List(ctx)
@@ -848,7 +908,9 @@ func (a *app) cmdLogs(ctx context.Context, args []string) (int, error) {
 	if err != nil {
 		return 1, err
 	}
-	out, err := drv.Shell(ctx, args[0], nil, "sudo", guest.GuestPath, "slot-log", slot, "300")
+	logCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	out, err := drv.Shell(logCtx, args[0], nil, "sudo", guest.GuestPath, "slot-log", slot, "300")
 	a.stdout.Write(out)
 	if err != nil {
 		return 1, err

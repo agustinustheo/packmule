@@ -1051,3 +1051,253 @@ exit 0
 		t.Fatalf("all-older fleet must fail immediately with exit 2: code=%d err=%v", code, err)
 	}
 }
+
+func TestRunSkipsGitPushWhenWorkerReportsHave(t *testing.T) {
+	dir := t.TempDir()
+	sshLog := filepath.Join(dir, "ssh.log")
+	sshPath := filepath.Join(dir, "ssh")
+	script := `#!/bin/bash
+while [ $# -gt 0 ]; do
+  case $1 in
+    -O) exit 0 ;;
+    -F|-i|-o|-p) shift 2 ;;
+    -*) shift ;;
+    *) break ;;
+  esac
+done
+shift
+cmd="$*"
+printf '%s\n' "$cmd" >> "$SSH_LOG"
+case $cmd in
+  *" check "*)
+    printf 'HAVE\n'
+    exit 0 ;;
+  git-receive-pack*)
+    echo "unexpected git push after HAVE" >&2
+    exit 1 ;;
+  *" run "*)
+    tok=$(printf '%s\n' "$cmd" | sed -n 's/.*--token \([0-9a-f]*\).*/\1/p')
+    printf '__PACKMULE_STARTED_%s__\n' "$tok" >&2
+    printf 'have-ok\n'
+    exit 0 ;;
+esac
+exit 0
+`
+	write(t, sshPath, script)
+	os.Chmod(sshPath, 0o755)
+	t.Setenv("SSH_LOG", sshLog)
+	repo := newRepo(t)
+	head, err := gitOut(context.Background(), repo, nil, "rev-parse", "HEAD")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Clean tree snapshot must return HEAD directly without writing a tree/commit.
+	snap, base, kept, err := snapshot(context.Background(), repo, defaultKeepLocal, "")
+	if err != nil || snap != head || base != head || len(kept) != 0 {
+		t.Fatalf("clean snapshot = (%q, %q, %v, %v), want (%q, %q, nil, nil)", snap, base, kept, err, head, head)
+	}
+	code, out, errOut, err := runOn(t, sshPath, repo, "true")
+	if err != nil || code != 0 || out != "have-ok\n" {
+		t.Fatalf("HAVE run failed: code=%d out=%q err=%v\n%s", code, out, err, errOut)
+	}
+	logged, _ := os.ReadFile(sshLog)
+	if strings.Contains(string(logged), "git-receive-pack") {
+		t.Fatalf("git push should have been skipped after HAVE:\n%s", logged)
+	}
+	if !strings.Contains(string(logged), "--refs64") {
+		t.Fatalf("run after HAVE should pass --refs64:\n%s", logged)
+	}
+}
+
+func TestRunCheckDoesNotLeakRefsOnOtherTargets(t *testing.T) {
+	if _, err := exec.LookPath("flock"); err != nil {
+		t.Skip("flock is not installed")
+	}
+	if _, err := exec.LookPath("setsid"); err != nil {
+		t.Skip("setsid is not installed")
+	}
+	dir := t.TempDir()
+	workerPath := filepath.Join(dir, "packmule-worker")
+	etcDir := filepath.Join(dir, "etc")
+	os.MkdirAll(etcDir, 0o755)
+	write(t, filepath.Join(etcDir, "slots"), "1\n")
+	write(t, workerPath, strings.ReplaceAll(guest.WorkerScript(), "/etc/packmule", etcDir))
+	os.Chmod(workerPath, 0o755)
+
+	sshPath := filepath.Join(dir, "ssh")
+	write(t, sshPath, `#!/bin/bash
+port=
+while [ $# -gt 0 ]; do
+  case $1 in
+    -p) port=$2; shift 2 ;;
+    -O) exit 0 ;;
+    -F|-i|-o) shift 2 ;;
+    -*) shift ;;
+    *) break ;;
+  esac
+done
+shift
+export HOME="$FAKE_ROOT/$port"
+mkdir -p "$HOME"
+cmd="$*"
+cmd=${cmd//\/usr\/local\/bin\/packmule-worker/$FAKE_WORKER}
+case $cmd in
+  git-receive-pack*)
+    eval "set -- $cmd"
+    repo=${2/#\~/$HOME}
+    exec git receive-pack "$repo" ;;
+esac
+exec bash -c "$cmd"
+`)
+	os.Chmod(sshPath, 0o755)
+	t.Setenv("FAKE_ROOT", filepath.Join(dir, "boxes"))
+	t.Setenv("FAKE_WORKER", workerPath)
+	repo := newRepo(t)
+
+	t1 := Target{Name: "box-1", Host: "box", Port: 1, User: "builder", Key: "/dev/null", HostKey: "ssh-ed25519 AAAA1"}
+	t2 := Target{Name: "box-2", Host: "box", Port: 2, User: "builder", Key: "/dev/null", HostKey: "ssh-ed25519 AAAA2"}
+	// Seed both boxes so both report HAVE on check.
+	for _, tgt := range []Target{t1, t2} {
+		code, _, errOut, err := runWith(t, sshPath, repo, func(o *Options) { o.Targets = []Target{tgt} }, "true")
+		if err != nil || code != 0 {
+			t.Fatalf("seed %s failed: %d %v\n%s", tgt.Name, code, err, errOut)
+		}
+	}
+	// Run with both targets; probeTargets checks both, box-1 executes the job.
+	code, _, errOut, err := runWith(t, sshPath, repo, func(o *Options) { o.Targets = []Target{t1, t2} }, "true")
+	if err != nil || code != 0 {
+		t.Fatalf("multi-target HAVE run failed: %d %v\n%s", code, err, errOut)
+	}
+	for _, port := range []string{"1", "2"} {
+		matches, _ := filepath.Glob(filepath.Join(dir, "boxes", port, "packmule", "mirrors", "*.git"))
+		if len(matches) != 1 {
+			t.Fatalf("box %s mirrors = %v, want 1", port, matches)
+		}
+		refs, err := gitOut(context.Background(), matches[0], nil, "for-each-ref", "--format=%(refname)", "refs/heads/")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if refs != "" {
+			t.Fatalf("box %s leaked job refs: %q", port, refs)
+		}
+	}
+}
+
+func TestRunNvmrcSemverSubdirAndCorepack(t *testing.T) {
+	sshPath := setupFakeBox(t)
+	boxHome := os.Getenv("FAKE_HOME")
+	nvmLog := filepath.Join(t.TempDir(), "nvm.log")
+	cpLog := filepath.Join(t.TempDir(), "corepack.log")
+
+	// Install fake nvm with v20.9.0 and v20.18.1 (C sort puts v20.9.0 > v20.18.1!).
+	nvmDir := filepath.Join(boxHome, ".nvm")
+	os.MkdirAll(nvmDir, 0o755)
+	write(t, filepath.Join(nvmDir, "nvm.sh"), "nvm() { printf '%s\\n' \"$*\" >> "+nvmLog+"; }\n")
+	for _, v := range []string{"v20.9.0", "v20.18.1"} {
+		binDir := filepath.Join(nvmDir, "versions", "node", v, "bin")
+		os.MkdirAll(binDir, 0o755)
+		write(t, filepath.Join(binDir, "node"), "#!/bin/sh\necho "+v+"\n")
+		os.Chmod(filepath.Join(binDir, "node"), 0o755)
+		write(t, filepath.Join(binDir, "corepack"), "#!/bin/sh\necho "+v+" \"$*\" >> "+cpLog+"\n")
+		os.Chmod(filepath.Join(binDir, "corepack"), 0o755)
+	}
+
+	repo := newRepo(t)
+	write(t, filepath.Join(repo, ".nvmrc"), "20\n")
+	write(t, filepath.Join(repo, "sub", ".nvmrc"), "20.9.0\n")
+	write(t, filepath.Join(repo, "package.json"), `{"name":"x"}`+"\n")
+	write(t, filepath.Join(repo, "pnpm-lock.yaml"), "lockfileVersion: '9.0'\n")
+	git(t, repo, "add", ".")
+	git(t, repo, "commit", "-m", "nvmrc")
+
+	// 1. Root `.nvmrc` = "20" must pick v20.18.1 (highest semver) and run corepack enable on setup without sourcing nvm.sh.
+	code, out, errOut, err := runWith(t, sshPath, repo, func(o *Options) { o.NoSetup = false }, "node")
+	if err != nil || code != 0 || strings.TrimSpace(out) != "v20.18.1" {
+		t.Fatalf("root nvmrc=20: code=%d out=%q err=%v\n%s", code, out, err, errOut)
+	}
+	if b, _ := os.ReadFile(nvmLog); len(b) != 0 {
+		t.Fatalf("fast path should not invoke nvm.sh, got %q", string(b))
+	}
+	if b, _ := os.ReadFile(cpLog); !strings.Contains(string(b), "v20.18.1 enable") {
+		t.Fatalf("setup must still run corepack enable, got %q", string(b))
+	}
+
+	// 2. Running in `sub/` must pick sub/.nvmrc (20.9.0) via upward search.
+	code, out, errOut, err = runWith(t, sshPath, filepath.Join(repo, "sub"), func(o *Options) { o.NoSetup = true }, "node")
+	if err != nil || code != 0 || strings.TrimSpace(out) != "v20.9.0" {
+		t.Fatalf("subdir nvmrc=20.9.0: code=%d out=%q err=%v\n%s", code, out, err, errOut)
+	}
+
+	// 3. Alias like "lts/*" must fall back to nvm.sh.
+	write(t, filepath.Join(repo, ".nvmrc"), "lts/*\n")
+	code, _, errOut, err = runWith(t, sshPath, repo, func(o *Options) { o.NoSetup = true }, "true")
+	if err != nil || code != 0 {
+		t.Fatalf("alias nvmrc fallback failed: code=%d err=%v\n%s", code, err, errOut)
+	}
+	if b, _ := os.ReadFile(nvmLog); !strings.Contains(string(b), "use --silent") {
+		t.Fatalf("alias nvmrc should fall back to nvm.sh, got %q", string(b))
+	}
+}
+
+func TestRunSyncRepoCleansAllDirtyStates(t *testing.T) {
+	sshPath := setupFakeBox(t)
+	// Create a repo with a submodule so all dirty-tree cases are exercised.
+	subSrc := t.TempDir()
+	git(t, subSrc, "init", "-q", "-b", "main")
+	write(t, filepath.Join(subSrc, "sub.txt"), "sub-orig\n")
+	git(t, subSrc, "add", ".")
+	git(t, subSrc, "commit", "-q", "-m", "sub")
+
+	repo := newRepo(t)
+	git(t, repo, "-c", "protocol.file.allow=always", "submodule", "add", "-q", subSrc, "deps/sub")
+	git(t, repo, "commit", "-q", "-m", "add-sub")
+
+	mustRun := func(cmd ...string) string {
+		t.Helper()
+		code, out, errOut, err := runOn(t, sshPath, repo, cmd...)
+		if err != nil || code != 0 {
+			t.Fatalf("run %v: code=%d err=%v\n%s", cmd, code, err, errOut)
+		}
+		return out
+	}
+
+	// Seed worktree.
+	lane := strings.TrimSpace(mustRun("pwd"))
+
+	// 1. Job edits a tracked file -> next run must see the original.
+	mustRun("sh", "-c", "echo dirty > a.txt")
+	if got := mustRun("cat", "a.txt"); got != "one\n" {
+		t.Fatalf("edited tracked file survived: got %q, want %q", got, "one\n")
+	}
+
+	// 2. Job deletes a tracked file -> next run must restore it.
+	mustRun("rm", "a.txt")
+	if got := mustRun("cat", "a.txt"); got != "one\n" {
+		t.Fatalf("deleted tracked file was not restored: got %q", got)
+	}
+
+	// 3. Job changes file mode (chmod +x) -> next run must restore 0644.
+	mustRun("chmod", "+x", "a.txt")
+	if got := strings.TrimSpace(mustRun("sh", "-c", "test -x a.txt && echo exec || echo noexec")); got != "noexec" {
+		t.Fatalf("chmod +x survived: got %q, want noexec", got)
+	}
+
+	// 4. Job creates an untracked file and empty untracked dir -> both gone on next run.
+	mustRun("sh", "-c", "echo stray > stray.txt && mkdir -p empty-untracked")
+	if got := strings.TrimSpace(mustRun("sh", "-c", "test -e stray.txt -o -d empty-untracked && echo dirty || echo clean")); got != "clean" {
+		t.Fatalf("untracked file/dir survived: got %q, want clean", got)
+	}
+
+	// 5. Dirty submodule (edited tracked file + untracked file) must be restored.
+	mustRun("sh", "-c", "echo sub-dirty > deps/sub/sub.txt && echo sub-stray > deps/sub/stray.txt")
+	if got := mustRun("sh", "-c", "cat deps/sub/sub.txt && test ! -e deps/sub/stray.txt"); got != "sub-orig\n" {
+		t.Fatalf("dirty submodule survived: got %q, want %q", got, "sub-orig\n")
+	}
+
+	// 6. index.lock present must fail with exit 78 and run nothing.
+	write(t, filepath.Join(lane, ".git", "index.lock"), "")
+	code, out, _, err := runOn(t, sshPath, repo, "echo", "RAN")
+	if code != codeCheckout || !errors.Is(err, ErrNothingRan) || strings.Contains(out, "RAN") {
+		t.Fatalf("index.lock: want exit %d and nothing run, got %d %v %q", codeCheckout, code, err, out)
+	}
+}

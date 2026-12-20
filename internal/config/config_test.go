@@ -629,3 +629,75 @@ pools:
 		}
 	}
 }
+
+func TestHostPreference(t *testing.T) {
+	cfg, err := Parse([]byte("host: {name: a}\n"))
+	if err != nil || cfg.Host.Preference != 0 {
+		t.Fatalf("default preference = %d, err=%v; want 0", cfg.Host.Preference, err)
+	}
+	cfg, err = Parse([]byte("host: {name: mini, preference: -10}\n"))
+	if err != nil || cfg.Host.Preference != -10 {
+		t.Fatalf("negative preference = %d, err=%v; want -10", cfg.Host.Preference, err)
+	}
+	cfg, err = Parse([]byte("host: {name: fast, preference: 10}\n"))
+	if err != nil || cfg.Host.Preference != 10 {
+		t.Fatalf("positive preference = %d, err=%v; want 10", cfg.Host.Preference, err)
+	}
+}
+
+func TestExplicitZeroAndEmptyUseDefaults(t *testing.T) {
+	cfg, err := Parse([]byte(`
+host:
+  name: zero
+  backend: ""
+  reserve_memory: 0
+  max_cpu_percent: 0
+  interval: 0s
+lima:
+  limactl: ""
+  template: ""
+  start_timeout: 0s
+incus:
+  project: ""
+  image: ""
+  start_timeout: 0s
+github:
+  api_url: ""
+  token_env: ""
+coordinator:
+  token_env: ""
+remote:
+  local: null
+  fallback: ""
+  timeout: 0s
+`))
+	if err != nil {
+		t.Fatalf("explicit zero/empty/null config failed: %v", err)
+	}
+	checks := []struct {
+		name string
+		ok   bool
+	}{
+		{"host.backend", cfg.Host.Backend == BackendLima},
+		{"host.reserve_memory", cfg.Host.ReserveMemory == 2*GiB},
+		{"host.max_cpu_percent", cfg.Host.MaxCPUPercent == 75},
+		{"host.interval", cfg.Host.Interval.D() == 15*time.Second},
+		{"lima.limactl", cfg.Lima.Limactl == "limactl"},
+		{"lima.template", cfg.Lima.Template == "ubuntu-24.04"},
+		{"lima.start_timeout", cfg.Lima.StartTimeout.D() == 30*time.Minute},
+		{"incus.project", cfg.Incus.Project == "default"},
+		{"incus.image", cfg.Incus.Image == "ubuntu-24.04"},
+		{"incus.start_timeout", cfg.Incus.StartTimeout.D() == 30*time.Minute},
+		{"github.api_url", cfg.GitHub.APIURL == "https://api.github.com"},
+		{"github.token_env", cfg.GitHub.TokenEnv == "GITHUB_TOKEN"},
+		{"coordinator.token_env", cfg.Coordinator.TokenEnv == "PACKMULE_COORDINATOR_AGENT_TOKEN"},
+		{"remote.local", cfg.Remote.Local != nil && *cfg.Remote.Local},
+		{"remote.fallback", cfg.Remote.Fallback == "fail"},
+		{"remote.timeout", cfg.Remote.Timeout.D() == 10*time.Minute},
+	}
+	for _, tc := range checks {
+		if !tc.ok {
+			t.Errorf("%s did not fall back to v0.9.1 default (cfg=%+v)", tc.name, cfg)
+		}
+	}
+}
