@@ -1,11 +1,11 @@
 ---
 title: packmule documentation
-range: v0.9.0-v0.9.2
+range: v0.9.0-v0.9.3
 ---
 
 # packmule documentation
 
-> Covers packmule **v0.9.0** through **v0.9.2** (this page describes v0.9.2).
+> Covers packmule **v0.9.0** through **v0.9.3** (this page describes v0.9.3).
 
 packmule turns spare Macs and Linux hosts into VM pools. It uses [Incus](https://linuxcontainers.org/incus/) on Linux and [Lima](https://lima-vm.io) on macOS. Lima also works as a secondary backend on Linux.
 

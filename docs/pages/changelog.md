@@ -8,6 +8,8 @@ User-visible changes in each packmule release, newest first.
 
 ## Unreleased (main)
 
+## v0.9.3
+
 - **Find a systemd user manager that lacks the `incus-admin` group.** A process keeps the groups it started with. If `user@UID.service` started before the user joined `incus-admin`, the agent service it starts cannot open the Incus socket and logs `cannot connect to Incus daemon` every pass, while `packmule doctor` in a new login works. On Linux with `host.backend: incus`, `packmule doctor` now fails with an `agent service:` line when the manager lacks the socket's group and `/etc/group` lists the user in it, and `packmule service install` prints a warning. Both say to run `sudo systemctl restart user@UID.service`. The `cannot connect to Incus daemon` error now also says why when `/etc/group` lists the user in the socket's group. Under the user manager it gives the same advice, and in a login session it says to log out and back in.
 
 ## v0.9.2
