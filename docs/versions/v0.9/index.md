@@ -14,7 +14,7 @@ A pool does one of two jobs:
 - **GitHub Actions runners:** single-use JIT runners that scale with queued jobs.
 - **Build boxes:** `packmule run -- CMD` runs a command on a Git snapshot in a VM.
 
-New work pauses when the host is busy. See [Benchmarks](benchmarks.md) for Incus and Lima measurements on Linux and macOS.
+New work pauses when the host is busy. See [Benchmarks](/benchmarks) for Incus and Lima measurements on Linux and macOS.
 
 > **Trusted code only.** VMs mount no host files and block LAN traffic, but they still run code on your hardware. Use packmule only for trusted people and private repos. See [Security](security.md).
 

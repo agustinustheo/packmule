@@ -56,7 +56,7 @@ If Docker or `firewalld` is also installed on the host, make sure forwarding on 
 
 On macOS, install [Lima](https://lima-vm.io/docs/installation/) 2.0+ with `brew install lima`. Lima is the only macOS backend.
 
-Lima also works as a secondary backend on Linux: `packmule init --backend lima`. There it copies full disks on clone, and it runs a host agent and an SSH forwarder per VM. [Benchmarks](benchmarks.md) has measurements for Linux and macOS.
+Lima also works as a secondary backend on Linux: `packmule init --backend lima`. There it copies full disks on clone, and it runs a host agent and an SSH forwarder per VM. [Benchmarks](/benchmarks) has measurements for Linux and macOS.
 
 Lima on Linux needs two more things:
 
