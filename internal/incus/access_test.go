@@ -18,7 +18,7 @@ func procStatus(uid, gid string, groups string) []byte {
 }
 
 func TestParseProcStatus(t *testing.T) {
-	c, err := ParseProcStatus(procStatus("1000", "1000", "4 27 990 1000 "))
+	c, err := parseProcStatus(procStatus("1000", "1000", "4 27 990 1000 "))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -26,7 +26,7 @@ func TestParseProcStatus(t *testing.T) {
 		t.Fatalf("got %+v", c)
 	}
 	// The filesystem IDs (the fourth field) decide file access.
-	c, err = ParseProcStatus([]byte("Uid:\t1000\t0\t0\t1001\nGid:\t1000\t1000\t1000\t1002\nGroups:\t\n"))
+	c, err = parseProcStatus([]byte("Uid:\t1000\t0\t0\t1001\nGid:\t1000\t1000\t1000\t1002\nGroups:\t\n"))
 	if err != nil || c.UID != 1001 || c.GID != 1002 || len(c.Groups) != 0 {
 		t.Fatalf("want filesystem IDs and no groups, got %+v, %v", c, err)
 	}
@@ -38,43 +38,46 @@ func TestParseProcStatus(t *testing.T) {
 		"bad group":    "Uid:\t1\t1\t1\t1\nGid:\t1\t1\t1\t1\nGroups:\t4 nope\n",
 		"empty status": "",
 	} {
-		if _, err := ParseProcStatus([]byte(in)); err == nil {
+		if _, err := parseProcStatus([]byte(in)); err == nil {
 			t.Errorf("%s: want an error", name)
 		}
 	}
 }
 
 func TestSocketPermCanConnect(t *testing.T) {
-	sock := SocketPerm{UID: 0, GID: incusAdminGID, Mode: 0o660}
+	sock := socketPerm{UID: 0, GID: incusAdminGID, Mode: 0o660}
 	cases := []struct {
 		name string
-		c    Creds
+		c    procCreds
 		want bool
 	}{
-		{"root", Creds{UID: 0, GID: 0}, true},
-		{"supplementary group", Creds{UID: 1000, GID: 1000, Groups: []uint32{27, incusAdminGID}}, true},
-		{"primary group", Creds{UID: 1000, GID: incusAdminGID}, true},
-		{"no group", Creds{UID: 1000, GID: 1000, Groups: []uint32{27}}, false},
+		{"root", procCreds{UID: 0, GID: 0}, true},
+		{"supplementary group", procCreds{UID: 1000, GID: 1000, Groups: []uint32{27, incusAdminGID}}, true},
+		{"primary group", procCreds{UID: 1000, GID: incusAdminGID}, true},
+		{"no group", procCreds{UID: 1000, GID: 1000, Groups: []uint32{27}}, false},
+	}
+	if (socketPerm{UID: 0, GID: incusAdminGID, Mode: 0o640}).canConnect(procCreds{UID: 1000, GID: 1000, Groups: []uint32{incusAdminGID}}) {
+		t.Error("a group without the write bit may not connect")
 	}
 	for _, tc := range cases {
-		if got := sock.CanConnect(tc.c); got != tc.want {
-			t.Errorf("%s: CanConnect = %v, want %v", tc.name, got, tc.want)
+		if got := sock.canConnect(tc.c); got != tc.want {
+			t.Errorf("%s: canConnect = %v, want %v", tc.name, got, tc.want)
 		}
 	}
-	if !(SocketPerm{UID: 0, GID: incusAdminGID, Mode: 0o666}).CanConnect(Creds{UID: 1000, GID: 1000}) {
+	if !(socketPerm{UID: 0, GID: incusAdminGID, Mode: 0o666}).canConnect(procCreds{UID: 1000, GID: 1000}) {
 		t.Error("a world-writable socket lets anyone connect")
 	}
-	if !(SocketPerm{UID: 1000, GID: incusAdminGID, Mode: 0o600}).CanConnect(Creds{UID: 1000, GID: 1000}) {
+	if !(socketPerm{UID: 1000, GID: incusAdminGID, Mode: 0o600}).canConnect(procCreds{UID: 1000, GID: 1000}) {
 		t.Error("the socket owner may connect")
 	}
-	if (SocketPerm{UID: 1000, GID: incusAdminGID, Mode: 0o060}).CanConnect(Creds{UID: 1000, GID: 1000, Groups: []uint32{incusAdminGID}}) {
+	if (socketPerm{UID: 1000, GID: incusAdminGID, Mode: 0o060}).canConnect(procCreds{UID: 1000, GID: 1000, Groups: []uint32{incusAdminGID}}) {
 		t.Error("the owner bits decide for the owner, as in the kernel")
 	}
 }
 
 // fakeHost is a host where user 1000 is in incus-admin in /etc/group.
 type fakeHost struct {
-	perm          SocketPerm
+	perm          socketPerm
 	statErr       error
 	self, manager []byte
 	cgroup        string
@@ -87,7 +90,7 @@ type fakeHost struct {
 func (h *fakeHost) probe() *AccessProbe {
 	return &AccessProbe{
 		Socket: "/var/lib/incus/unix.socket",
-		StatSocket: func(string) (SocketPerm, error) {
+		StatSocket: func(string) (socketPerm, error) {
 			return h.perm, h.statErr
 		},
 		ReadFile: func(path string) ([]byte, error) {
@@ -123,7 +126,7 @@ func (h *fakeHost) probe() *AccessProbe {
 
 func newFakeHost() *fakeHost {
 	return &fakeHost{
-		perm:       SocketPerm{UID: 0, GID: incusAdminGID, Mode: 0o660},
+		perm:       socketPerm{UID: 0, GID: incusAdminGID, Mode: 0o660},
 		self:       procStatus("1000", "1000", "4 27 990 1000"),
 		manager:    procStatus("1000", "1000", "4 27 1000"),
 		managerPID: 4242,
@@ -136,10 +139,13 @@ func newFakeHost() *fakeHost {
 func TestManagerHintStaleManager(t *testing.T) {
 	h := newFakeHost()
 	got := h.probe().ManagerHint(t.Context())
-	for _, want := range []string{"user@1000.service, PID 4242", "lacks group incus-admin", "/var/lib/incus/unix.socket", "sudo systemctl restart user@1000.service", "log out of all sessions"} {
+	for _, want := range []string{"user@1000.service, PID 4242", "lacks group incus-admin", "/var/lib/incus/unix.socket", "sudo systemctl restart user@1000.service", "any desktop session"} {
 		if !strings.Contains(got, want) {
 			t.Errorf("hint lacks %q: %q", want, got)
 		}
+	}
+	if strings.Contains(got, "log out") {
+		t.Errorf("a fast new login can keep the stale manager, so only restart it: %q", got)
 	}
 	// A login session that started before the user joined the group, but
 	// /etc/group lists the user now: the manager is stale too.
@@ -160,6 +166,8 @@ func TestManagerHintNoHint(t *testing.T) {
 		"world-writable socket":     func(h *fakeHost) { h.perm.Mode = 0o666 },
 		"self status unreadable":    func(h *fakeHost) { h.self = []byte("garbage") },
 		"user is not in the group":  func(h *fakeHost) { h.self = procStatus("1000", "1000", "4 27 1000"); h.account = []uint32{4, 27, 1000} },
+		"user left the group":       func(h *fakeHost) { h.account = []uint32{4, 27, 1000} },
+		"group may not write":       func(h *fakeHost) { h.perm.Mode = 0o606 },
 		"account lookup fails":      func(h *fakeHost) { h.self = procStatus("1001", "1001", ""); h.manager = procStatus("1001", "1001", "") },
 	}
 	for name, mutate := range cases {
@@ -179,7 +187,7 @@ func TestSelfHint(t *testing.T) {
 	}
 	h := stale()
 	got := h.probe().SelfHint()
-	for _, want := range []string{"this login session lacks group incus-admin", "/var/lib/incus/unix.socket", "Log out and back in (or run `newgrp incus-admin`)"} {
+	for _, want := range []string{"this login session lacks group incus-admin", "/var/lib/incus/unix.socket", "Log out and back in, or run `newgrp incus-admin`, then try again"} {
 		if !strings.Contains(got, want) {
 			t.Errorf("session hint lacks %q: %q", want, got)
 		}
@@ -248,6 +256,15 @@ func TestSocketPermissionErrorHint(t *testing.T) {
 	if _, err = d.Inspect(t.Context()); err == nil || !strings.Contains(err.Error(), "your user is in the incus-admin group") {
 		t.Fatalf("without a hint, keep the general advice: %v", err)
 	}
+	// A missing socket is no permission problem: no probe, general advice.
+	probed := false
+	h = newFakeHost()
+	p := h.probe()
+	p.StatSocket = func(string) (socketPerm, error) { probed = true; return h.perm, nil }
+	d = &Driver{Socket: filepath.Join(dir, "missing.socket"), access: p}
+	if _, err = d.Inspect(t.Context()); err == nil || probed || !strings.Contains(err.Error(), "your user is in the incus-admin group") {
+		t.Fatalf("a missing socket must keep the general advice without a probe (probed %v): %v", probed, err)
+	}
 }
 
 // On a real Linux host, the default probe must parse this process's status.
@@ -256,7 +273,7 @@ func TestParseOwnProcStatus(t *testing.T) {
 	if err != nil {
 		t.Skip("no /proc on this OS")
 	}
-	c, err := ParseProcStatus(b)
+	c, err := parseProcStatus(b)
 	if err != nil {
 		t.Fatal(err)
 	}

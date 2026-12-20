@@ -15,22 +15,22 @@ import (
 	"time"
 )
 
-// Creds are the user, group and supplementary groups of a process, as
+// procCreds are the user, group and supplementary groups of a process, as
 // /proc/PID/status lists them.
-type Creds struct {
+type procCreds struct {
 	UID, GID uint32
 	Groups   []uint32
 }
 
-// SocketPerm is the owner, group and mode of the Incus socket file.
-type SocketPerm struct {
+// socketPerm is the owner, group and mode of the Incus socket file.
+type socketPerm struct {
 	UID, GID uint32
 	Mode     os.FileMode
 }
 
-// CanConnect reports whether a process with creds c may connect to the
+// canConnect reports whether a process with creds c may connect to the
 // socket. Connecting to a Unix socket needs write permission on its file.
-func (p SocketPerm) CanConnect(c Creds) bool {
+func (p socketPerm) canConnect(c procCreds) bool {
 	switch {
 	case c.UID == 0:
 		return true
@@ -43,11 +43,11 @@ func (p SocketPerm) CanConnect(c Creds) bool {
 	}
 }
 
-// ParseProcStatus reads the filesystem UID and GID, which the kernel
+// parseProcStatus reads the filesystem UID and GID, which the kernel
 // checks file access with, and the supplementary groups from the contents
 // of /proc/PID/status.
-func ParseProcStatus(data []byte) (Creds, error) {
-	var c Creds
+func parseProcStatus(data []byte) (procCreds, error) {
+	var c procCreds
 	var haveUID, haveGID bool
 	sc := bufio.NewScanner(bytes.NewReader(data))
 	for sc.Scan() {
@@ -60,11 +60,11 @@ func ParseProcStatus(data []byte) (Creds, error) {
 		case "Uid", "Gid":
 			// Real, effective, saved set and filesystem IDs.
 			if len(fields) < 4 {
-				return Creds{}, fmt.Errorf("malformed %s line in process status", key)
+				return procCreds{}, fmt.Errorf("malformed %s line in process status", key)
 			}
 			n, err := strconv.ParseUint(fields[3], 10, 32)
 			if err != nil {
-				return Creds{}, fmt.Errorf("malformed %s line in process status: %w", key, err)
+				return procCreds{}, fmt.Errorf("malformed %s line in process status: %w", key, err)
 			}
 			if key == "Uid" {
 				c.UID, haveUID = uint32(n), true
@@ -75,17 +75,17 @@ func ParseProcStatus(data []byte) (Creds, error) {
 			for _, f := range fields {
 				n, err := strconv.ParseUint(f, 10, 32)
 				if err != nil {
-					return Creds{}, fmt.Errorf("malformed Groups line in process status: %w", err)
+					return procCreds{}, fmt.Errorf("malformed Groups line in process status: %w", err)
 				}
 				c.Groups = append(c.Groups, uint32(n))
 			}
 		}
 	}
 	if err := sc.Err(); err != nil {
-		return Creds{}, err
+		return procCreds{}, err
 	}
 	if !haveUID || !haveGID {
-		return Creds{}, fmt.Errorf("process status has no Uid or Gid line")
+		return procCreds{}, fmt.Errorf("process status has no Uid or Gid line")
 	}
 	return c, nil
 }
@@ -96,7 +96,7 @@ type AccessProbe struct {
 	// Socket is the Incus socket path.
 	Socket string
 	// StatSocket returns the owner, group and mode of the socket.
-	StatSocket func(path string) (SocketPerm, error)
+	StatSocket func(path string) (socketPerm, error)
 	// ReadFile reads /proc/self/status, /proc/self/cgroup and
 	// /proc/PID/status.
 	ReadFile func(path string) ([]byte, error)
@@ -131,12 +131,8 @@ func (d *Driver) SocketPath() string { return d.socketPath() }
 // but the user's account is in the socket's group: the process started
 // before the user joined the group.
 func (p *AccessProbe) SelfHint() string {
-	perm, err := p.StatSocket(p.Socket)
-	if err != nil {
-		return ""
-	}
-	self, err := p.creds("/proc/self/status")
-	if err != nil || perm.CanConnect(self) || !p.accountCanConnect(perm, self) {
+	perm, self, ok := p.accountHasGroup()
+	if !ok || perm.canConnect(self) {
 		return ""
 	}
 	name := p.GroupName(perm.GID)
@@ -150,22 +146,18 @@ func (p *AccessProbe) SelfHint() string {
 	}
 	newgrp := ""
 	if name != "" {
-		newgrp = fmt.Sprintf(" (or run `newgrp %s`)", name)
+		newgrp = fmt.Sprintf(", or run `newgrp %s`", name)
 	}
 	return fmt.Sprintf("this login session lacks %s, which may connect to %s: it started before your user joined the group. Log out and back in%s, then try again", group, p.Socket, newgrp)
 }
 
 // ManagerHint returns a hint when the running systemd user manager of
-// this user cannot connect to the socket, but this process or the user's
-// account can. The manager then starts the agent service without the
+// this user cannot connect to the socket but the user's account is in the
+// socket's group. The manager then starts the agent service without the
 // group, and the agent cannot reach incusd.
 func (p *AccessProbe) ManagerHint(ctx context.Context) string {
-	perm, err := p.StatSocket(p.Socket)
-	if err != nil {
-		return ""
-	}
-	self, err := p.creds("/proc/self/status")
-	if err != nil {
+	perm, self, ok := p.accountHasGroup()
+	if !ok {
 		return ""
 	}
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
@@ -175,20 +167,35 @@ func (p *AccessProbe) ManagerHint(ctx context.Context) string {
 		return ""
 	}
 	mgr, err := p.creds("/proc/" + strconv.Itoa(pid) + "/status")
-	if err != nil || mgr.UID != self.UID || perm.CanConnect(mgr) {
-		return ""
-	}
-	// This process may have the group from a directory service that
-	// os/user cannot read without cgo, so it counts as well as the account.
-	if !perm.CanConnect(self) && !p.accountCanConnect(perm, self) {
+	if err != nil || mgr.UID != self.UID || perm.canConnect(mgr) {
 		return ""
 	}
 	return fmt.Sprintf("the systemd user manager (user@%d.service, PID %d) lacks %s, which may connect to %s: it started before your user joined the group, so the agent service it starts cannot reach incusd. %s",
 		self.UID, pid, groupLabel(p.GroupName(perm.GID), perm.GID), p.Socket, restartAdvice(self.UID))
 }
 
+// accountHasGroup reads the socket and this process's credentials, and
+// reports whether a new login of this user gets the socket's group and
+// that group may connect.
+func (p *AccessProbe) accountHasGroup() (perm socketPerm, self procCreds, ok bool) {
+	perm, err := p.StatSocket(p.Socket)
+	if err != nil || perm.Mode&0o020 == 0 {
+		return perm, self, false
+	}
+	if self, err = p.creds("/proc/self/status"); err != nil {
+		return perm, self, false
+	}
+	groups, err := p.AccountGroups(self.UID)
+	if err != nil {
+		return perm, self, false
+	}
+	return perm, self, perm.canConnect(procCreds{UID: self.UID, GID: self.GID, Groups: groups})
+}
+
+// systemd stops a manager that no session uses only after
+// UserStopDelaySec, so a fast new login can keep the old one: restart it.
 func restartAdvice(uid uint32) string {
-	return fmt.Sprintf("Run `sudo systemctl restart user@%d.service`, which ends your user services and any desktop session, or log out of all sessions and back in if lingering is off", uid)
+	return fmt.Sprintf("Run `sudo systemctl restart user@%d.service`, which ends your user services and any desktop session", uid)
 }
 
 func groupLabel(name string, gid uint32) string {
@@ -198,34 +205,24 @@ func groupLabel(name string, gid uint32) string {
 	return "group " + name
 }
 
-func (p *AccessProbe) creds(path string) (Creds, error) {
+func (p *AccessProbe) creds(path string) (procCreds, error) {
 	b, err := p.ReadFile(path)
 	if err != nil {
-		return Creds{}, err
+		return procCreds{}, err
 	}
-	return ParseProcStatus(b)
+	return parseProcStatus(b)
 }
 
-// accountCanConnect reports whether a fresh login of the user with creds
-// c would get a group that may connect to the socket.
-func (p *AccessProbe) accountCanConnect(perm SocketPerm, c Creds) bool {
-	groups, err := p.AccountGroups(c.UID)
-	if err != nil {
-		return false
-	}
-	return perm.CanConnect(Creds{UID: c.UID, GID: c.GID, Groups: groups})
-}
-
-func statSocket(path string) (SocketPerm, error) {
+func statSocket(path string) (socketPerm, error) {
 	info, err := os.Stat(path)
 	if err != nil {
-		return SocketPerm{}, err
+		return socketPerm{}, err
 	}
 	st, ok := info.Sys().(*syscall.Stat_t)
 	if !ok {
-		return SocketPerm{}, fmt.Errorf("cannot read the owner of %s", path)
+		return socketPerm{}, fmt.Errorf("cannot read the owner of %s", path)
 	}
-	return SocketPerm{UID: st.Uid, GID: st.Gid, Mode: info.Mode().Perm()}, nil
+	return socketPerm{UID: st.Uid, GID: st.Gid, Mode: info.Mode().Perm()}, nil
 }
 
 func accountGroups(uid uint32) ([]uint32, error) {
