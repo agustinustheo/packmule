@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -91,5 +92,48 @@ func TestShellDefaultDeadlineCancelsHungExec(t *testing.T) {
 	}
 	if d := time.Since(t0); d > 3*time.Second {
 		t.Fatalf("hung Shell took %s, expected prompt timeout", d)
+	}
+}
+
+func TestStripLeadingSudo(t *testing.T) {
+	cases := []struct {
+		name string
+		in   []string
+		want []string
+	}{
+		{"nil", nil, nil},
+		{"empty", []string{}, []string{}},
+		{"plain command", []string{"systemctl", "restart", "x"}, []string{"systemctl", "restart", "x"}},
+		{"sudo command", []string{"sudo", "systemctl", "restart", "x"}, []string{"systemctl", "restart", "x"}},
+		{"sudo one word", []string{"sudo", "true"}, []string{"true"}},
+		{"bare sudo", []string{"sudo"}, []string{"sudo"}},
+		// incus exec runs as root, but sudo flags change the user or the
+		// environment: keep the whole command.
+		{"sudo -u", []string{"sudo", "-u", "builder", "id"}, []string{"sudo", "-u", "builder", "id"}},
+		{"sudo -n", []string{"sudo", "-n", "true"}, []string{"sudo", "-n", "true"}},
+		{"sudo --", []string{"sudo", "--", "true"}, []string{"sudo", "--", "true"}},
+		{"sudo --user=builder", []string{"sudo", "--user=builder", "id"}, []string{"sudo", "--user=builder", "id"}},
+		{"only one sudo", []string{"sudo", "sudo", "true"}, []string{"sudo", "true"}},
+		{"sudo in the middle", []string{"env", "sudo", "true"}, []string{"env", "sudo", "true"}},
+		{"sudo by path", []string{"/usr/bin/sudo", "true"}, []string{"/usr/bin/sudo", "true"}},
+		{"other case", []string{"SUDO", "true"}, []string{"SUDO", "true"}},
+		{"sudo prefix", []string{"sudoedit", "/etc/hosts"}, []string{"sudoedit", "/etc/hosts"}},
+		{"sudo with shell script", []string{"sudo", "sh", "-c", "echo -n hi"}, []string{"sh", "-c", "echo -n hi"}},
+		{"sudo then empty argument", []string{"sudo", ""}, []string{""}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var orig []string
+			if tc.in != nil {
+				orig = append([]string{}, tc.in...)
+			}
+			got := stripLeadingSudo(tc.in)
+			if (got == nil) != (tc.want == nil) || !slices.Equal(got, tc.want) {
+				t.Errorf("stripLeadingSudo(%q) = %q, want %q", tc.in, got, tc.want)
+			}
+			if !slices.Equal(tc.in, orig) {
+				t.Errorf("stripLeadingSudo changed its input: %q, was %q", tc.in, orig)
+			}
+		})
 	}
 }

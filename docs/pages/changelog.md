@@ -8,6 +8,8 @@ User-visible changes in each packmule release, newest first.
 
 ## Unreleased (main)
 
+- **Find a systemd user manager that lacks the `incus-admin` group.** A process keeps the groups it started with. If `user@UID.service` started before the user joined `incus-admin`, the agent service it starts cannot open the Incus socket and logs `cannot connect to Incus daemon` every pass, while `packmule doctor` in a new login works. On Linux with `host.backend: incus`, `packmule doctor` now fails with an `agent service:` line when the manager lacks the socket's group, and `packmule service install` prints a warning. Both say to run `sudo systemctl restart user@UID.service`. The `cannot connect to Incus daemon` error now also says why when `/etc/group` lists the user in the socket's group. Under the user manager it gives the same advice, and in a login session it says to log out and back in.
+
 ## v0.9.2
 
 - **Host preference in coordinator routing (`host.preference`).** Hosts can set an integer `host.preference` (default `0`). The coordinator ranks hosts by preference before warm slots, so a slower machine with a negative preference takes jobs only when faster hosts are full. Agents send `preference` only to a coordinator that advertises `host_preference` in its heartbeat features. Older agents count as `0`. Upgrade the coordinator first.
