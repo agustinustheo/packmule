@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/agustinustheo/packmule/internal/config"
+	"github.com/agustinustheo/packmule/internal/incus"
 	"github.com/agustinustheo/packmule/internal/lima"
 	"github.com/agustinustheo/packmule/internal/state"
 )
@@ -617,6 +618,11 @@ func (a *app) cmdService(ctx context.Context, args []string) (int, error) {
 				return 1, err
 			}
 			fmt.Fprintf(a.stdout, "Installed and started %s.\nPATH: %s\nLogs: journalctl --user -u packmule-agent -f\nTo keep it running after you log out: sudo loginctl enable-linger %s\n", unitPath, svcPath, os.Getenv("USER"))
+			if cfg.IsIncus() {
+				if h := incus.NewAccessProbe(incusFor(cfg, io.Discard).SocketPath()).ManagerHint(ctx); h != "" {
+					fmt.Fprintf(a.stderr, "warning: %s\n", h)
+				}
+			}
 		} else {
 			if err := reloadLaunchd(ctx, a.stderr, strconv.Itoa(os.Getuid()), unitPath, execLaunchctl); err != nil {
 				return 1, err

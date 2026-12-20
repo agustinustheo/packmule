@@ -312,6 +312,13 @@ func (a *app) cmdDoctor(ctx context.Context, args []string) (int, error) {
 		if unitPath, uerr := serviceUnitPath(home, runtime.GOOS); uerr == nil {
 			exe, _ := os.Executable()
 			checkServicePath(unitPath, runtime.GOOS, runtime.GOARCH, cfg, exe, exec.LookPath, os.Stat, add, warn)
+			// A process keeps the groups it started with. Doctor runs in a
+			// new login, so check the manager that starts the agent service.
+			if _, serr := os.Stat(unitPath); serr == nil && useIncus && runtime.GOOS == "linux" {
+				if h := incus.NewAccessProbe(incusFor(cfg, io.Discard).SocketPath()).ManagerHint(ctx); h != "" {
+					add(false, "agent service: %s", h)
+				}
+			}
 		}
 	}
 

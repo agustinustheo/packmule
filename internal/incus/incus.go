@@ -62,6 +62,7 @@ type Driver struct {
 	mu                       sync.Mutex
 	hc                       *http.Client
 	cachedStorage, cachedNet string
+	access                   *AccessProbe // nil: probe the real host
 }
 
 var _ vm.Driver = (*Driver)(nil)
@@ -215,7 +216,17 @@ func (d *Driver) rawReq(ctx context.Context, method, path string, scoped bool, b
 	}
 	resp, err := d.client().Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("cannot connect to Incus daemon at %s: %w (ensure incus is installed, running, and your user is in the incus-admin group)", d.socketPath(), err)
+		hint := "ensure incus is installed, running, and your user is in the incus-admin group"
+		if errors.Is(err, os.ErrPermission) {
+			p := d.access
+			if p == nil {
+				p = NewAccessProbe(d.socketPath())
+			}
+			if h := p.SelfHint(); h != "" {
+				hint = h
+			}
+		}
+		return nil, fmt.Errorf("cannot connect to Incus daemon at %s: %w (%s)", d.socketPath(), err, hint)
 	}
 	return resp, nil
 }
