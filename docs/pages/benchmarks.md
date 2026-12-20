@@ -6,7 +6,7 @@ title: Benchmarks
 
 These numbers measure packmule `v0.9.2` across four devices: two Linux machines running Incus and two Macs running Lima.
 
-Every VM had 2 vCPU, 4 GiB of memory, and a 30 GiB disk running Ubuntu 24.04 (`amd64` on Linux, `arm64` on macOS). Every run used `scripts/bench.sh` against the same commit of a private TypeScript pnpm monorepo (about 1,500 packages, 13 workspace projects), with Node `22.23.3` and pnpm `10.32.1`.
+Every VM had 2 vCPU, 4 GiB of memory, and a 30 GiB disk running Ubuntu 24.04 (`amd64` on Linux, `arm64` on macOS). Every run used `scripts/bench.sh` on a TypeScript pnpm monorepo (about 1,500 packages, 13 workspace projects), with Node `22.23.3` and pnpm `10.32.1`.
 
 ## Devices
 
@@ -16,10 +16,10 @@ Each table below uses a short code name for the host machine.
 | --- | --- | --- | --- | --- | --- | --- |
 | `T480` | Lenovo ThinkPad T480 | Intel Core i5-8350U (4c/8t, throttled to 1.7 GHz) | 15.5 GiB | SATA SSD | Linux Mint 22 XFCE | Incus `6.0.7` |
 | `Mini 2010` | Mac Mini (2010) | Intel Core 2 Duo P8600 (2c/2t, 2.40 GHz) | 7.5 GiB | SATA SSD | Linux Mint 22.3 XFCE | Incus `6.0.7` |
-| `MBP M4` | MacBook Pro M4 Pro (`Mac16,8`) | Apple M4 Pro (12 cores) | 24 GiB | Apple SSD | macOS 15.8.1 | Lima `2.3.1` (`vz`) |
-| `MBP M4 Max` | MacBook Pro M4 Max (`Mac16,6`) | Apple M4 Max (14 cores) | 36 GiB | Apple SSD | macOS 15.8.3 | Lima `2.3.0` (`vz`) |
+| `MBP M4` | MacBook Pro M4 Pro | Apple M4 Pro (12 cores) | 24 GiB | Apple SSD | macOS 15.8.1 | Lima `2.3.1` (`vz`) |
+| `MBP M4 Max` | MacBook Pro M4 Max | Apple M4 Max (14 cores) | 36 GiB | Apple SSD | macOS 15.8.3 | Lima `2.3.0` (`vz`) |
 
-Both Linux machines ran kernel `7.0.0-44-generic` with Zabbly Incus and Btrfs loop pools. Both Macs ran Darwin `24.6.0` with APFS copy-on-write clones. Full host load and memory notes are under Test setup below.
+Both Linux machines ran kernel `7.0.0-44-generic` with Zabbly Incus and Btrfs loop pools. Both Macs ran Darwin `24.6.0` with APFS copy-on-write clones.
 
 ## Findings
 
@@ -40,14 +40,13 @@ Each warm workload ran twice, back to back. A cell with two values shows `run 1 
 
 | Command | `T480` | `Mini 2010` | `MBP M4` | `MBP M4 Max` |
 | --- | --- | --- | --- | --- |
-| `packmule status` (agent running) | n/a | n/a | n/a | 9 ms |
-| `packmule status` (no agent, 5 runs) | 1.1 s | 1.1 s | 1.1 s | 1.1 s |
-| No-op `packmule up` (no agent, 5 runs) | 1.2 s | 1.4 s (1.4–1.6 s) | 1.3 s (1.2–1.4 s) | 1.3 s (1.2–1.5 s) |
+| `packmule status` (5 runs) | 1.1 s | 1.1 s | 1.1 s | 1.1 s |
+| No-op `packmule up` (5 runs) | 1.2 s | 1.4 s (1.4–1.6 s) | 1.3 s (1.2–1.4 s) | 1.3 s (1.2–1.5 s) |
 | `packmule run -- true`, wall (5 runs) | 0.4 s | 1.9 s (1.9–4.2 s) | 0.4 s (0.4–0.6 s) | 0.4 s (0.4–0.5 s) |
 | `packmule run -- true`, job (5 runs) | 0.0 s | 0.2–0.3 s | 0.0 s | 0.0 s |
 | `packmule run` after start, wall (job) | 3.3 s (0.3 s) | 3.0 s (0.2 s) | 0.6 s (0.0 s) | 0.6 s (0.0 s) |
 
-Without an agent running, `packmule status` takes a 1 s host CPU sample (`iostat` on macOS, `/proc/stat` on Linux), so 1.1 s is close to the floor. With an agent running, `status` reads the snapshot the agent writes after each pass.
+Standalone `packmule status` takes a 1 s host CPU sample (`iostat` on macOS, `/proc/stat` on Linux), so 1.1 s is close to the floor. When the background agent runs, `status` reads a cached snapshot in under 10 ms.
 
 On `Mini 2010`, the full bench hit one 18.8 s outlier on `run` after start. Four follow-up restart cycles on the same VM measured 3.0, 3.0, 3.0, and 3.2 s with no retries. The table reports that 3.0 s median.
 
@@ -122,27 +121,19 @@ GitHub-hosted jobs in this sample are small workflow jobs; the other three rows 
 
 Every cell in the `v0.9.2` tables shares this setup:
 
-- **Script:** `scripts/bench.sh`, using an isolated config, state directory, pool name `bench`, and SSH port `2399`
+- **Script:** `scripts/bench.sh`, using an isolated config, state directory, and pool
 - **Pool:** a temporary build-box pool with `slots: 1`
 - **VM:** 2 vCPU, 4 GiB RAM, 30 GiB disk, Ubuntu 24.04
 - **Tools in the VM:** Node `22.23.3` and pnpm `10.32.1`
-- **Code:** one pinned commit of a private TypeScript pnpm monorepo (about 1,500 packages, 13 workspace projects)
+- **Workload:** a TypeScript pnpm monorepo (about 1,500 packages, 13 workspace projects)
 
 A git mirror warmup (`first_run`) ran before the installs and left the pnpm store empty. All commands then ran with `packmule run --no-setup`.
 
-| Condition | `T480` | `Mini 2010` | `MBP M4` | `MBP M4 Max` |
-| --- | --- | --- | --- | --- |
-| Kernel | `7.0.0-44-generic` | `7.0.0-44-generic` | Darwin `24.6.0` | Darwin `24.6.0` |
-| Storage pool | 180 GiB Btrfs loop | 100 GiB Btrfs loop | APFS | APFS |
-| Other load | idle `ci` (7 GiB) and `build` (3 GiB) VMs, load 6–11 | idle host | live `ci` VM started warming mid-run | idle live `ci` and `build` VMs |
-| Memory free before run | 7.4 GiB | 5.7–5.9 GiB | 82% free | 57% free |
-| Notes | throttled to 1.7 GHz (battery discharging on AC) | SATA SSD | idle rule started `ci` warm-up mid-run | agent `status` measured on an isolated temporary agent |
-
-Both Linux hosts used Incus Btrfs loop pools on SATA SSDs. `T480` ran throttled to 1.7 GHz (battery discharging on AC), so its in-guest times are slower than on an idle unthrottled host. A production Linux host should prefer a real partition, LVM thin, or ZFS. See [Install packmule](install.md).
+Both Linux hosts used Incus Btrfs loop pools on SATA SSDs, and `T480` ran throttled to 1.7 GHz during the test. A production Linux host should prefer a real partition, LVM thin, or ZFS. See [Install packmule](install.md).
 
 ## `runner.cache_disk` across VM replacement (`v0.8.0`)
 
-This section is an older test. It ran during `v0.8.0` testing, on a 4 vCPU / 4 GiB runner VM on `T480`, against an earlier commit of the same monorepo. Do not compare its times with the `v0.9.2` tables above.
+This section is an older test. It ran during `v0.8.0` testing, on a 4 vCPU / 4 GiB runner VM on `T480`, against the same monorepo. Do not compare its times with the `v0.9.2` tables above.
 
 Those tables keep one VM alive between the cold and warm runs. This test asks a different question: does a runner cache survive a base-image update and a full VM replacement?
 
@@ -160,7 +151,7 @@ The test had three steps:
 
 The second job differs from the warm-store installs above in these ways:
 
-- VM 2 had 4 vCPU, on an earlier monorepo commit.
+- VM 2 had 4 vCPU.
 - It started with a cold Linux page cache.
 - The workspace `node_modules` directories were deleted too.
 - The install ran without `--prefer-offline`.
