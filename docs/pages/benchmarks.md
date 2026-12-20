@@ -23,11 +23,7 @@ Both Linux machines ran kernel `7.0.0-44-generic` with Zabbly Incus and Btrfs lo
 
 ## Findings
 
-1. **Packmule overhead stays small on every device.** With the agent running on `MBP M4 Max`, `packmule status` returns in 9 ms. Without an agent, `status` takes 1.1 s and a no-op `packmule up` takes 1.2–1.4 s on every host.
-2. **Short build-box jobs finish in under half a second on modern hosts.** Warm `packmule run -- true` takes 0.4 s wall time on `T480`, `MBP M4`, and `MBP M4 Max`, and 1.9 s on `Mini 2010`. Peak memory is 2 MiB on every device.
-3. **A warm cache matters more than the machine.** Installing into an empty pnpm store takes about 3 minutes on Linux and 19–24 s on macOS, peaking near 2.8 GiB. With a warm store, installs drop to 25–42 s on Linux and 2.8–4.8 s on macOS.
-4. **Apple Silicon runs warm checks 3–10× faster.** With the same 2 vCPU / 4 GiB VM, `MBP M4` and `MBP M4 Max` finish `format:check` in 12–19 s and `lint:rules:test` in 29–43 s. The Linux machines take 1m 39s–2m 58s and 2m 04s–5m 19s.
-5. **Live CI dispatch takes 3 seconds.** Across 870 `bitsentry/monorepo` GitHub Actions jobs, packmule started jobs in a 3 s median queue time, compared to 6 s on Blacksmith 4 vCPU and 7 s on GitHub-hosted runners.
+Packmule adds under half a second to warm `packmule run` jobs on modern hosts, and live CI dispatch starts in 3 s (about twice as fast as Blacksmith or GitHub-hosted runners). Warm caches matter more than hardware on every machine, cutting installs by roughly 5–8×. For CPU-heavy checks, the M4 Macs finish 3–10× faster than the older Intel Linux boxes in the same 2 vCPU / 4 GiB VM.
 
 ## Results (`v0.9.2`, 2 vCPU / 4 GiB)
 
