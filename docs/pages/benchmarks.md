@@ -6,7 +6,7 @@ title: Benchmarks
 
 These numbers measure packmule `v0.9.2` across four devices: two Linux machines running Incus and two Macs running Lima.
 
-Every VM had 2 vCPU, 4 GiB of memory, and a 30 GiB disk running Ubuntu 24.04 (`amd64` on Linux, `arm64` on macOS). Every run used `scripts/bench.sh` on commit `f9ac8d1d4` of `bitsentry/monorepo`, with Node `22.23.3` and pnpm `10.32.1`.
+Every VM had 2 vCPU, 4 GiB of memory, and a 30 GiB disk running Ubuntu 24.04 (`amd64` on Linux, `arm64` on macOS). Every run used `scripts/bench.sh` against the same commit of a private TypeScript pnpm monorepo (about 1,500 packages, 13 workspace projects), with Node `22.23.3` and pnpm `10.32.1`.
 
 ## Devices
 
@@ -107,7 +107,7 @@ Both checks ran after the install. The table shows job time.
 
 ## Live CI jobs
 
-This table summarizes 870 `bitsentry/monorepo` GitHub Actions jobs read from the GitHub API (`created` to `started` for queue time, `started` to `completed` for run time).
+This table summarizes 870 GitHub Actions jobs from the same monorepo, read from the GitHub API (`created` to `started` for queue time, `started` to `completed` for run time).
 
 | Runner | Jobs | Queue median / p90 | Run median / p90 |
 | --- | --- | --- | --- |
@@ -126,7 +126,7 @@ Every cell in the `v0.9.2` tables shares this setup:
 - **Pool:** a temporary build-box pool with `slots: 1`
 - **VM:** 2 vCPU, 4 GiB RAM, 30 GiB disk, Ubuntu 24.04
 - **Tools in the VM:** Node `22.23.3` and pnpm `10.32.1`
-- **Code:** the exact tree of `bitsentry/monorepo` commit `f9ac8d1d4`
+- **Code:** one pinned commit of a private TypeScript pnpm monorepo (about 1,500 packages, 13 workspace projects)
 
 A git mirror warmup (`first_run`) ran before the installs and left the pnpm store empty. All commands then ran with `packmule run --no-setup`.
 
@@ -142,11 +142,11 @@ Both Linux hosts used Incus Btrfs loop pools on SATA SSDs. `T480` ran throttled 
 
 ## `runner.cache_disk` across VM replacement (`v0.8.0`)
 
-This section is an older test. It ran during `v0.8.0` testing, on a 4 vCPU / 4 GiB runner VM on `T480`, on commit `578ba031d`. Do not compare its times with the `v0.9.2` tables above.
+This section is an older test. It ran during `v0.8.0` testing, on a 4 vCPU / 4 GiB runner VM on `T480`, against an earlier commit of the same monorepo. Do not compare its times with the `v0.9.2` tables above.
 
 Those tables keep one VM alive between the cold and warm runs. This test asks a different question: does a runner cache survive a base-image update and a full VM replacement?
 
-It ran two `bitsentry/monorepo` CI installs on `T480`, with this runner pool:
+It ran two CI installs on `T480`, with this runner pool:
 
 - **Backend:** Zabbly `incus 6.0.7`
 - **VM:** 4 vCPU, 4 GiB
@@ -160,17 +160,17 @@ The test had three steps:
 
 The second job differs from the warm-store installs above in these ways:
 
-- VM 2 had 4 vCPU, on commit `578ba031d`.
+- VM 2 had 4 vCPU, on an earlier monorepo commit.
 - It started with a cold Linux page cache.
 - The workspace `node_modules` directories were deleted too.
 - The install ran without `--prefer-offline`.
 
-The table compares those two single runs with earlier `bitsentry/monorepo` CI runs on `T480`. The earlier runs used other commits and cache states. The last row is an earlier standalone Incus runner that packmule did not manage.
+The table compares those two single runs with earlier CI runs on `T480`. The earlier runs used other commits and cache states. The last row is an earlier standalone Incus runner that packmule did not manage.
 
 | `T480` CI scenario | Setup | `pnpm install` |
 | --- | --- | --- |
-| Incus `runner.cache_disk`, cold slot on VM 1 | `v0.8.0`, 4 vCPU / 4 GiB, `578ba031d` | 1.52 min (`1m 30.9s`) |
-| Incus `runner.cache_disk`, first job on VM 2 after the replacement | `v0.8.0`, 4 vCPU / 4 GiB, `578ba031d` | 0.78 min (`46.6 s`) |
+| Incus `runner.cache_disk`, cold slot on VM 1 | `v0.8.0`, 4 vCPU / 4 GiB | 1.52 min (`1m 30.9s`) |
+| Incus `runner.cache_disk`, first job on VM 2 after the replacement | `v0.8.0`, 4 vCPU / 4 GiB | 0.78 min (`46.6 s`) |
 | Lima runners, historical median | other commits and cache states | 2.2 min |
 | Lima runners, historical worst | other commits and cache states | 7.0 min |
 | Lima runners, historical cold slot | other commits and cache states | 5.9–6.8 min |
