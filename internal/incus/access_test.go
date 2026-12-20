@@ -157,18 +157,19 @@ func TestManagerHintStaleManager(t *testing.T) {
 
 func TestManagerHintNoHint(t *testing.T) {
 	cases := map[string]func(h *fakeHost){
-		"manager has the group":     func(h *fakeHost) { h.manager = procStatus("1000", "1000", "4 27 990 1000") },
-		"no manager runs":           func(h *fakeHost) { h.managerPID = 0 },
-		"systemctl fails":           func(h *fakeHost) { h.managerErr = errors.New("no systemd") },
-		"manager status unreadable": func(h *fakeHost) { h.manager = nil },
-		"manager of another user":   func(h *fakeHost) { h.manager = procStatus("0", "0", "") },
-		"no socket":                 func(h *fakeHost) { h.statErr = os.ErrNotExist },
-		"world-writable socket":     func(h *fakeHost) { h.perm.Mode = 0o666 },
-		"self status unreadable":    func(h *fakeHost) { h.self = []byte("garbage") },
-		"user is not in the group":  func(h *fakeHost) { h.self = procStatus("1000", "1000", "4 27 1000"); h.account = []uint32{4, 27, 1000} },
-		"user left the group":       func(h *fakeHost) { h.account = []uint32{4, 27, 1000} },
-		"group may not write":       func(h *fakeHost) { h.perm.Mode = 0o606 },
-		"account lookup fails":      func(h *fakeHost) { h.self = procStatus("1001", "1001", ""); h.manager = procStatus("1001", "1001", "") },
+		"manager has the group":       func(h *fakeHost) { h.manager = procStatus("1000", "1000", "4 27 990 1000") },
+		"no manager runs":             func(h *fakeHost) { h.managerPID = 0 },
+		"systemctl fails":             func(h *fakeHost) { h.managerErr = errors.New("no systemd") },
+		"manager status unreadable":   func(h *fakeHost) { h.manager = nil },
+		"manager of another user":     func(h *fakeHost) { h.manager = procStatus("0", "0", "") },
+		"no socket":                   func(h *fakeHost) { h.statErr = os.ErrNotExist },
+		"world-writable socket":       func(h *fakeHost) { h.perm.Mode = 0o666 },
+		"self status unreadable":      func(h *fakeHost) { h.self = []byte("garbage") },
+		"user is not in the group":    func(h *fakeHost) { h.self = procStatus("1000", "1000", "4 27 1000"); h.account = []uint32{4, 27, 1000} },
+		"user left the group":         func(h *fakeHost) { h.account = []uint32{4, 27, 1000} },
+		"left the group after newgrp": func(h *fakeHost) { h.self = procStatus("1000", "990", "4 27 1000"); h.account = []uint32{4, 27, 1000} },
+		"group may not write":         func(h *fakeHost) { h.perm.Mode = 0o606 },
+		"account lookup fails":        func(h *fakeHost) { h.self = procStatus("1001", "1001", ""); h.manager = procStatus("1001", "1001", "") },
 	}
 	for name, mutate := range cases {
 		h := newFakeHost()

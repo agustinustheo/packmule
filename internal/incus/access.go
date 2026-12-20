@@ -189,7 +189,9 @@ func (p *AccessProbe) accountHasGroup() (perm socketPerm, self procCreds, ok boo
 	if err != nil {
 		return perm, self, false
 	}
-	return perm, self, perm.canConnect(procCreds{UID: self.UID, GID: self.GID, Groups: groups})
+	// Only the account's groups count: after `newgrp`, this process's own
+	// GID can be a group that the account no longer has.
+	return perm, self, self.UID != perm.UID && slices.Contains(groups, perm.GID)
 }
 
 // systemd stops a manager that no session uses only after
