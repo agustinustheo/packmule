@@ -130,7 +130,7 @@ GitHub-hosted jobs in this sample are small workflow jobs; the other three rows 
 
 Every cell in the `v0.9.1` vs `v0.9.2` tables shares this setup:
 
-- **packmule:** `v0.9.1` (`3994104`) vs `v0.9.2` candidate (`a70ef6c` on T480 and `mbp-max`, `229bf7c` on Mac Mini; identical production code)
+- **packmule:** `v0.9.1` (`3994104`) vs `v0.9.2` (`a70ef6c` on T480 and `mbp-max`, `229bf7c` on Mac Mini; the release adds only the SSH keepalive change)
 - **Script:** `scripts/bench.sh`, which uses an isolated config, state directory, pool name `bench`, and SSH port `2399`
 - **Pool:** a temporary build-box pool with `slots: 1`
 - **VM:** 2 vCPU, 4 GiB RAM, 30 GiB disk, Ubuntu 24.04
@@ -149,9 +149,9 @@ A git mirror warmup (`first_run`) ran before the installs and left the pnpm stor
 | Backend | Zabbly `incus 6.0.7`, 180 GiB Btrfs loop pool | Zabbly `incus 6.0.7`, 100 GiB Btrfs loop pool | Lima `2.3.0` with `vz` |
 | Other load | live `ci` (7 GiB) and `build` (3 GiB) VMs, zero live CI jobs, load 6–11 | idle host | idle live `ci` and `build` VMs |
 | Memory available before a run | `7.6 GiB` (`v0.9.1`), `7.4 GiB` (`v0.9.2`) | `5.7–5.9 GiB` | `80%` free (`v0.9.1`), `57%` free (`v0.9.2`) |
-| Notes | battery-care throttling during the pair | SATA SSD; `v0.9.1` passed on 3rd try | `status` with agent measured on an isolated temporary agent |
+| Notes | throttled to 1.7 GHz (battery discharging on AC) | SATA SSD; `v0.9.1` passed on 3rd try | `status` with agent measured on an isolated temporary agent |
 
-Both Linux hosts used Incus Btrfs loop pools on SATA SSDs. The T480 ran under battery-care throttling during the pair, so its in-guest times are slower than on an idle unthrottled host. Each host ran both versions back to back under the same load. A production Linux host should prefer a real partition, LVM thin, or ZFS. See [Install packmule](install.md).
+Both Linux hosts used Incus Btrfs loop pools on SATA SSDs. The T480 ran throttled to 1.7 GHz (battery discharging on AC) during the pair, so its in-guest times are slower than on an idle unthrottled host. Each host ran both versions back to back under the same load. A production Linux host should prefer a real partition, LVM thin, or ZFS. See [Install packmule](install.md).
 
 ## `runner.cache_disk` across VM replacement (`v0.8.0`)
 
