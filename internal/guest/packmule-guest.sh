@@ -641,7 +641,7 @@ cmd_drop_caches() {
 
 ensure_builder_cgroup() {
   [[ -d $systemd_dir ]] || return 0
-  local buid dropin want changed=0 pending=/run/packmule/builder-cgroup-pending
+  local buid dropin want total reserve changed=0 pending=/run/packmule/builder-cgroup-pending
   buid=$(id -u builder 2>/dev/null) || return 0
   dropin=/etc/systemd/system/user@.service.d/60-packmule.conf
   want=$'[Service]\nDelegate=memory pids cpu io\n'
@@ -653,6 +653,12 @@ ensure_builder_cgroup() {
       printf 'packmule-guest: warning: cannot write %s\n' "$dropin" >&2
     fi
   fi
+  # Jobs that outgrow the VM must not starve sshd, networkd and the VM agent:
+  # keep 640 MiB for them, or a quarter of a small VM.
+  total=$(awk '/^MemTotal:/ {print $2}' /proc/meminfo)
+  reserve=$((total / 4 < 655360 ? total / 4 : 655360))
+  systemctl set-property "user-${buid}.slice" "MemoryMax=$((total - reserve))K" >/dev/null 2>&1 ||
+    printf 'packmule-guest: warning: cannot limit the memory of the builder user\n' >&2
   [[ -f /var/lib/systemd/linger/builder ]] || loginctl enable-linger builder >/dev/null 2>&1 || true
   if ((changed)) || [[ -f $pending ]]; then
     if [[ $(builder_jobs) -eq 0 ]]; then

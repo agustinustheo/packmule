@@ -1378,7 +1378,7 @@ func (m *Manager) apply(ctx context.Context, pool *config.Pool, plan Plan, views
 	for _, name := range plan.Restart {
 		addr := buildboxAddr(m.Cfg != nil && m.Cfg.IsIncus(), pool, name, byName[name].Address)
 		m.long(ctx, name, "restart", func(ctx context.Context) error {
-			m.Log.Printf("%s: its port %s has refused connections for %.0f minutes; restarting it", name, addr, portClosedAfter.Minutes())
+			m.Log.Printf("%s: its port %s has been unreachable for %.0f minutes; restarting it", name, addr, portClosedAfter.Minutes())
 			if err := m.VM.Stop(ctx, name); err != nil {
 				m.Log.Printf("%s: %v; stopping it with --force", name, err)
 				if err := m.VM.ForceStop(ctx, name); err != nil {

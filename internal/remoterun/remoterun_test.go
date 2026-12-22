@@ -1301,3 +1301,33 @@ func TestRunSyncRepoCleansAllDirtyStates(t *testing.T) {
 		t.Fatalf("index.lock: want exit %d and nothing run, got %d %v %q", codeCheckout, code, err, out)
 	}
 }
+
+// Clients that wait for a busy box must not push or hold sessions on every
+// retry: many of them together used up the sessions of the box's SSH server.
+func TestRunOnlyChecksABusyBoxOnRetries(t *testing.T) {
+	dir := t.TempDir()
+	sshLog := filepath.Join(dir, "ssh.log")
+	sshPath := filepath.Join(dir, "ssh")
+	write(t, sshPath, "#!/bin/bash\nprintf '%s\\n' \"$*\" >> \"$SSH_LOG\"\n[[ $* == *' check '* ]] && exit 76\nexit 1\n")
+	os.Chmod(sshPath, 0o755)
+	t.Setenv("SSH_LOG", sshLog)
+	code, _, errOut, err := runWith(t, sshPath, newRepo(t), func(o *Options) {
+		o.Timeout = 500 * time.Millisecond
+		o.RetryEvery = 20 * time.Millisecond
+	}, "true")
+	if code != codeWorktreeBusy || !errors.Is(err, ErrNothingRan) {
+		t.Fatalf("code=%d err=%v\n%s", code, err, errOut)
+	}
+	b, _ := os.ReadFile(sshLog)
+	checks := 0
+	for _, ln := range strings.Split(strings.TrimSpace(string(b)), "\n") {
+		if strings.Contains(ln, " check ") {
+			checks++
+		} else if !strings.Contains(ln, " -O ") {
+			t.Fatalf("a retry against a busy box ran %q", ln)
+		}
+	}
+	if checks < 2 {
+		t.Fatalf("want a check on each round, got:\n%s", b)
+	}
+}

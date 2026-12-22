@@ -1576,6 +1576,18 @@ pools:
 	if !v.PortClosed {
 		t.Fatalf("a refused connection must count as a closed port: %+v", v)
 	}
+	// No route to the host means a lost guest address only where Incus forwards
+	// the port to the guest. On Lima it can mean that listen is down.
+	unreachable := func(context.Context, string) error { return syscall.EHOSTUNREACH }
+	for backend, closed := range map[string]bool{config.BackendLima: false, config.BackendIncus: true} {
+		im := &Manager{Cfg: &config.Config{Host: config.Host{Backend: backend}}, DialPort: unreachable, Log: m.Log}
+		im.init()
+		iv := VMView{Name: v.Name, Address: "10.0.0.2"}
+		im.checkPort(t.Context(), pool, &iv, now, true)
+		if iv.PortClosed != closed {
+			t.Fatalf("%s: no route to host: PortClosed = %v, want %v", backend, iv.PortClosed, closed)
+		}
+	}
 	// A timeout between two refusals starts the count again.
 	refuse := m.DialPort
 	m.DialPort = func(context.Context, string) error { return context.DeadlineExceeded }

@@ -72,6 +72,7 @@ if [ ! -f "$stamp" ]; then
 Port 22
 Port 2222
 AddressFamily inet
+MaxSessions 64
 Match LocalPort 2222
   AllowUsers builder
   AuthorizedKeysFile /etc/packmule/authorized_keys/%u

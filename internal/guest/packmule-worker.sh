@@ -20,7 +20,7 @@ if [[ ${1:-} == _scope ]]; then
   printf '__PACKMULE_STARTED_%s__\n' "$token" >&2
   set +e
   (
-    printf '50\n' > /proc/self/oom_score_adj 2>/dev/null || true
+    printf '500\n' > /proc/self/oom_score_adj 2>/dev/null || true
     exec setsid bash -lc "$cmd" < /dev/null
   ) &
   jpid=$!
