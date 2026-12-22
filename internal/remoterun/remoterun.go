@@ -136,11 +136,11 @@ func Run(ctx context.Context, o Options) (int, error) {
 		if round > 0 {
 			wait = 20
 		}
-		// When multiple targets exist and wait == 0, probe them concurrently first
-		// so an offline or busy first target never stalls selection.
+		// When multiple targets exist, probe them concurrently first so an offline
+		// or busy first target never stalls selection.
 		targets := o.Targets
 		var preResults []probeResult
-		if len(targets) > 1 && wait == 0 {
+		if len(targets) > 1 {
 			preResults = probeTargets(ctx, o, targets, job, known.Name())
 		}
 		var causes []string
@@ -673,10 +673,8 @@ func tryTarget(ctx context.Context, o Options, t Target, j *job, known string, w
 	var pr probeResult
 	if pre != nil {
 		pr = *pre
-	} else if wait == 0 {
-		pr = probeOne(ctx, o, t, j, base)
 	} else {
-		pr.legacy = true
+		pr = probeOne(ctx, o, t, j, base)
 	}
 	if pr.err != nil {
 		return pr.code, false, pr.err

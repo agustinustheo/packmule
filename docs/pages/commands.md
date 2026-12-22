@@ -19,7 +19,7 @@ Pass `--config FILE` (`-c FILE`) before the command. Default lookup: `$PACKMULE_
 | `down [POOL...]` | Scale all or named pools to `0` VMs and hold them there. |
 | `destroy [--yes] [POOL...]` | Unregister runners, then delete VMs, base images, and pool cache disks. |
 | `run [flags] -- CMD...` | Run `CMD` in a build box on a Git checkout snapshot. |
-| `status [--json]` | Show pools, VMs, slots, jobs, memory, leftover base VMs, stray VMs and disks, disk caps/pressure, and host capacity (`"PortClosed": true` when SSH refuses). |
+| `status [--json]` | Show pools, VMs, slots, jobs, memory, leftover base VMs, stray VMs and disks, disk caps/pressure, and host capacity (`"PortClosed": true` when SSH cannot be reached). |
 | `targets [--address HOST]` | Print `remote.targets` YAML for other machines. |
 | `key` | Print this machine's build box SSH public key. |
 | `shell VM [CMD...]` | Open a shell or run a command inside a VM. |

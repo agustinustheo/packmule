@@ -245,14 +245,14 @@ func Decide(in Input) Plan {
 		case provisioning(v):
 			plan.note("%s is still provisioning; waiting before acting on its closed port", v.Name)
 		case v.PortClosedFor < portClosedAfter:
-			plan.note("%s runs, but its port refuses connections; checking it again on each pass", v.Name)
+			plan.note("%s runs, but its port cannot be reached; checking it again on each pass", v.Name)
 		case v.Guest == nil:
-			plan.note("%s: its port has refused connections for %.0f minutes, but its status cannot be read; waiting until it can", v.Name, portClosedAfter.Minutes())
+			plan.note("%s: its port has been unreachable for %.0f minutes, but its status cannot be read; waiting until it can", v.Name, portClosedAfter.Minutes())
 		case v.activeWork():
-			plan.note("%s: its port has refused connections for %.0f minutes, but a job runs in it; restarting it after the job", v.Name, portClosedAfter.Minutes())
+			plan.note("%s: its port has been unreachable for %.0f minutes, but a job runs in it; restarting it after the job", v.Name, portClosedAfter.Minutes())
 		case in.Verdict.Allow:
 			plan.Restart = append(plan.Restart, v.Name)
-			plan.note("%s: its port has refused connections for %.0f minutes; restarting it to reopen the port", v.Name, portClosedAfter.Minutes())
+			plan.note("%s: its port has been unreachable for %.0f minutes; restarting it to reopen the port", v.Name, portClosedAfter.Minutes())
 		}
 	}
 	if !in.Verdict.Allow {

@@ -1569,15 +1569,30 @@ pools:
 	if v.PortClosed || len(m.portClosedAt) != 0 {
 		t.Fatalf("a timeout counted as a closed port: %+v", v)
 	}
-	m.DialPort = func(_ context.Context, addr string) error {
+	refuse := func(_ context.Context, addr string) error {
 		return fmt.Errorf("dial tcp %s: connect: %w", addr, syscall.ECONNREFUSED)
 	}
+	m.DialPort = refuse
 	m.checkPort(t.Context(), pool, &v, now, true)
 	if !v.PortClosed {
 		t.Fatalf("a refused connection must count as a closed port: %+v", v)
 	}
+	// No route to the host means a lost guest address only where Incus forwards
+	// the port to the guest. On Lima it can mean that listen is down.
+	m.DialPort = func(context.Context, string) error { return syscall.EHOSTUNREACH }
+	for _, c := range []struct {
+		backend, address string
+		closed           bool
+	}{{config.BackendLima, "", false}, {config.BackendIncus, "10.0.0.2", true}, {config.BackendIncus, "", true}} {
+		m.Cfg.Host.Backend = c.backend
+		v = VMView{Name: "packmule-build-1", Address: c.address}
+		m.checkPort(t.Context(), pool, &v, now, true)
+		if v.PortClosed != c.closed {
+			t.Fatalf("no route to host, %+v: PortClosed = %v", c, v.PortClosed)
+		}
+	}
+	m.Cfg.Host.Backend = config.BackendLima
 	// A timeout between two refusals starts the count again.
-	refuse := m.DialPort
 	m.DialPort = func(context.Context, string) error { return context.DeadlineExceeded }
 	m.checkPort(t.Context(), pool, &VMView{Name: v.Name}, now.Add(time.Minute), true)
 	m.DialPort = refuse

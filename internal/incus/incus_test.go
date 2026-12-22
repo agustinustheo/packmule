@@ -85,7 +85,7 @@ func TestRenderCloudInitAndSpecHash(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"driver: virtio_net", "dhcp-identifier: mac", "use-dns: false", "1.1.1.1", "8.8.8.8"} {
+	for _, want := range []string{"driver: virtio_net", "dhcp-identifier: mac", "critical: true", "use-dns: false", "1.1.1.1", "8.8.8.8"} {
 		if !strings.Contains(nc, want) {
 			t.Errorf("network-config missing %q", want)
 		}

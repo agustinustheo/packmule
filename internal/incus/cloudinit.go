@@ -160,11 +160,13 @@ func renderEnv(meta map[string]string, base bool) string {
 }
 
 // RenderNetworkConfig builds cloud-init.network-config with MAC-keyed DHCPv4.
+// critical keeps the address when a lease renewal fails in a stalled guest.
 func RenderNetworkConfig(dns []string) (string, error) {
 	eth := map[string]any{
 		"match":           map[string]string{"driver": "virtio_net"},
 		"dhcp4":           true,
 		"dhcp-identifier": "mac",
+		"critical":        true,
 	}
 	if len(dns) > 0 {
 		eth["dhcp4-overrides"] = map[string]bool{"use-dns": false}
