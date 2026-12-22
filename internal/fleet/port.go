@@ -58,11 +58,11 @@ func (m *Manager) checkPort(ctx context.Context, pool *config.Pool, v *VMView, n
 	}
 	isIncus := m.Cfg != nil && m.Cfg.IsIncus()
 	addr := buildboxAddr(isIncus, pool, v.Name, v.Address)
-	if addr == "" {
-		clear()
-		return
+	// An Incus VM that listens on loopback and lost its address has none to dial.
+	err := error(syscall.EHOSTUNREACH)
+	if addr != "" {
+		err = m.DialPort(ctx, addr)
 	}
-	err := m.DialPort(ctx, addr)
 	// Incus forwards the port to the guest's address, so there "no route to host"
 	// means that the guest lost it. Elsewhere it can mean that listen is down.
 	if !errors.Is(err, syscall.ECONNREFUSED) && !(isIncus && errors.Is(err, syscall.EHOSTUNREACH)) {
@@ -76,7 +76,7 @@ func (m *Manager) checkPort(ctx context.Context, pool *config.Pool, v *VMView, n
 	if !ok && mutate {
 		at, ok = now, true
 		m.portClosedAt[v.Name] = at
-		m.Log.Printf("%s: its port %s cannot be reached: %v", v.Name, addr, err)
+		m.Log.Printf("%s: its port cannot be reached: %v", v.Name, err)
 	}
 	if ok {
 		v.PortClosedFor = now.Sub(at)
