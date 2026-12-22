@@ -8,6 +8,8 @@ User-visible changes in each packmule release, newest first.
 
 ## Unreleased (main)
 
+## v0.9.4
+
 - **Notice and repair an Incus build box that lost its IPv4 address.** When a stalled guest failed to renew its DHCP lease, `systemd-networkd` gave up and the address expired. The agent ignored the resulting "No route to host", so the box stayed unreachable until someone repaired it by hand. New Incus VMs now keep their address when a renewal fails (`critical: true` in netplan). On Incus, the agent also treats "No route to host" like a refused connection: after 3 minutes with no running job, it restarts the VM.
 - **Keep build box jobs from starving the VM's own services.** All jobs and SSH sessions of the `builder` user together now leave 640 MiB of the VM's memory free, or a quarter in a VM smaller than 2.5 GiB. When jobs need more, the kernel kills a job instead of `sshd`, `systemd-networkd` or `incus-agent`. The agent applies this to running VMs. Set `buildbox.job_memory` below the VM's memory minus 640 MiB, or the VM's limit ends a job first.
 - **Stop `packmule run` clients from flooding a busy build box with SSH sessions.** While it waited for a free slot, each client pushed its snapshot again and held a session for 20 seconds on every retry. Many waiting clients used up the sessions that `sshd` allows per connection and opened hundreds of new connections. A retry now only asks whether a slot is free. Build boxes also allow 64 sessions per connection instead of 10. Build box base images rebuild once for this, and the agent then replaces the build VMs.
