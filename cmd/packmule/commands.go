@@ -305,6 +305,16 @@ func (a *app) cmdStatus(ctx context.Context, args []string) (int, error) {
 	return a.printStatus(cfg, st, rep, *asJSON)
 }
 
+func warmLine(p fleet.PoolReport) string {
+	if !p.Warm || p.Warmed+p.Outdated+p.Cold == 0 {
+		return ""
+	}
+	if p.WarmUnchecked {
+		return fmt.Sprintf("Pool %s: %d slots have warm caches, maybe for older warm files, and %d are cold. Only a running agent that can read the warm files knows which are current.", p.Name, p.Warmed, p.Cold)
+	}
+	return fmt.Sprintf("Pool %s: %d slots have warm caches, %d have caches for older warm files, %d are cold. The agent warms idle slots one at a time, and jobs take warm slots first.", p.Name, p.Warmed, p.Outdated, p.Cold)
+}
+
 func (a *app) printStatus(cfg *config.Config, st *state.Store, rep *fleet.Report, asJSON bool) (int, error) {
 	if asJSON {
 		enc := json.NewEncoder(a.stdout)
@@ -361,8 +371,8 @@ func (a *app) printStatus(cfg *config.Config, st *state.Store, rep *fleet.Report
 	}
 	w.Flush()
 	for _, p := range rep.Pools {
-		if p.Warm && p.Warmed+p.Cold > 0 {
-			fmt.Fprintf(a.stdout, "Pool %s: %d slots have warm caches, %d are cold. The agent warms idle cold slots one at a time, and jobs take warm slots first.\n", p.Name, p.Warmed, p.Cold)
+		if line := warmLine(p); line != "" {
+			fmt.Fprintln(a.stdout, line)
 		}
 	}
 	if anyVMs {

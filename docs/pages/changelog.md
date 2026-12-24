@@ -8,6 +8,9 @@ User-visible changes in each packmule release, newest first.
 
 ## Unreleased (main)
 
+- **Do not count outdated caches as warm in `packmule status`.** Status counted each slot that was ever warmed, also when its caches were for older `runner.warm` files. So it showed all slots as warm while every new warm-up failed. It now counts those slots apart (`outdated` in `--json`). Without a running agent, it says that the warm caches may be for older files (`warm_unchecked`).
+- **Name missing `runner.warm.files` in the log.** When a file moved or was deleted, the script ran without it and failed with only an exit code. The agent now logs the path of each file that the default branch does not have.
+
 ## v0.9.5
 
 - **Stop the clock in Lima VMs from jumping back and forth.** Lima keeps the VM's clock at the host's clock and checks it every 10 seconds, while NTP in the VM set it to internet time. When a Mac's own clock was 2 seconds off, the VM's clock moved back and forth by 2 seconds many times during a job. Tests that compare times then failed. packmule now turns off NTP in Lima VMs, so their clock always follows the host. The agent does this in running VMs, without a rebuild. Keep the host's own time sync on. Incus VMs keep NTP.

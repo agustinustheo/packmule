@@ -174,6 +174,54 @@ func TestWarmWarmsColdSlotsAndWarmsThemAgainAfterAChange(t *testing.T) {
 	}
 }
 
+// When a warm file moves away and the script fails without it, the log names
+// the file once, and status does not count the slots as warm.
+func TestWarmFileThatMovedAwayShowsInLogAndStatus(t *testing.T) {
+	h := newCoordHarness(t)
+	m, fl, gh, logs := newCoordinatedManager(t, h, warmYAML(h.agent.BaseURL))
+	gh.files = map[string]string{"pnpm-lock.yaml": "lock\n", ".nvmrc": "24\n"}
+	wantStatus := func(warmed, outdated, cold int, unchecked bool) {
+		t.Helper()
+		rep, err := m.Status(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		p := rep.Pools[0]
+		if p.Warmed != warmed || p.Outdated != outdated || p.Cold != cold || p.WarmUnchecked != unchecked {
+			t.Fatalf("status: %d warm, %d outdated, %d cold, unchecked %v; want %d, %d, %d, %v\nlogs:\n%s",
+				p.Warmed, p.Outdated, p.Cold, p.WarmUnchecked, warmed, outdated, cold, unchecked, logs)
+		}
+	}
+	pass(t, m) // creates and starts VM 1
+	pass(t, m)
+	wantStatus(1, 0, 1, false)
+	pass(t, m)
+	wantStatus(2, 0, 0, false)
+	if strings.Contains(logs.String(), "not found") {
+		t.Fatalf("no file is missing yet\nlogs:\n%s", logs)
+	}
+
+	delete(gh.files, ".nvmrc")
+	fl.mu.Lock()
+	fl.failWarm = true
+	fl.mu.Unlock()
+	for range 3 { // the last check finds the same files
+		h.Advance(warmPollInterval)
+		pass(t, m)
+	}
+	wantStatus(0, 2, 0, false)
+	line := "pool ci: runner.warm.files not found on the default branch of acme/app: .nvmrc; the warm script runs without them"
+	if n := strings.Count(logs.String(), line); n != 1 {
+		t.Fatalf("want one line that names the missing file, got %d\nlogs:\n%s", n, logs)
+	}
+
+	// packmule status without the agent does not know the current files.
+	m.mu.Lock()
+	delete(m.warm, "ci")
+	m.mu.Unlock()
+	wantStatus(2, 0, 0, true)
+}
+
 // A reservation takes a slot with warm caches before a cold one, and takes
 // a cold slot rather than wait for a warm-up.
 func TestWarmReservationPrefersAWarmSlot(t *testing.T) {
