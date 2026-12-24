@@ -8,6 +8,7 @@ lib=/var/lib/packmule
 dist=/opt/actions-runner-dist
 homes=/home
 systemd_dir=/run/systemd/system
+lima_agent=/etc/systemd/system/lima-guestagent.service
 mounts_file=/proc/mounts
 
 die() { printf 'packmule-guest: %s\n' "$*" >&2; exit 1; }
@@ -727,6 +728,11 @@ cmd_configure() {
   done
   if ((keep_cache)); then touch "$etc/keep_cache"; else rm -f "$etc/keep_cache"; fi
   if [[ -n $job_memory && $job_memory != 0 ]]; then printf '%s\n' "$job_memory" > "$etc/job_memory"; else rm -f "$etc/job_memory"; fi
+  # Lima's guest agent sets the clock to the host's. With NTP as a second source,
+  # the clock jumps back and forth while the host's clock is off.
+  if [[ -f $lima_agent ]]; then
+    timedatectl set-ntp false || printf 'packmule-guest: warning: cannot turn off NTP\n' >&2
+  fi
   if [[ $kind_val == buildbox ]]; then
     ensure_builder_cgroup || cgroup_rc=$?
   elif [[ $kind_val == runner ]]; then

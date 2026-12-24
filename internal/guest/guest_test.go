@@ -515,6 +515,14 @@ flock() { return 0; }
 	if out := run(`systemd_dir=/nonexistent; mounted+=("$homes/runner1"); cmd_configure ` + hBox + ` <<'EOF'` + "\n" + string(inBox) + "EOF"); strings.Contains(out, "mount:") {
 		t.Fatalf("cmd_configure buildbox must not tune runner cache mounts, got:\n%s", out)
 	}
+	// A Lima VM takes its time only from the host. An Incus VM has no Lima guest
+	// agent and must keep NTP, or nothing sets its clock.
+	for agent, off := range map[string]bool{script: true, "/nonexistent": false} {
+		out := run(`lima_agent=` + agent + `; timedatectl() { printf 'timedatectl:%s\n' "$*"; }; systemd_dir=/nonexistent; cmd_configure ` + hBox + ` <<'EOF'` + "\n" + string(inBox) + "EOF")
+		if strings.Contains(out, "timedatectl:set-ntp false") != off {
+			t.Fatalf("lima_agent=%s: want NTP turned off: %v, got:\n%s", agent, off, out)
+		}
+	}
 	// trim_cache_disk skips while any slot has a Worker or Listener (including
 	// a draining slot above slot_count), runs with timeout -s KILL 30 when idle,
 	// and rate-limits repeat runs within an hour.

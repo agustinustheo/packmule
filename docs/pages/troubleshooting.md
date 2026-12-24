@@ -32,4 +32,5 @@ tail -f ~/Library/Logs/packmule-agent.log # agent logs (macOS)
 - **Runner slot keeps restarting:** run `packmule logs VM SLOT`. Usually the token lacks rights for the runner group or labels.
 - **`packmule run` says `"no build box is free"`:** check the `build boxes:` line before it: `all N slots busy` (scale with `packmule scale build=2` or `build=1x4`), `host takes no new work: CAUSE` (host paused), or `cannot connect (connection refused)` (check `packmule status` on that host for `"running, port closed"`).
 - **Cannot reach remote target:** check server `buildbox.listen`, firewalls, and `buildbox.authorized_keys` against the client's `packmule key`.
+- **Wrong time in a Lima VM:** the VM follows the clock of its host. Turn on automatic time on the host. On a Mac, `sntp time.apple.com` shows how far its clock is off.
 - **Leftover VMs from an old pool name:** get the VM name from `packmule status` and run `incus delete --force NAME` (for Incus) or `LIMA_HOME=/path/to/home limactl delete NAME` (for Lima, using the home path from `packmule doctor`).
