@@ -8,6 +8,8 @@ User-visible changes in each packmule release, newest first.
 
 ## Unreleased (main)
 
+## v0.9.5
+
 - **Stop the clock in Lima VMs from jumping back and forth.** Lima keeps the VM's clock at the host's clock and checks it every 10 seconds, while NTP in the VM set it to internet time. When a Mac's own clock was 2 seconds off, the VM's clock moved back and forth by 2 seconds many times during a job. Tests that compare times then failed. packmule now turns off NTP in Lima VMs, so their clock always follows the host. The agent does this in running VMs, without a rebuild. Keep the host's own time sync on. Incus VMs keep NTP.
 
 ## v0.9.4
