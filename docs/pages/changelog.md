@@ -8,6 +8,8 @@ User-visible changes in each packmule release, newest first.
 
 ## Unreleased (main)
 
+## v0.9.6
+
 - **Do not count outdated caches as warm in `packmule status`.** Status counted each slot that was ever warmed, also when its caches were for older `runner.warm` files. So it showed all slots as warm while every new warm-up failed. It now counts those slots apart (`outdated` in `--json`). Without a running agent, it says that the warm caches may be for older files (`warm_unchecked`).
 - **Name missing `runner.warm.files` in the log.** When a file moved or was deleted, the script ran without it and failed with only an exit code. The agent now logs the path of each file that the default branch does not have.
 
