@@ -25,6 +25,19 @@ import (
 	"github.com/agustinustheo/packmule/internal/vm"
 )
 
+func TestWarmLine(t *testing.T) {
+	for want, p := range map[string]fleet.PoolReport{
+		"": {Name: "ci", Warm: true},
+		"Pool ci: 1 slots have warm caches, 2 have caches for older warm files, 1 are cold.": {Name: "ci", Warm: true, Warmed: 1, Outdated: 2, Cold: 1},
+		"Pool ci: 0 slots have warm caches, 4 have caches for older warm files, 0 are cold.": {Name: "ci", Warm: true, Outdated: 4},
+		"Pool ci: 4 slots have warm caches, maybe for older warm files, and 0 are cold.":     {Name: "ci", Warm: true, Warmed: 4, WarmUnchecked: true},
+	} {
+		if got := warmLine(p); !strings.HasPrefix(got, want) || (want == "" && got != "") {
+			t.Errorf("warmLine(%+v) = %q, want %q", p, got, want)
+		}
+	}
+}
+
 // A build box whose forwarded port refuses connections shows so in status and
 // in status --json.
 func TestStatusShowsClosedPort(t *testing.T) {

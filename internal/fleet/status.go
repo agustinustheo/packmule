@@ -45,6 +45,11 @@ type PoolReport struct {
 	Warm            bool       `json:"warm,omitempty"`
 	Warmed          int        `json:"warmed,omitempty"`
 	Cold            int        `json:"cold,omitempty"`
+	// Outdated counts the slots warmed for an older script or older files.
+	Outdated int `json:"outdated,omitempty"`
+	// WarmUnchecked: the current warm files are not known, because only the
+	// agent reads them, so Warmed can include outdated slots.
+	WarmUnchecked bool `json:"warm_unchecked,omitempty"`
 }
 
 type Report struct {
@@ -271,6 +276,8 @@ func (m *Manager) buildReport(ctx context.Context, insts []vm.Instance, disks []
 			wg.Wait()
 		}
 		pv := poolVerdict(&pool, verdict)
+		warm := m.currentWarm(&pool)
+		pr.WarmUnchecked = pr.Warm && warm == nil
 		for j, v := range views {
 			in := vms[v.N]
 			r := VMReport{VMView: v, CPUs: in.CPUs, Memory: in.Memory}
@@ -299,12 +306,14 @@ func (m *Manager) buildReport(ctx context.Context, insts []vm.Instance, disks []
 				pr.Busy += v.Guest.Busy()
 				if pr.Warm && v.Status == vm.StatusRunning {
 					for _, s := range v.Guest.SlotStates {
-						if s.WarmKnown {
-							if s.Warm != "" {
-								pr.Warmed++
-							} else {
-								pr.Cold++
-							}
+						switch {
+						case !s.WarmKnown:
+						case s.Warm == "":
+							pr.Cold++
+						case warm != nil && s.Warm != warm.key:
+							pr.Outdated++
+						default:
+							pr.Warmed++
 						}
 					}
 				}

@@ -171,6 +171,17 @@ func (m *Manager) storeWarm(pool *config.Pool, spec string, next *warmInput, err
 	if cur != nil && cur.key != "" && cur.key != next.key {
 		m.Log.Printf("pool %s: the warm files changed; warming the slots again", pool.Name)
 	}
+	if cur == nil || cur.key != next.key {
+		var missing []string
+		for _, f := range pool.Runner.Warm.Files {
+			if next.shas[f] == "" {
+				missing = append(missing, f)
+			}
+		}
+		if len(missing) > 0 {
+			m.Log.Printf("pool %s: runner.warm.files not found on the default branch of %s: %s; the warm script runs without them", pool.Name, pool.Runner.WarmRepo(), strings.Join(missing, ", "))
+		}
+	}
 	next.spec, next.next = spec, m.Now().Add(warmPollInterval)
 	m.warm[pool.Name] = next
 }
