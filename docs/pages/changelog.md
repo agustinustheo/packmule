@@ -8,6 +8,8 @@ User-visible changes in each packmule release, newest first.
 
 ## Unreleased (main)
 
+- **Stop the clock in Lima VMs from jumping back and forth.** Lima keeps the VM's clock at the host's clock and checks it every 10 seconds, while NTP in the VM set it to internet time. When a Mac's own clock was 2 seconds off, the VM's clock moved back and forth by 2 seconds many times during a job. Tests that compare times then failed. packmule now turns off NTP in Lima VMs, so their clock always follows the host. The agent does this in running VMs, without a rebuild. Keep the host's own time sync on. Incus VMs keep NTP.
+
 ## v0.9.4
 
 - **Notice and repair an Incus build box that lost its IPv4 address.** When a stalled guest failed to renew its DHCP lease, `systemd-networkd` gave up and the address expired. The agent ignored the resulting "No route to host", so the box stayed unreachable until someone repaired it by hand. VMs from a new Incus base image now keep their address when a renewal fails (`critical: true` in netplan). Build boxes get one with this release, and runner pools when their base image next rebuilds. On Incus, the agent also treats "No route to host" like a refused connection: after 3 minutes with no running job, it restarts the VM.
