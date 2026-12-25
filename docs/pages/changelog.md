@@ -8,6 +8,8 @@ User-visible changes in each packmule release, newest first.
 
 ## Unreleased (main)
 
+## v0.9.7
+
 - **Remove stale git locks between jobs of a runner slot.** With `runner.keep_cache`, the checkout stays for the next job. When a job was killed during a `git fetch`, git left a lock such as `refs/remotes/origin/main.lock`, and every later checkout on that slot failed with `File exists`. `actions/checkout` removes only `index.lock` and `shallow.lock`. Slot cleanup now removes all lock files in the `.git` folders of `_work`, after it has ended the processes of the slot.
 
 ## v0.9.6

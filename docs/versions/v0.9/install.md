@@ -67,13 +67,13 @@ Lima on Linux needs two more things:
 
 ```sh
 # With Go (add $(go env GOPATH)/bin to PATH)
-go install github.com/agustinustheo/packmule/cmd/packmule@v0.9.6
+go install github.com/agustinustheo/packmule/cmd/packmule@v0.9.7
 
 # Or from a checkout (install shellcheck for `make lint`)
 make build && export PATH="$PWD/bin:$PATH"
 ```
 
-Prebuilt macOS/Linux (`amd64`/`arm64`) binaries and `checksums.txt` are on the [v0.9.6 release](https://github.com/agustinustheo/packmule/releases/tag/v0.9.6). Verify with `packmule version`.
+Prebuilt macOS/Linux (`amd64`/`arm64`) binaries and `checksums.txt` are on the [v0.9.7 release](https://github.com/agustinustheo/packmule/releases/tag/v0.9.7). Verify with `packmule version`.
 
 ## Upgrade
 
