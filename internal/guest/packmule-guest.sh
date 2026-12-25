@@ -259,6 +259,11 @@ wipe_user() {
     if ((${#fix_dirs[@]})); then
       find "${fix_dirs[@]}" -xdev \( ! -user "$user" -o ! -group "$user" \) -exec chown -h "$user:$user" {} + 2>/dev/null || true
     fi
+    # No process of the slot is left, so a lock in a checkout belongs to a
+    # killed git and would fail each later checkout.
+    if [[ -d $home/_work ]]; then
+      find "$home/_work" -xdev -type f -path '*/.git/*' -name '*.lock' -delete 2>/dev/null || true
+    fi
   elif mountpoint -q "$home" 2>/dev/null; then
     find "$home" -mindepth 1 -maxdepth 1 -exec rm -rf {} +
   else

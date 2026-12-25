@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -397,6 +398,17 @@ func TestWipeUserWithCacheDisk(t *testing.T) {
 	os.WriteFile(filepath.Join(dir, "cache", "slots", "runner1", "actions-runner", "old"), []byte("stale\n"), 0o644)
 	os.WriteFile(filepath.Join(dir, "cache", "slots", "runner1", "stale.txt"), []byte("stale\n"), 0o644)
 
+	// Locks that a killed git left in a checkout and its submodule go. Lock
+	// files of the project stay.
+	work := filepath.Join("cache", "slots", "runner1", "_work", "app", "app")
+	gitLocks := []string{".git/refs/remotes/origin/main.lock", ".git/config.lock", ".git/modules/lib/index.lock"}
+	kept := []string{".git/config", "Cargo.lock", "web/yarn.lock"}
+	for _, f := range append(slices.Clone(gitLocks), kept...) {
+		p := filepath.Join(dir, work, f)
+		os.MkdirAll(filepath.Dir(p), 0o755)
+		os.WriteFile(p, nil, 0o644)
+	}
+
 	mountsFile := filepath.Join(dir, "mounts")
 	os.WriteFile(mountsFile, []byte("/dev/vdb "+filepath.Join(dir, "cache")+" ext4 rw,relatime 0 0\n"), 0o644)
 
@@ -487,6 +499,16 @@ flock() { return 0; }
 	}
 	if !strings.Contains(out, "mount:-o remount,bind,noatime "+filepath.Join(dir, "home", "runner1")) {
 		t.Fatalf("slot bind mount without noatime should be remounted with noatime, got:\n%s", out)
+	}
+	for _, f := range gitLocks {
+		if _, err := os.Stat(filepath.Join(dir, work, f)); err == nil {
+			t.Errorf("the stale lock %s is still there", f)
+		}
+	}
+	for _, f := range kept {
+		if _, err := os.Stat(filepath.Join(dir, work, f)); err != nil {
+			t.Errorf("wipe_user must keep %s: %v", f, err)
+		}
 	}
 	// Once both mounts already have adjacent noatime,commit=30 (and noatime on
 	// the bind mount), tune_cache_mount must not remount either one.

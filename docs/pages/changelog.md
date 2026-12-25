@@ -8,6 +8,8 @@ User-visible changes in each packmule release, newest first.
 
 ## Unreleased (main)
 
+- **Remove stale git locks between jobs of a runner slot.** With `runner.keep_cache`, the checkout stays for the next job. When a job was killed during a `git fetch`, git left a lock such as `refs/remotes/origin/main.lock`, and every later checkout on that slot failed with `File exists`. `actions/checkout` removes only `index.lock` and `shallow.lock`. Slot cleanup now removes all lock files in the `.git` folders of `_work`, after it has ended the processes of the slot.
+
 ## v0.9.6
 
 - **Do not count outdated caches as warm in `packmule status`.** Status counted each slot that was ever warmed, also when its caches were for older `runner.warm` files. So it showed all slots as warm while every new warm-up failed. It now counts those slots apart (`outdated` in `--json`). Without a running agent, it says that the warm caches may be for older files (`warm_unchecked`).
