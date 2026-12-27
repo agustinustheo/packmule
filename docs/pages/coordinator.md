@@ -5,7 +5,7 @@ step: 5
 
 # Step 5: Route CI across machines
 
-The optional coordinator routes CI across multiple hosts and overflows to cloud runners (Blacksmith or GitHub-hosted) when your fleet is full or offline. Coordinated pools use [route/action.yml](https://github.com/agustinustheo/packmule/blob/main/route/action.yml) instead of GitHub polling and can coexist with standalone pools.
+The optional coordinator routes CI across multiple hosts and overflows to cloud runners (Blacksmith or GitHub-hosted) when your fleet is full or offline. A small job in your workflow asks the coordinator for a runner over HTTP. Coordinated pools do not poll GitHub and can coexist with standalone pools.
 
 ## 1. Start the coordinator
 
@@ -42,7 +42,7 @@ pools:
 
 ## 3. Route jobs in GitHub Actions
 
-Save the **router** token (never the agent token) in secret `PACKMULE_ROUTER_TOKEN` and the URL in variable `PACKMULE_COORDINATOR_URL`. The `route` job needs Python 3 and network access to the coordinator.
+Save the **router** token (never the agent token) in secret `PACKMULE_ROUTER_TOKEN` and the URL in variable `PACKMULE_COORDINATOR_URL`. The `route` job needs `curl`, `jq` and network access to the coordinator. It reserves a slot, waits up to 90 seconds for the runner, and uses the fallback runner in every other case:
 
 ```yaml
 jobs:
@@ -50,74 +50,95 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       runner: ${{ steps.pick.outputs.runner }}
-      target: ${{ steps.pick.outputs.target }}
-      run_attempt: ${{ steps.pick.outputs.run_attempt }}
+      run_attempt: ${{ github.run_attempt }}
     steps:
       - id: pick
-        uses: agustinustheo/packmule/route@COMMIT_SHA
-        with:
-          policy: packmule-preferred
-          coordinator_url: ${{ vars.PACKMULE_COORDINATOR_URL }}
-          coordinator_token: ${{ secrets.PACKMULE_ROUTER_TOKEN }}
-          labels: self-hosted,packmule
-          fallback_runner: blacksmith-4vcpu-ubuntu-2404
-          provision_timeout_seconds: "90"
+        env:
+          URL: ${{ vars.PACKMULE_COORDINATOR_URL }}
+          TOKEN: ${{ secrets.PACKMULE_ROUTER_TOKEN }}
+          KEY: ${{ github.repository }}:${{ github.run_id }}:${{ github.run_attempt }}:test
+          FALLBACK: blacksmith-4vcpu-ubuntu-2404
+        run: |
+          api() { curl -fsS --max-time 5 -H "Authorization: Bearer $TOKEN" "$@"; }
+          state() { jq -r '.state // empty' <<<"$res" 2>/dev/null || true; }
+          body=$(jq -nc --arg key "$KEY" --arg repo "$GITHUB_REPOSITORY" \
+            '{idempotency_key: $key, repo: $repo, labels: ["self-hosted", "packmule"], ttl_seconds: 300}')
+          res=$(api -d "$body" "$URL/v1/reservations") || res=
+          deadline=$((SECONDS + 90))
+          while [[ $(state) =~ ^(pending|provisioning)$ ]] && ((SECONDS < deadline)); do
+            sleep 2
+            next=$(api "$URL/v1/reservations/$(jq -r .id <<<"$res")") && res=$next
+          done
+          if [[ $(state) == ready ]]; then
+            runner=$(jq -r .label <<<"$res")
+          else
+            runner=$FALLBACK
+            api -d "{\"idempotency_key\": \"$KEY\"}" "$URL/v1/reservations/cancel-by-key" >/dev/null || true
+          fi
+          echo "runner=$runner" | tee -a "$GITHUB_OUTPUT"
   test:
     needs: route
-    runs-on: ${{ github.run_attempt == needs.route.outputs.run_attempt && fromJSON(needs.route.outputs.runner) || 'blacksmith-4vcpu-ubuntu-2404' }}
+    runs-on: ${{ github.run_attempt == needs.route.outputs.run_attempt && needs.route.outputs.runner || 'blacksmith-4vcpu-ubuntu-2404' }}
     steps:
       - uses: actions/checkout@v4
       - run: make test
 ```
 
+Request one reservation per job, each with its own `KEY`. For a matrix, wrap `route` and the build in a reusable workflow with a different key per leg.
+
 ### Re-runs
 
 The `runs-on` expression compares `github.run_attempt` with `needs.route.outputs.run_attempt`. That guard prevents stuck re-runs:
 
-- **Re-run failed jobs** skips `route` and reuses its earlier outputs. Their single-use `packmule-res-*` label is already closed. With `packmule-preferred`, the guard sends the re-run straight to the fallback runner. Without the guard, the job waits in the queue for 24 hours.
+- **Re-run failed jobs** skips `route` and reuses its earlier outputs. Their single-use `packmule-res-*` label is already closed, so the guard sends the re-run straight to the fallback runner. Without the guard, the job waits in the queue for 24 hours.
 - **Re-run all jobs** runs `route` again and gets a fresh packmule reservation.
-
-To add the guard:
-
-1. Pin `route@` to a commit from `v0.7.2` or later. Older commits leave `run_attempt` empty and route every job to the fallback.
-2. Match the value after `||` to `fallback_runner`. Wrap JSON arrays in `fromJSON(...)`.
-
-With `policy: packmule-only`, there is no external fallback. Keep `runs-on: ${{ fromJSON(needs.route.outputs.runner) }}` and use **Re-run all jobs** instead.
 
 ### Keep the router safe
 
-- Pin `COMMIT_SHA`.
 - Keep PR code out of `route`.
 - Scope `PACKMULE_ROUTER_TOKEN` to trusted repos. Never make it an unrestricted org secret: `--allow-repo` is not caller auth.
 
-## How it works and policies
+## Coordinator requests
+
+Send the router token as `Authorization: Bearer TOKEN`, and JSON bodies. An error reply has a `status` and an `error` field.
+
+| Request | Replies |
+| --- | --- |
+| `POST /v1/reservations` | `201` with a new reservation, or `200` with the existing one for the same `idempotency_key`. `409` with `status: full` when no slot is free, or `status: conflict` when the key was used for a different request. `403` when `--allow-repo` does not list the repo. |
+| `GET /v1/reservations/{id}` | `200` with the reservation, or `404`. Add `?wait=10s` (at most `25s`) to hold the reply until the state changes. |
+| `POST /v1/reservations/{id}/cancel` | `200` with the reservation, `409` when its job runs or has ended, or `404`. |
+| `POST /v1/reservations/cancel-by-key` | The same. The body has only the `idempotency_key`. Use it when the reply with the `id` got lost. |
+
+A reservation request has these fields:
+
+| Field | Value |
+| --- | --- |
+| `idempotency_key` | Required. Up to 128 letters, digits and `_.:/@-`. |
+| `repo` | Required. `owner/name`. |
+| `labels` | Required. 1 to 50 labels that the pool must have. |
+| `ttl_seconds` | How long the reservation lasts, clamped to `30`–`900`. The default is `--reservation-ttl`. |
+| `warm_only` | `true` reserves only idle slots of running VMs. |
+
+The reply has the `id`, the `state` and the single-use `label` for `runs-on`. Use the label only when the state is `ready`. The state goes from `pending` to `provisioning`, `ready`, `running` and `completed`, or ends as `failed`, `expired` or `cancelled`.
+
+## How it works
 
 Agents report free slots to the coordinator. A routed job goes through three steps:
 
-1. `route` reserves one matching slot. The coordinator ranks hosts by `host.preference` first (higher wins; default `0`). Within the same preference, it prefers slots with warm caches for the current `runner.warm` files, then other idle slots of running VMs, then VMs that must start. Calls with the same `(repo, run, attempt, job_key)` reuse one reservation. Request one reservation per job; for a matrix, wrap `route` and the build in a reusable workflow with a unique `job_key` per leg.
+1. `route` reserves one matching slot. The coordinator ranks hosts by `host.preference` first (higher wins; default `0`). Within the same preference, it prefers slots with warm caches for the current `runner.warm` files, then other idle slots of running VMs, then VMs that must start.
 2. The agent registers a JIT runner with that unique label.
-3. Once the runner is online on GitHub, the lease restarts and `route` outputs the label.
+3. Once the runner is online on GitHub, the lease restarts and the state becomes `ready`.
 
 When the job ends, the agent wipes its slot and unpacks the next runner in the background right away. That helps with `runner.keep_cache` on a slow disk.
 
 Reservations prefer clean slots. They wait on slots that are still cleaning, while heartbeats continue. Cancelled or expired idle reservations clean up without interrupting running jobs.
-
-An unknown policy fails non-zero. The known policies are:
-
-| Policy | Behavior |
-| --- | --- |
-| `packmule-preferred` *(default)* | Reserves a local slot and waits `provision_timeout_seconds`. Overflows to `fallback_runner` immediately if full/unreachable/unconfigured, or on timeout. |
-| `packmule-only` | Retries until `provision_timeout_seconds`, then fails non-zero. Never overflows. |
-| `blacksmith-only` | Outputs `fallback_runner` immediately with no coordinator calls or secrets. |
-
-The policy governs the build job; `route` still runs on its own `runs-on`.
 
 ## Limits
 
 - **Run one coordinator.** Its state is in memory. A restart clears reservations, and running jobs finish. Agents go stale after `45s`.
 - **Cold boots can exceed 90s.** Pick one of these:
   - Keep `vms.min: 1`.
-  - Set `warm_only: "true"` with `packmule-preferred`, to overflow when no warm slot is free.
-  - Raise `provision_timeout_seconds` and `reservation_ttl_seconds` together. The default lease is `300s`, clamped to `30s`–`900s`.
+  - Set `warm_only` to `true`, to overflow when no warm slot is free.
+  - Raise the 90 second deadline in `route` and `ttl_seconds` together.
 - **Fallback happens before dispatch.** If a runner vanishes mid-flight, rerun both `route` and the build.
 - **Protect the coordinator.** Use TLS or a private network. Restrict `--allow-repo` and org runner groups. Isolate teams on separate coordinators.

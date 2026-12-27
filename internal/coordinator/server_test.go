@@ -488,6 +488,35 @@ func TestAgentRejectsRedirect(t *testing.T) {
 	}
 }
 
+// A router that lost the reply to its reservation request has no ID, only its key.
+func TestCancelByKeyFreesTheSlot(t *testing.T) {
+	_, agent, router, _, _ := newTestCoordinator(t, nil)
+	ctx := t.Context()
+	labels := []string{"packmule"}
+	if _, err := agent.Heartbeat(ctx, HeartbeatRequest{Host: "host", Pools: []PoolReport{{Pool: "ci", Repos: []string{"acme/app"}, Labels: labels, AcceptingWork: true, MaxVMs: 1, SlotsPerVM: 1}}}); err != nil {
+		t.Fatal(err)
+	}
+	reserve := func(key string, want int) {
+		t.Helper()
+		if _, code, err := router.Reserve(ctx, ReserveRequest{IdempotencyKey: key, Repo: "acme/app", Labels: labels}); code != want {
+			t.Fatalf("reserve %s: want %d got %d: %v", key, want, code, err)
+		}
+	}
+	cancel := func(key string, want int) {
+		t.Helper()
+		var res ReservationResponse
+		code, err := router.do(ctx, http.MethodPost, "/v1/reservations/cancel-by-key", true, 5*time.Second, map[string]string{"idempotency_key": key}, &res)
+		if code != want || (want == http.StatusOK && res.State != StateCancelled) {
+			t.Fatalf("cancel %s: want %d got %d, state %q: %v", key, want, code, res.State, err)
+		}
+	}
+	reserve("lost", http.StatusCreated)
+	reserve("next", http.StatusConflict)
+	cancel("unknown", http.StatusNotFound)
+	cancel("lost", http.StatusOK)
+	reserve("next", http.StatusCreated)
+}
+
 func TestWarmOnlyAndUnknownBindings(t *testing.T) {
 	_, agent, router, _, _ := newTestCoordinator(t, nil)
 	ctx := t.Context()

@@ -90,8 +90,9 @@ Every release must update the docs site. Do these steps in this order:
 
 ## Prose lint
 
-Run Vale on each Markdown file that you add or change: `vale <files>`. The
-rules are in `.vale/styles/Plain`. Fix every error before you finish. A
+Run Vale on each Markdown file that you add or change:
+`vale --config=.github/vale/vale.ini <files>`. The rules are in
+`.github/vale/styles/Plain`. Fix every error before you finish. A
 warning is advice: fix it when the plain version reads better. `make lint`
 and CI fail on any Vale error in `README.md`, `AGENTS.md` and `docs/pages`.
 

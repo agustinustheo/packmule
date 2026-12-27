@@ -6,13 +6,11 @@ on:
     paths:
       - "docs/**"
       - "site/**"
-      - "assets/**"
       - ".github/workflows/site.yml"
   pull_request:
     paths:
       - "docs/**"
       - "site/**"
-      - "assets/**"
       - ".github/workflows/site.yml"
   workflow_dispatch:
 
