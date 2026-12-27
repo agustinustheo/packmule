@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="assets/packmule-hero.png" width="640" alt="A mule is lifted off the ground by a cart overloaded with CI, build and VM servers.">
+<img src="site/assets/packmule-hero.png" width="640" alt="A mule is lifted off the ground by a cart overloaded with CI, build and VM servers.">
 
 <h1>packmule</h1>
 
@@ -11,11 +11,10 @@
 <p>
   <a href="https://github.com/agustinustheo/packmule/actions/workflows/ci.yml"><img src="https://github.com/agustinustheo/packmule/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI status"></a>
   <a href="https://pkg.go.dev/github.com/agustinustheo/packmule"><img src="https://pkg.go.dev/badge/github.com/agustinustheo/packmule.svg" alt="Go Reference"></a>
-  <a href="https://github.com/agustinustheo/packmule/releases/latest"><img src="https://img.shields.io/github/v/release/agustinustheo/packmule" alt="Latest release"></a>
-  <img src="https://img.shields.io/github/go-mod/go-version/agustinustheo/packmule" alt="Go version">
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache%202.0-blue" alt="License: Apache 2.0"></a>
-  <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Linux-black" alt="macOS and Linux">
-  <img src="https://img.shields.io/badge/backends-Incus%206%2B%20%7C%20Lima%202.0%2B-00ADD8" alt="Incus 6+ and Lima 2.0+">
+  <a href="https://github.com/agustinustheo/packmule/releases/latest"><img src="https://github.com/agustinustheo/packmule/actions/workflows/release.yml/badge.svg" alt="Latest release"></a>
+  <a href="LICENSE"><img src=".github/badges/license.svg" alt="License: Apache 2.0"></a>
+  <img src=".github/badges/platform.svg" alt="macOS and Linux">
+  <img src=".github/badges/backends.svg" alt="Incus 6+ and Lima 2.0+">
 </p>
 
 </div>

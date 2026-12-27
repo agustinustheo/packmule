@@ -12,7 +12,7 @@ lint:
 	shellcheck scripts/smoke.sh scripts/bench.sh
 	go test -count=1 -run TestShellcheck ./internal/guest
 	command -v vale
-	vale --minAlertLevel=error README.md AGENTS.md docs/pages
+	vale --config=.github/vale/vale.ini --minAlertLevel=error README.md AGENTS.md docs/pages
 
 smoke: build
 	bash scripts/smoke.sh

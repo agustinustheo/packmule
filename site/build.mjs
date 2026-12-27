@@ -209,7 +209,7 @@ const latest = versions[0];
 
 rmSync(out, { recursive: true, force: true });
 mkdirSync(docsOut, { recursive: true });
-cpSync(join(root, "assets"), join(docsOut, "assets"), { recursive: true });
+cpSync(join(root, "site/assets"), join(docsOut, "assets"), { recursive: true });
 
 let totalPages = 0;
 for (const v of versions) {
@@ -247,19 +247,19 @@ const llms = readFileSync(join(root, "docs/llms.txt"), "utf8")
   .replace("{{reference}}", list(latest.navGroups[2][1]));
 writeFileSync(join(docsOut, "llms.txt"), llms);
 cpSync(join(root, "docs/_headers"), join(docsOut, "_headers"));
-cpSync(join(root, "assets/favicon.ico"), join(docsOut, "favicon.ico"));
+cpSync(join(root, "site/assets/favicon.ico"), join(docsOut, "favicon.ico"));
 cpSync(join(root, "site/404.html"), join(docsOut, "404.html"));
 
 mkdirSync(homeOut, { recursive: true });
 cpSync(join(root, "site/home"), homeOut, { recursive: true });
-cpSync(join(root, "assets"), join(homeOut, "assets"), { recursive: true });
+cpSync(join(root, "site/assets"), join(homeOut, "assets"), { recursive: true });
 writeFileSync(join(homeOut, "llms.txt"), llms);
 cpSync(join(root, "site/404.html"), join(homeOut, "404.html"));
-cpSync(join(root, "assets/favicon.ico"), join(homeOut, "favicon.ico"));
+cpSync(join(root, "site/assets/favicon.ico"), join(homeOut, "favicon.ico"));
 
 cpSync(join(root, "site/redirect"), join(out, "redirect"), { recursive: true });
-cpSync(join(root, "assets/dragging-boss.png"), join(out, "redirect/dragging-boss.png"));
-cpSync(join(root, "assets/favicon.ico"), join(out, "redirect/favicon.ico"));
+cpSync(join(root, "site/assets/dragging-boss.png"), join(out, "redirect/dragging-boss.png"));
+cpSync(join(root, "site/assets/favicon.ico"), join(out, "redirect/favicon.ico"));
 
 checkInternalLinks(docsOut);
 console.log(
