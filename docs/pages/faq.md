@@ -8,7 +8,7 @@ title: FAQ and limits
 No. packmule checks free memory, non-VM CPU, and (on macOS) recent input or display-awake apps before accepting work. `stop_vms_when_busy: true` stops idle VMs to free memory ([When the host is busy](busy-host.md)).
 
 **What if my machines are full, busy, or asleep?**
-Use a coordinated pool with `policy: packmule-preferred` ([Route CI across machines](coordinator.md)). Jobs overflow immediately to Blacksmith or GitHub-hosted runners.
+Use a coordinated pool ([Route CI across machines](coordinator.md)). When no slot is free, jobs overflow immediately to Blacksmith or GitHub-hosted runners.
 
 **Do I need Kubernetes, a public IP, or webhooks?**
 No. Standalone pools poll GitHub from one Go binary behind NAT with no open inbound ports.

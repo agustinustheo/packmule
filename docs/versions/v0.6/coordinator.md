@@ -11,7 +11,7 @@ GitHub-hosted runners) when your fleet is full or offline.
 
 Standalone runner pools (`coordinated: false`, the default) poll GitHub's job
 queue on their own. Coordinated pools use the coordinator and the composite
-routing action in [route/action.yml](https://github.com/agustinustheo/packmule/blob/main/route/action.yml).
+routing action in [route/action.yml](https://github.com/agustinustheo/packmule/blob/v0.6.2/route/action.yml).
 Both pool types can run side by side on the same host.
 
 ## Actions

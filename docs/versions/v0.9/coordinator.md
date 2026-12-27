@@ -5,7 +5,7 @@ step: 5
 
 # Step 5: Route CI across machines
 
-The optional coordinator routes CI across multiple hosts and overflows to cloud runners (Blacksmith or GitHub-hosted) when your fleet is full or offline. Coordinated pools use [route/action.yml](https://github.com/agustinustheo/packmule/blob/main/route/action.yml) instead of GitHub polling and can coexist with standalone pools.
+The optional coordinator routes CI across multiple hosts and overflows to cloud runners (Blacksmith or GitHub-hosted) when your fleet is full or offline. Coordinated pools use [route/action.yml](https://github.com/agustinustheo/packmule/blob/v0.9.7/route/action.yml) instead of GitHub polling and can coexist with standalone pools.
 
 ## 1. Start the coordinator
 

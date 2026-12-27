@@ -27,5 +27,4 @@ Source: https://github.com/agustinustheo/packmule
 
 ## Optional
 
-- [Routing action](https://github.com/agustinustheo/packmule/blob/main/route/action.yml): composite action reserving a coordinated runner with cloud overflow.
 - [License: Apache 2.0](https://github.com/agustinustheo/packmule/blob/main/LICENSE)
