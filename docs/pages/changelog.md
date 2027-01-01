@@ -10,6 +10,8 @@ User-visible changes in each packmule release, newest first.
 
 - **Remove the `route` GitHub Action.** Workflows now ask the coordinator for a runner themselves. [Route CI across machines](coordinator.md) has a job to copy and lists the requests. The coordinator did not change, and a workflow that pins `agustinustheo/packmule/route@` to an earlier commit keeps working.
 
+- **Document how to re-run jobs when a host disappears.** [Add GitHub runners](github-runners.md#re-run-jobs-when-a-host-disappears) has a workflow to copy. It re-runs the failed jobs of a run once when GitHub lost contact with a runner.
+
 ## v0.9.7
 
 - **Remove stale git locks between jobs of a runner slot.** With `runner.keep_cache`, the checkout stays for the next job. When a job was killed during a `git fetch`, git left a lock such as `refs/remotes/origin/main.lock`, and every later checkout on that slot failed with `File exists`. `actions/checkout` removes only `index.lock` and `shallow.lock`. Slot cleanup now removes all lock files in the `.git` folders of `_work`, after it has ended the processes of the slot.
