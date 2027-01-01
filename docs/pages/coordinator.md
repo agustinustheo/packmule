@@ -140,5 +140,5 @@ Reservations prefer clean slots. They wait on slots that are still cleaning, whi
   - Keep `vms.min: 1`.
   - Set `warm_only` to `true`, to overflow when no warm slot is free.
   - Raise the 90 second deadline in `route` and `ttl_seconds` together.
-- **Fallback happens before dispatch.** If a runner vanishes mid-flight, rerun both `route` and the build.
+- **Fallback happens before dispatch.** If a host disappears during a job, the job fails. [Re-run such jobs automatically](github-runners.md#re-run-jobs-when-a-host-disappears) on the fallback runner.
 - **Protect the coordinator.** Use TLS or a private network. Restrict `--allow-repo` and org runner groups. Isolate teams on separate coordinators.

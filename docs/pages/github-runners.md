@@ -109,6 +109,39 @@ The agent reads `files` from the default branch through the GitHub API and copie
 
 The warm-up record of each slot lives on the cache volume, next to the slot homes, so a new VM keeps it with the caches. Without `cache_disk` it lives on the VM disk. Use the same versions as your workflows, because a job that installs another Node or pnpm version does not use the warm ones. `actions/checkout` cleans the checkout, so a warm `node_modules` does not survive into a job: the pnpm store, the tool cache and Docker images do.
 
+## Re-run jobs when a host disappears
+
+When a host sleeps or loses power during a job, GitHub fails the job with "The self-hosted runner lost communication with the server". To re-run such jobs automatically, add `.github/workflows/rerun-lost-jobs.yml` to the default branch of your repository. Put the `name` of your CI workflow in `workflows`:
+
+```yaml
+name: Re-run lost jobs
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+permissions:
+  actions: write
+  checks: read
+jobs:
+  rerun:
+    if: github.event.workflow_run.conclusion == 'failure' && github.event.workflow_run.run_attempt == 1
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      RUN_ID: ${{ github.event.workflow_run.id }}
+    steps:
+      - run: |
+          out=$(gh run view "$RUN_ID")
+          if grep 'lost communication with the server' <<<"$out"; then
+            gh run rerun "$RUN_ID" --failed
+          fi
+```
+
+The re-run starts after the whole run ends, and happens once per run. It includes every failed job of that run, also those that failed for another reason. A job that used up the memory or CPU of its VM can show the same error, so it gets one more try too.
+
+On a coordinated pool, the `runs-on` expression needs the [`run_attempt` guard](coordinator.md#re-runs), which sends the re-run to the fallback runner.
+
 ## Runner names, holds and updates
 
 - **Names:** runners register as `<host>-<pool>-<vm>-<slot>-<unix-time>`. packmule prunes offline runners that match this host and are older than 10m, so give each host a unique `host.name`.
