@@ -8,6 +8,8 @@ User-visible changes in each packmule release, newest first.
 
 ## Unreleased (main)
 
+- **Restart an idle VM on macOS when another pool waits for its memory.** macOS gets no memory back from an idle Lima VM. So after memory pressure stopped the VM of one pool, that pool could stay down for an hour while the idle VM of another pool kept its memory. The agent now stops that idle VM after 2 minutes, starts the waiting pool first, and then starts the stopped VM again. It never stops a VM with work or a VM of a pinned pool, and it waits at least 30 minutes before it does this again. See [Restart an idle VM for another pool on macOS](busy-host.md#restart-an-idle-vm-for-another-pool-on-macos).
+
 ## v0.10.0
 
 - **Run a CI job before you push with `packmule run --workflow`.** It runs the steps of a GitHub Actions job in a build box, on your uncommitted code. `--job` chooses the job and `--matrix KEY=VALUE` the leg of its matrix. It lists the steps it skips, and stops before it runs anything when a job needs secrets, services or other actions. Build boxes need no upgrade. See [Run a CI job before you push](first-build-box.md#run-a-ci-job-before-you-push).

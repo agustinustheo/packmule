@@ -56,6 +56,8 @@ type Input struct {
 	MemRoom        int
 	MemNote        string
 	ProvisionGrace time.Duration
+	// Yield asks for the stop of one idle VM, so that another pool can start.
+	Yield bool
 }
 
 // SlotRef names one runner slot.
@@ -73,6 +75,9 @@ type Plan struct {
 	Fill, Drain     []SlotRef
 	Pause           map[string]bool
 	Notes           []string
+	// Short: memory alone keeps the pool below its minimum.
+	// Yielded: a VM stops because of Input.Yield.
+	Short, Yielded bool
 }
 
 func (p Plan) Empty() bool {
@@ -219,8 +224,12 @@ func Decide(in Input) Plan {
 	minVMs := min(pool.MinVMs(in.Verdict.UserActive), pool.VMs.Max)
 	desired = max(minVMs, min(desired, pool.VMs.Max))
 
+	idleAfter := pool.IdleTimeout.D()
+	if in.Yield {
+		idleAfter = min(idleAfter, yieldAfter)
+	}
 	canStop := func(v VMView) bool {
-		return v.Guest != nil && !v.activeWork() && (in.Pinned || (!provisioning(v) && v.IdleFor >= pool.IdleTimeout.D()))
+		return v.Guest != nil && !v.activeWork() && (in.Pinned || (!provisioning(v) && v.IdleFor >= idleAfter))
 	}
 	spare := capacity - recovering
 	for _, v := range closed {
@@ -288,12 +297,18 @@ func Decide(in Input) Plan {
 	if pool.Kind == config.KindRunner {
 		grow = max(min(work, pool.VMs.Max), minVMs-recovering) - healthy
 	}
+	yielding := in.Yield && excess == 0 && grow <= 0
+	if yielding {
+		excess = 1
+		delOnDown = recycleVM // it starts again soon
+	}
 	switch {
 	case grow > 0:
 		need := grow
 		if in.MemLimited && need > in.MemRoom {
 			plan.note("%s", in.MemNote)
 			need = max(in.MemRoom, 0)
+			plan.Short = capacity+need < minVMs
 		}
 		for _, v := range stopped {
 			if need == 0 {
@@ -329,9 +344,14 @@ func Decide(in Input) Plan {
 				delete(plan.Pause, v.Name)
 			}
 			plan.stopOrDelete(v.Name, delOnDown)
+			plan.Yielded = in.Yield
 			acted[v.Name] = true
 			excess--
 		}
+	}
+
+	if yielding {
+		excess = 0
 	}
 
 	if pool.Kind != config.KindRunner {

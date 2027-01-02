@@ -195,6 +195,7 @@ func (m *Manager) passCoordinatedPools(ctx context.Context, inputs []coordPoolIn
 			m.Log.Printf("coordinator heartbeat failed: %v", err)
 			for _, cs := range states {
 				m.processPoolCancellations(ctx, cs)
+				m.noteYield(cs.pool.Name, "", Plan{}, cs.views, false) // not planned, so it waits for no memory
 			}
 			return
 		}
