@@ -73,6 +73,14 @@ A pool that does not fit waits and logs why. A coordinated pool marks those slot
 
 External VMs, such as unmanaged Incus or LXD VMs, count only through available memory. On Linux, `packmule status` and `packmule doctor` list them, without packmule's own Incus and Lima VMs. `doctor` also suggests a `max_vm_memory` that fits alongside them and the reserve.
 
+### Restart an idle VM for another pool on macOS
+
+macOS gets no memory back from an idle Lima VM until the VM stops. So a pool whose VM stopped could stay down while the idle VM of another pool kept its memory. When a pool is below its minimum for 2 minutes only because of memory, the agent stops one VM of another pool that was idle for 2 minutes. The waiting pool starts first. Then the stopped VM starts again if it fits, which it usually does, because a fresh VM uses little memory. With `recycle: vm`, the agent deletes the idle VM and creates a new one.
+
+The agent does this only while the host takes new work, and only when the VMs of both pools fit in `max_vm_memory` and in the host's memory without the reserve. It expects to get back half of the idle VM's `memory`, and that must be enough for the waiting VM. It never stops a VM with a job, a reservation or a warm-up, a VM that is still provisioning, or a VM of a pool pinned with `packmule scale`.
+
+Until the waiting pool starts, for at most 3 minutes, the pool of the stopped VM starts no VM and takes no reservation that needs one. If the waiting pool does not start in that time, the stopped VM starts again. The agent waits 30 minutes before it stops another VM this way, or 4 hours when the last stop did not bring both pools back.
+
 ### Return unused guest memory on Linux
 
 On Linux QEMU, packmule configures `virtio-balloon-pci` with `free-page-reporting=on`, so unused guest RAM returns to the host. This covers Incus, and Lima with QEMU 5.1+. Incus sets it through `raw.qemu.conf`. Lima injects it unless you set `QEMU_SYSTEM_<ARCH>` yourself.

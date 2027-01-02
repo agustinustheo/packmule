@@ -8,6 +8,8 @@ User-visible changes in each packmule release, newest first.
 
 ## Unreleased (main)
 
+## v0.10.1
+
 - **Restart an idle VM on macOS when another pool waits for its memory.** macOS gets no memory back from an idle Lima VM. So after memory pressure stopped the VM of one pool, that pool could stay down for an hour while the idle VM of another pool kept its memory. The agent now stops that idle VM after 2 minutes, starts the waiting pool first, and then starts the stopped VM again. It never stops a VM with work or a VM of a pinned pool, and it waits at least 30 minutes before it does this again. See [Restart an idle VM for another pool on macOS](busy-host.md#restart-an-idle-vm-for-another-pool-on-macos).
 
 ## v0.10.0
