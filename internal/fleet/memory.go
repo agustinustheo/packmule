@@ -2,6 +2,7 @@ package fleet
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/agustinustheo/packmule/internal/config"
@@ -18,6 +19,9 @@ type memBudget struct {
 	why                string
 	maxVM, avail, taken int64
 	bases              []string
+	// together is how much more memory VMs may have while every running VM
+	// keeps its own. It stays 0 when a stop of an idle VM would not help.
+	together int64
 }
 
 func (m *Manager) allInflightLocked() map[string]string {
@@ -153,6 +157,14 @@ func (m *Manager) newMemBudget(load hostload.Load, loadOK bool, insts []vm.Insta
 			}
 		}
 	}
+	// QEMU returns the memory of an idle VM, so a stop only helps with vz.
+	tracksRSS := slices.ContainsFunc(insts, func(in vm.Instance) bool { return in.TracksRSS && in.Status == vm.StatusRunning })
+	if loadOK && !tracksRSS && len(b.bases) == 0 {
+		b.together = load.MemTotal - int64(m.Cfg.Host.ReserveMemory) - running - starting
+		if maxVM := int64(m.Cfg.Host.MaxVMMemory); maxVM > 0 {
+			b.together = min(b.together, maxVM-running-starting)
+		}
+	}
 	return b
 }
 
@@ -176,14 +188,24 @@ func (m *Manager) memRoom(pool *config.Pool) (room int, limited bool, why string
 	m.mu.Lock()
 	b := m.mem
 	m.mu.Unlock()
+	if wait := m.yieldWait(pool.Name); wait != "" {
+		return 0, true, wait
+	}
 	if !b.limited || pool.Memory <= 0 {
 		return 0, false, ""
 	}
-	return int(max(0, b.left) / int64(pool.Memory)), true,
+	room = int(max(0, b.left) / int64(pool.Memory))
+	if room == 0 && m.yieldBack(pool) {
+		room = 1
+	}
+	return room, true,
 		fmt.Sprintf("not enough memory for another %s VM: %s", pool.Memory, b.why)
 }
 
 func (m *Manager) memReason(pool *config.Pool, room, want int) string {
+	if wait := m.yieldWait(pool.Name); wait != "" {
+		return wait
+	}
 	m.mu.Lock()
 	b := m.mem
 	m.mu.Unlock()
@@ -209,6 +231,7 @@ func (m *Manager) takeMem(n int, pool *config.Pool) {
 	delta := int64(n) * int64(pool.Memory)
 	m.mu.Lock()
 	m.mem.left -= delta
+	m.mem.together -= delta
 	m.mem.taken += delta
 	m.mu.Unlock()
 }

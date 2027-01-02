@@ -75,6 +75,7 @@ type poolState struct {
 	lastNotes     string
 	lastPrune     time.Time
 	warmFetching  bool
+	shortSince    time.Time // below its minimum for lack of memory
 }
 
 type slotState struct {
@@ -143,6 +144,7 @@ type Manager struct {
 	memLastCause       string
 	buildboxPauseDirty bool
 	mem                memBudget
+	yield              memYield
 	displayAwakeAt     time.Time
 	ownerFirstAt       time.Time
 	ownerLastAt        time.Time
@@ -317,6 +319,7 @@ func (m *Manager) Pass(ctx context.Context) (*PassResult, error) {
 	memClosed := !verdict.Allow && (verdict.Cause == "low memory" || verdict.Cause == "memory pressure")
 	var coordPools []coordPoolInput
 	observed := map[string][]VMView{}
+	m.yieldScaled(overrides, verdict)
 	for i := range m.Cfg.Pools {
 		pool, pinned := EffectivePool(m.Cfg.Pools[i], overrides[m.Cfg.Pools[i].Name])
 		if pool.IsCoordinatedRunner() {
@@ -546,13 +549,19 @@ func (m *Manager) serveUntilNewBase(ctx context.Context, pool *config.Pool, inst
 
 func (m *Manager) planAndApply(ctx context.Context, pool *config.Pool, pinned bool, views []VMView, queued int, verdict hostload.Verdict, runnerBlock string) Plan {
 	room, limited, why := m.memRoom(pool)
+	yieldTo := ""
+	if !pinned && queued == 0 && verdict.Allow {
+		yieldTo = m.yieldTo(pool)
+	}
 	plan := Decide(Input{
 		MemLimited: limited, MemRoom: room, MemNote: why,
 		Pool: *pool, Pinned: pinned, VMs: views, Queued: queued, Verdict: verdict,
 		StopWhenBusy: m.stopWhenBusy(verdict), RunnerBlock: runnerBlock,
 		InBackoff: m.slotUnavailable, ProvisionGrace: m.provisionGrace(),
+		Yield: yieldTo != "",
 	})
 	m.logNotes(pool.Name, plan.Notes)
+	m.noteYield(pool.Name, yieldTo, plan, views, verdict.Allow)
 	m.mu.Lock()
 	n := 0
 	for _, name := range plan.Start {
@@ -1466,7 +1475,7 @@ func (m *Manager) apply(ctx context.Context, pool *config.Pool, plan Plan, views
 				if vs.stopPaused.IsZero() {
 					vs.stopPaused = m.Now()
 				}
-				m.Log.Printf("%s: idle for %s; it takes no new job now and stops at the next pass", vmName, pool.IdleTimeout.D())
+				m.Log.Printf("%s: idle for %s; it takes no new job now and stops at the next pass", vmName, byName[vmName].IdleFor.Round(time.Second))
 			} else if !paused {
 				vs.stopPaused = time.Time{}
 			}
