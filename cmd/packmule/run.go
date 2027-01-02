@@ -8,6 +8,7 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -18,6 +19,7 @@ import (
 	"github.com/agustinustheo/packmule/internal/state"
 	"github.com/agustinustheo/packmule/internal/vm"
 	"github.com/agustinustheo/packmule/internal/vmspec"
+	"github.com/agustinustheo/packmule/internal/workflow"
 )
 
 func execPassthrough(ctx context.Context, name string, args []string) (int, error) {
@@ -158,18 +160,40 @@ func targetMatches(t remoterun.Target, host string, extra []string, name string)
 }
 
 func (a *app) cmdRun(ctx context.Context, args []string) (int, error) {
-	fs := newFlags("run", "run [--target NAME] [--memory SIZE] [--fallback local|fail] [--timeout 10m] [--staged] [--no-setup] [--] COMMAND...")
+	fs := newFlags("run", "run [--target NAME] [--memory SIZE] [--fallback local|fail] [--timeout 10m] [--staged] [--no-setup] [--] COMMAND... | --workflow FILE [--job NAME] [--matrix KEY=VALUE]...")
 	target := fs.String("target", "", "use only the build box with this name, or the build boxes of the host with this name (remote.targets[].host or local host name)")
 	memory := fs.String("memory", "", "per-job memory limit in the build box (e.g. 4GiB; capped at buildbox.job_memory when set)")
 	fallback := fs.String("fallback", "", "local runs the command here when no build box takes it; fail does not")
 	timeout := fs.Duration("timeout", 0, "how long to wait for a free build box")
 	staged := fs.Bool("staged", false, "send the staged changes (the Git index) instead of the working tree, for a pre-commit hook")
 	noSetup := fs.Bool("no-setup", false, "skip the dependency setup step in the build box")
+	workflowFile := fs.String("workflow", "", "run the steps of a job of this GitHub Actions workflow instead of a command (a path, or a file name in .github/workflows)")
+	workflowJob := fs.String("job", "", "the job of --workflow to run; not needed when the workflow has only one")
+	matrix := map[string]string{}
+	fs.Func("matrix", "KEY=VALUE that chooses the leg of the matrix of --job; repeat it for more keys", func(s string) error {
+		k, v, ok := strings.Cut(s, "=")
+		if !ok {
+			return fmt.Errorf("use KEY=VALUE")
+		}
+		matrix[k] = v
+		return nil
+	})
 	if ok, code := parseFlags(fs, args); !ok {
 		return code, nil
 	}
 	command := fs.Args()
-	if len(command) == 0 {
+	dir, _ := os.Getwd()
+	switch {
+	case *workflowFile == "" && (*workflowJob != "" || len(matrix) > 0):
+		return 2, fmt.Errorf("--job and --matrix need --workflow")
+	case *workflowFile != "" && (len(command) > 0 || *staged):
+		return 2, fmt.Errorf("--workflow cannot be used with a command or --staged")
+	case *workflowFile != "":
+		var err error
+		if dir, command, err = a.workflowCommand(ctx, dir, *workflowFile, *workflowJob, matrix); err != nil {
+			return 2, fmt.Errorf("%w. Nothing ran", err)
+		}
+	case len(command) == 0:
 		fs.Usage()
 		return 2, nil
 	}
@@ -286,13 +310,39 @@ func (a *app) cmdRun(ctx context.Context, args []string) (int, error) {
 	if err != nil {
 		return 1, err
 	}
-	dir, _ := os.Getwd()
 	return remoterun.Run(ctx, remoterun.Options{
 		Targets: targets, Fallback: fb, Timeout: to, ClientID: clientID,
 		Command: command, Dir: dir, Stdout: a.stdout, Stderr: a.stderr,
 		Staged: *staged, KeepLocal: cfg.Remote.KeepLocal, NoSetup: *noSetup,
 		MemoryLimit: memLimit, MemoryLimitSet: memSet,
 	})
+}
+
+// workflowCommand returns the root of the checkout, where the steps of a
+// workflow start, and the command that runs the steps of a job.
+func (a *app) workflowCommand(ctx context.Context, dir, file, job string, matrix map[string]string) (string, []string, error) {
+	git := exec.CommandContext(ctx, "git", "rev-parse", "--show-toplevel")
+	git.Dir = dir
+	out, err := git.Output()
+	if err != nil {
+		return "", nil, fmt.Errorf("--workflow needs a Git checkout, and %s is not in one", dir)
+	}
+	root := strings.TrimSpace(string(out))
+	data, err := os.ReadFile(file)
+	if os.IsNotExist(err) {
+		data, err = os.ReadFile(filepath.Join(root, ".github", "workflows", file))
+	}
+	if err != nil {
+		return "", nil, err
+	}
+	script, notes, err := workflow.Script(data, job, matrix)
+	if err != nil {
+		return "", nil, fmt.Errorf("%s: %w", file, err)
+	}
+	for _, n := range notes {
+		fmt.Fprintf(a.stderr, "packmule: %s.\n", n)
+	}
+	return root, []string{"bash", "-c", script}, nil
 }
 
 func (a *app) cmdTargets(_ context.Context, args []string) (int, error) {

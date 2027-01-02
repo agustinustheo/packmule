@@ -101,7 +101,19 @@ const escape = (s) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/
 function renderBody(md, prefix) {
   // Links between pages are written as x.md so they work on GitHub and for agents.
   const html = marked.parse(md, { gfm: true });
+  const seen = Object.create(null);
   return html
+    // The same heading ids as on GitHub, so that x.md#section works in both places.
+    .replace(/<h([1-6])>(.*?)<\/h\1>/g, (_, level, text) => {
+      const slug = text
+        .replace(/<[^>]*>|&[#\w]+;/g, "")
+        .toLowerCase()
+        .replace(/[^\p{L}\p{N}\s_-]/gu, "")
+        .replace(/\s/g, "-");
+      const n = (seen[slug] = (seen[slug] ?? -1) + 1);
+      const id = n ? `${slug}-${n}` : slug;
+      return `<h${level} id="${id}">${text} <a class="anchor" href="#${id}" aria-label="Link to this section">#</a></h${level}>`;
+    })
     .replace(/href="([a-z0-9-]+)\.md(#[^"]*)?"/g, (_, slug, hash = "") => `href="${href(prefix, slug)}${hash}"`)
     // A wide table scrolls sideways inside this wrapper instead of squeezing its columns.
     .replace(/<table\b[^>]*>[\s\S]*?<\/table>/g, '<div class="table-wrap">$&</div>');
@@ -168,30 +180,38 @@ function collectHtmlFiles(dir) {
   return files;
 }
 
-function internalLinkResolves(baseDir, rawTarget) {
-  const clean = rawTarget.split("#")[0].split("?")[0];
-  if (!clean || clean === "/") return existsSync(join(baseDir, "index.html"));
-  const rel = clean.replace(/^\/+/, "");
-  if (clean.endsWith("/")) return existsSync(join(baseDir, rel, "index.html"));
-  return (
-    existsSync(join(baseDir, rel)) ||
-    existsSync(join(baseDir, `${rel}.html`)) ||
-    existsSync(join(baseDir, rel, "index.html"))
-  );
-}
-
 function checkInternalLinks(baseDir) {
   const htmlFiles = collectHtmlFiles(baseDir);
+  const contents = new Map(htmlFiles.map((f) => [f, readFileSync(f, "utf8")]));
+  const ids = new Map();
+  const hasId = (file, hash) => {
+    let set = ids.get(file);
+    if (!set) {
+      set = new Set(Array.from((contents.get(file) ?? readFileSync(file, "utf8")).matchAll(/ id="([^"]+)"/g), (m) => m[1]));
+      ids.set(file, set);
+    }
+    return set.has(hash);
+  };
+  const exists = new Map();
+  const isFile = (f) => {
+    if (contents.has(f)) return true;
+    if (!exists.has(f)) exists.set(f, existsSync(f) && statSync(f).isFile());
+    return exists.get(f);
+  };
   const broken = [];
   let checked = 0;
-  const attrRe = /(?:href|src|value)="(\/[^"]*)"/g;
-  for (const file of htmlFiles) {
-    const content = readFileSync(file, "utf8");
+  const attrRe = /(?:href|src|value)="([/#][^"]*)"/g;
+  for (const [file, content] of contents) {
     for (const match of content.matchAll(attrRe)) {
       const target = match[1];
       if (target.startsWith("//")) continue;
       checked++;
-      if (!internalLinkResolves(baseDir, target)) {
+      const [path, hash] = target.split("#");
+      const rel = path.split("?")[0].replace(/^\/+/, "");
+      const targetFile = path
+        ? [rel, `${rel}.html`, join(rel, "index.html")].map((f) => join(baseDir, f)).find(isFile)
+        : file;
+      if (!targetFile || (hash && !hasId(targetFile, hash))) {
         broken.push(`${relative(baseDir, file)} -> ${target}`);
       }
     }

@@ -8,6 +8,7 @@ User-visible changes in each packmule release, newest first.
 
 ## Unreleased (main)
 
+- **Run a CI job before you push with `packmule run --workflow`.** It runs the steps of a GitHub Actions job in a build box, on your uncommitted code. `--job` chooses the job and `--matrix KEY=VALUE` the leg of its matrix. It lists the steps it skips, and stops before it runs anything when a job needs secrets, services or other actions. Build boxes need no upgrade. See [Run a CI job before you push](first-build-box.md#run-a-ci-job-before-you-push).
 - **Remove the `route` GitHub Action.** Workflows now ask the coordinator for a runner themselves. [Route CI across machines](coordinator.md) has a job to copy and lists the requests. The coordinator did not change, and a workflow that pins `agustinustheo/packmule/route@` to an earlier commit keeps working.
 
 - **Document how to re-run jobs when a host disappears.** [Add GitHub runners](github-runners.md#re-run-jobs-when-a-host-disappears) has a workflow to copy. It re-runs the failed jobs of a run once when GitHub lost contact with a runner.

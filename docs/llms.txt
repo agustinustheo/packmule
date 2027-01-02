@@ -10,6 +10,7 @@ Source: https://github.com/agustinustheo/packmule
 - Config: `~/.config/packmule/packmule.yaml` (`$PACKMULE_CONFIG` or `--config FILE`).
 - Run `packmule doctor` first; use `packmule status --json` for machine-readable state.
 - `packmule run -- CMD...` snapshots the checkout (untracked secrets like `.env` stay local). Flags: `--target NAME` (box or host alias), `--fallback fail`, `--staged`, `--no-setup`.
+- `packmule run --workflow ci.yml --job NAME` runs the steps of a GitHub Actions job on the uncommitted code. Use it before a push.
 - Ask before running `packmule destroy` (deletes VMs and base images).
 - Runners take one job then wipe the slot user (or VM with `recycle: vm`); `runner.keep_cache` keeps only `_work`, tool cache, and pnpm store.
 - First base image build downloads an OS image (several minutes). Do not kill it early.
