@@ -34,6 +34,28 @@ Worktrees persist so ignored caches (`node_modules`, `target/`) stay warm; extra
 
 Install extra toolchains in the base image via `packages` and root `provision` ([Config](config.md)). Base VMs already include CI kernel settings ([Overview](index.md)). Because build box slots share one pnpm store, pnpm's side-effects cache is off so native modules (like Electron) cannot leak between jobs. Re-enable it per repo in `.packmule.yaml` `setup.command` with `pnpm_config_side_effects_cache=true npm_config_side_effects_cache=true pnpm install --frozen-lockfile`.
 
+## Run a CI job before you push
+
+`packmule run --workflow` runs the steps of a GitHub Actions job in a build box, on your uncommitted code and with warm dependencies:
+
+```sh
+packmule run --workflow ci.yml --job test
+packmule run --workflow ci.yml --job test --matrix node=22   # choose one leg of a matrix
+```
+
+Give a path, or a file name in `.github/workflows`. The steps start at the root of the checkout, and packmule reads the workflow file as it is on your disk. The first step that fails decides the exit code.
+
+It runs `run` steps with `bash` or `sh`, and follows `env`, `working-directory`, `if`, `continue-on-error`, `defaults`, `GITHUB_ENV`, `GITHUB_PATH` and `${{ }}` expressions. Some things differ from a run on GitHub, and packmule prints them before it starts:
+
+- **Skipped steps:** checkouts, submodule updates, caches, artifact uploads and the setup actions for Node, pnpm, Bun, Go, Java, Python and uv. The build box uses its own tools, so their versions can differ from the ones in the workflow.
+- **Empty values:** `github`, `needs`, `vars` and `inputs` values that only GitHub knows. `github.event_name` is `pull_request`.
+
+The `if` and `needs` of the job itself do not count, because you chose the job.
+
+A step that uses `sudo` fails, because build box jobs have no root access. Install what it needs in the base image with `packages` or `provision` ([Config](config.md)).
+
+packmule stops before it runs anything, with exit code `2`, when a job needs something it cannot do. That covers other actions, secrets, `services`, `container`, outputs of other steps, functions such as `contains`, and Windows or macOS runners.
+
 ## Dependency setup
 
 Setup runs before your command whenever the setup command or inputs change, or an output is missing. Setup failures exit with `79`.

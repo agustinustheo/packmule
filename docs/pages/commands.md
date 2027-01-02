@@ -18,7 +18,7 @@ Pass `--config FILE` (`-c FILE`) before the command. Default lookup: `$PACKMULE_
 | `scale POOL=SPEC...` | Override VM/slot counts: `build=3`, `runner=2x4`, `runner=0-4`, `runner=auto`. |
 | `down [POOL...]` | Scale all or named pools to `0` VMs and hold them there. |
 | `destroy [--yes] [POOL...]` | Unregister runners, then delete VMs, base images, and pool cache disks. |
-| `run [flags] -- CMD...` | Run `CMD` in a build box on a Git checkout snapshot. |
+| `run [flags] -- CMD...` | Run `CMD`, or a job of a workflow with `--workflow`, in a build box on a Git checkout snapshot. |
 | `status [--json]` | Show pools, VMs, slots, jobs, memory, leftover base VMs, stray VMs and disks, disk caps/pressure, and host capacity (`"PortClosed": true` when SSH cannot be reached). |
 | `targets [--address HOST]` | Print `remote.targets` YAML for other machines. |
 | `key` | Print this machine's build box SSH public key. |
@@ -34,3 +34,6 @@ Pass `--config FILE` (`-c FILE`) before the command. Default lookup: `$PACKMULE_
 - `--timeout 10m`: override `remote.timeout`
 - `--staged`: snapshot only the Git index
 - `--no-setup`: skip dependency setup once
+- `--workflow FILE`: run a [GitHub Actions job](first-build-box.md#run-a-ci-job-before-you-push) instead of `CMD`
+- `--job NAME`: the job of `--workflow`; not needed when the workflow has only one
+- `--matrix KEY=VALUE`: choose the leg of the job's matrix; repeat it for more keys
